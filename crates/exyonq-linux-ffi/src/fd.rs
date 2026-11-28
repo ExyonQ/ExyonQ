@@ -40,3 +40,28 @@ pub fn close_raw_fd(fd: RawFd) {
         let _ = libc::close(fd);
     }
 }
+
+/// Toggle `O_NONBLOCK` on an open descriptor.
+pub fn set_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
+    let flags = unsafe {
+        // SAFETY: `fd` is open; `F_GETFL` takes no pointer argument.
+        libc::fcntl(fd, libc::F_GETFL)
+    };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let new_flags = if nonblocking {
+        flags | libc::O_NONBLOCK
+    } else {
+        flags & !libc::O_NONBLOCK
+    };
+    let rc = unsafe {
+        // SAFETY: `fd` is open and `new_flags` derives from a successful `F_GETFL`.
+        libc::fcntl(fd, libc::F_SETFL, new_flags)
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}

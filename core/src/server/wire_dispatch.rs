@@ -2444,19 +2444,7 @@ mod tests {
             use std::io::Write;
             let mut std_stream = std_stream;
             std_stream.write_all(req).unwrap();
-            let linger = libc::linger {
-                l_onoff: 1,
-                l_linger: 0,
-            };
-            unsafe {
-                libc::setsockopt(
-                    std_stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_LINGER,
-                    &linger as *const _ as *const libc::c_void,
-                    std::mem::size_of_val(&linger) as libc::socklen_t,
-                );
-            }
+            let _ = exyonq_linux_ffi::set_abortive_linger(std_stream.as_raw_fd());
             drop(std_stream);
             tokio::time::sleep(Duration::from_millis(25)).await;
             observed = super::wire_reject_response_write_errors();
@@ -2617,19 +2605,7 @@ mod tests {
             use std::io::Write;
             let mut std_stream = std_stream;
             std_stream.write_all(req).unwrap();
-            let linger = libc::linger {
-                l_onoff: 1,
-                l_linger: 0,
-            };
-            unsafe {
-                libc::setsockopt(
-                    std_stream.as_raw_fd(),
-                    libc::SOL_SOCKET,
-                    libc::SO_LINGER,
-                    &linger as *const _ as *const libc::c_void,
-                    std::mem::size_of_val(&linger) as libc::socklen_t,
-                );
-            }
+            let _ = exyonq_linux_ffi::set_abortive_linger(std_stream.as_raw_fd());
             drop(std_stream);
             tokio::time::sleep(Duration::from_millis(25)).await;
             observed = super::wire_waf_reject_response_write_errors();

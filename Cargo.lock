@@ -1444,6 +1444,7 @@ name = "exyonq-linux-ffi"
 version = "0.9.3"
 dependencies = [
  "libc",
+ "memmap2",
  "tokio",
 ]
 
@@ -1551,6 +1552,7 @@ dependencies = [
  "brotli",
  "bytes",
  "exyonq-cache",
+ "exyonq-linux-ffi",
  "exyonq-mime",
  "exyonq-module-api",
  "flate2",
@@ -1558,7 +1560,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "libc",
- "memmap2",
  "sha2 0.11.1",
  "tempfile",
  "thiserror",

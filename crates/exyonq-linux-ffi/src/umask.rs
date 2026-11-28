@@ -24,6 +24,8 @@ type ModeT = u16;
 #[cfg(not(target_os = "macos"))]
 type ModeT = u32;
 
+// SAFETY: this declares the C `umask(2)` symbol with the platform `mode_t`
+// width selected above; callers serialize access through `UMASK_LOCK`.
 unsafe extern "C" {
     fn umask(mask: ModeT) -> ModeT;
 }

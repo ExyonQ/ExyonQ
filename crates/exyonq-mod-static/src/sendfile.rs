@@ -218,19 +218,8 @@ pub(crate) fn identity_from_c_str(
 ) -> io::Result<crate::conditional::ValidatorIdentity> {
     use std::os::fd::AsRawFd;
 
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe {
-        libc::fstatat(
-            root_dir_fd.as_raw_fd(),
-            rel.as_ptr(),
-            &mut st,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+    let st = exyonq_linux_ffi::fstatat_no_follow(root_dir_fd.as_raw_fd(), rel)?;
+    if !st.is_regular_file {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "static sendfile target is not a regular file",
@@ -238,12 +227,12 @@ pub(crate) fn identity_from_c_str(
     }
     Ok(crate::conditional::ValidatorIdentity {
         #[cfg(unix)]
-        dev: st.st_dev,
+        dev: st.dev,
         #[cfg(unix)]
-        ino: st.st_ino,
-        len: st.st_size as u64,
-        mtime_secs: st.st_mtime as u64,
-        mtime_nsecs: st.st_mtime_nsec as u32,
+        ino: st.ino,
+        len: st.len,
+        mtime_secs: st.mtime_secs,
+        mtime_nsecs: st.mtime_nsecs,
     })
 }
 
@@ -286,7 +275,6 @@ fn try_openat2_beneath(
 ) -> Result<(File, std::fs::Metadata), Openat2Outcome> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::{FromRawFd, OwnedFd};
     use std::sync::atomic::Ordering;
 
     if OPENAT2_STATE.load(Ordering::Relaxed) == 2 {
@@ -319,41 +307,23 @@ fn try_openat2_beneath(
         }
     };
 
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
-    how.flags = (libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as libc::__u64;
-    how.mode = 0;
-    how.resolve = libc::RESOLVE_BENEATH;
-
-    let raw = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            root.root_dir_fd.as_raw_fd(),
-            c_path.as_ptr(),
-            &how as *const libc::open_how,
-            std::mem::size_of::<libc::open_how>(),
-        )
+    let file = match exyonq_linux_ffi::openat2_beneath(
+        root.root_dir_fd.as_raw_fd(),
+        c_path.as_c_str(),
+        (libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
+        libc::RESOLVE_BENEATH,
+    ) {
+        Ok(file) => file,
+        Err(exyonq_linux_ffi::Openat2Error::Unavailable) => {
+            OPENAT2_STATE.store(2, Ordering::Relaxed);
+            return Err(Openat2Outcome::Unavailable);
+        }
+        Err(exyonq_linux_ffi::Openat2Error::Io(err)) => {
+            return Err(Openat2Outcome::Io(err));
+        }
     };
 
-    if raw < 0 {
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(e) if e == libc::ENOSYS => {
-                OPENAT2_STATE.store(2, Ordering::Relaxed);
-                return Err(Openat2Outcome::Unavailable);
-            }
-            // Kernel containment rejection (escape / .. / absolute outside).
-            Some(e) if e == libc::EXDEV || e == libc::ELOOP || e == libc::ENOTDIR => {
-                return Err(Openat2Outcome::Io(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "static open escaped configured root",
-                )));
-            }
-            _ => return Err(Openat2Outcome::Io(err)),
-        }
-    }
-
     OPENAT2_STATE.store(1, Ordering::Relaxed);
-    let file = File::from(unsafe { OwnedFd::from_raw_fd(raw as i32) });
     let meta = file.metadata().map_err(Openat2Outcome::Io)?;
     if !meta.is_file() {
         return Err(Openat2Outcome::Io(io::Error::new(
@@ -444,40 +414,28 @@ pub fn sendfile_body_nb(
     if *body_remaining == 0 {
         return Ok(NbSendfileOutcome::Complete);
     }
-    loop {
-        let count = sendfile_request_count(*body_remaining);
-        // count is always > 0 when body_remaining > 0 (PLATFORM_SAFE_MAX >> 0).
-        let sent = unsafe { libc::sendfile64(out_fd, in_fd, file_offset, count) };
-        if sent < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+    let count = sendfile_request_count(*body_remaining);
+    match exyonq_linux_ffi::sendfile64_step(out_fd, in_fd, file_offset, count) {
+        Ok(exyonq_linux_ffi::SendfileStep::Progress(sent)) => {
+            if sent > *body_remaining {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "sendfile sent more than remaining",
+                ));
             }
-            if err.kind() == io::ErrorKind::WouldBlock {
-                return Ok(NbSendfileOutcome::Parked);
+            *body_remaining -= sent;
+            if *body_remaining == 0 {
+                return Ok(NbSendfileOutcome::Complete);
             }
-            return Err(err);
+            // Partial kernel write: offset advanced by sendfile64; park/progress to caller.
+            Ok(NbSendfileOutcome::Progress)
         }
-        if sent == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "sendfile returned 0",
-            ));
-        }
-        let sent_usize = usize::try_from(sent)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "sendfile sent negative"))?;
-        if sent_usize > *body_remaining {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "sendfile sent more than remaining",
-            ));
-        }
-        *body_remaining -= sent_usize;
-        if *body_remaining == 0 {
-            return Ok(NbSendfileOutcome::Complete);
-        }
-        // Partial kernel write: offset advanced by sendfile64; park/progress to caller.
-        return Ok(NbSendfileOutcome::Progress);
+        Ok(exyonq_linux_ffi::SendfileStep::Parked) => Ok(NbSendfileOutcome::Parked),
+        Ok(exyonq_linux_ffi::SendfileStep::Done) => Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "sendfile returned 0",
+        )),
+        Err(err) => Err(err),
     }
 }
 
@@ -531,33 +489,29 @@ pub async fn write_sendfile_response_try_io(
 
     while remaining > 0 {
         let count = sendfile_request_count(remaining);
-        let result = stream.try_io(Interest::WRITABLE, || {
-            let sent = unsafe { libc::sendfile64(out_fd, in_fd, &mut offset, count) };
-            if sent < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    return Err(err);
+        let result = stream.try_io(
+            Interest::WRITABLE,
+            || match exyonq_linux_ffi::sendfile64_step(out_fd, in_fd, &mut offset, count) {
+                Ok(exyonq_linux_ffi::SendfileStep::Progress(sent)) => {
+                    if sent > remaining {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "sendfile sent more than remaining",
+                        ));
+                    }
+                    remaining -= sent;
+                    Ok(())
                 }
-                return Err(err);
-            }
-            if sent == 0 {
-                return Err(io::Error::new(
+                Ok(exyonq_linux_ffi::SendfileStep::Parked) => {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+                Ok(exyonq_linux_ffi::SendfileStep::Done) => Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "sendfile returned 0",
-                ));
-            }
-            let sent_usize = usize::try_from(sent).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "sendfile sent negative")
-            })?;
-            if sent_usize > remaining {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "sendfile sent more than remaining",
-                ));
-            }
-            remaining -= sent_usize;
-            Ok(())
-        });
+                )),
+                Err(err) => Err(err),
+            },
+        );
         match result {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -637,29 +591,27 @@ fn sendfile_body_blocking_from(
 ) -> io::Result<()> {
     while remaining > 0 {
         let count = sendfile_request_count(remaining);
-        let sent = unsafe { libc::sendfile64(out_fd, in_fd, &mut offset, count) };
-        if sent < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+        match exyonq_linux_ffi::sendfile64_step(out_fd, in_fd, &mut offset, count) {
+            Ok(exyonq_linux_ffi::SendfileStep::Progress(sent)) => {
+                if sent > remaining {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "sendfile sent more than remaining",
+                    ));
+                }
+                remaining -= sent;
             }
-            return Err(err);
+            Ok(exyonq_linux_ffi::SendfileStep::Parked) => {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            Ok(exyonq_linux_ffi::SendfileStep::Done) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "sendfile returned 0",
+                ));
+            }
+            Err(err) => return Err(err),
         }
-        if sent == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "sendfile returned 0",
-            ));
-        }
-        let sent_usize = usize::try_from(sent)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "sendfile sent negative"))?;
-        if sent_usize > remaining {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "sendfile sent more than remaining",
-            ));
-        }
-        remaining -= sent_usize;
     }
     Ok(())
 }
@@ -707,25 +659,9 @@ mod cause2_request_count_tests {
         writer.set_nonblocking(false)?;
         reader.set_nonblocking(false)?;
         // Enlarge buffers so a single sendfile can complete when kernel allows.
-        unsafe {
-            let fd = writer.as_raw_fd();
-            let sz: libc::c_int = 2 * 1024 * 1024;
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                &sz as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            let rfd = reader.as_raw_fd();
-            libc::setsockopt(
-                rfd,
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                &sz as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
+        let sz: libc::c_int = 2 * 1024 * 1024;
+        let _ = exyonq_linux_ffi::set_socket_buffer(writer.as_raw_fd(), true, sz);
+        let _ = exyonq_linux_ffi::set_socket_buffer(reader.as_raw_fd(), false, sz);
         let out_fd = writer.as_raw_fd();
         let in_fd = asset.file.as_raw_fd();
         write_sendfile_fd(out_fd, in_fd, asset.header.as_ref(), asset.body_len)?;

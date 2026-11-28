@@ -287,28 +287,12 @@ fn try_send_header_partial(
     if pending.is_empty() {
         return Ok(0);
     }
-    loop {
-        let written = unsafe {
-            libc::send(
-                out_fd,
-                pending.as_ptr() as *const libc::c_void,
-                pending.len(),
-                flags,
-            )
-        };
-        if written < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if written == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "send returned 0"));
-        }
-        header.offset += written as usize;
-        return Ok(written as usize);
+    let written = exyonq_linux_ffi::send_once_with_flags(out_fd, pending, flags)?;
+    if written == 0 {
+        return Err(io::Error::new(io::ErrorKind::WriteZero, "send returned 0"));
     }
+    header.offset += written;
+    Ok(written)
 }
 
 /// Pump until `Parked`, `Complete`, or `Error`. EPOLLET: loops on `Progress` only.
@@ -414,19 +398,7 @@ mod tests {
     use std::sync::Arc;
 
     fn set_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-        if flags < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let new_flags = if nonblocking {
-            flags | libc::O_NONBLOCK
-        } else {
-            flags & !libc::O_NONBLOCK
-        };
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, new_flags) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        exyonq_linux_ffi::set_nonblocking(fd, nonblocking)
     }
 
     fn socket_pair_nonblocking() -> io::Result<(UnixStream, UnixStream)> {
@@ -437,38 +409,17 @@ mod tests {
     }
 
     fn set_small_send_buffer(fd: RawFd, bytes: libc::c_int) {
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                &bytes as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
+        let _ = exyonq_linux_ffi::set_socket_buffer(fd, true, bytes);
     }
 
     /// Fills the kernel send queue until `send(2)` returns `EAGAIN` (peer not reading).
     fn block_socket_send_until_full(fd: RawFd) -> io::Result<()> {
         let chunk = [0u8; 4096];
         loop {
-            let written = unsafe {
-                libc::send(
-                    fd,
-                    chunk.as_ptr() as *const libc::c_void,
-                    chunk.len(),
-                    MSG_NOSIGNAL,
-                )
-            };
-            if written < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    return Ok(());
-                }
-                return Err(err);
+            match exyonq_linux_ffi::send_once_nosignal(fd, &chunk) {
+                Ok(_) => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(err) => return Err(err),
             }
         }
     }
@@ -548,15 +499,7 @@ mod tests {
         let (writer, _reader) = socket_pair_nonblocking()?;
         let fd = writer.as_raw_fd();
         let sndbuf: libc::c_int = 128;
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                &sndbuf as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
+        let _ = exyonq_linux_ffi::set_socket_buffer(fd, true, sndbuf);
         let mut state = SendingState::new_get(asset)?;
         loop {
             match pump_sendfile_nb(fd, &mut state) {

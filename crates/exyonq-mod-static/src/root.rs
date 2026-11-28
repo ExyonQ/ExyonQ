@@ -21,7 +21,6 @@ use super::{content_type_for, relative_as_safe_path, sensitive, strip_route_pref
 use crate::conditional::PreparedStaticWire;
 use crate::identity::StaticResourceIdentity;
 use bytes::Bytes;
-use memmap2::Mmap;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -804,7 +803,7 @@ fn load_preload_body_bounded(
         return Err(StaticError::BudgetExceeded);
     }
     if logical_len >= PRELOAD_MMAP_THRESHOLD {
-        let mmap = unsafe { Mmap::map(&file).map_err(StaticError::Io)? };
+        let mmap = exyonq_linux_ffi::map_file_readonly(&file).map_err(StaticError::Io)?;
         let mapped = mmap.len() as u64;
         if mapped > max_file_bytes {
             drop(mmap);

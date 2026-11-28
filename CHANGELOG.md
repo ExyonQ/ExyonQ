@@ -10,9 +10,12 @@ P14CLEAN_GITHUB_INITIAL_VERSION = v0.4.0
 P14CLEAN_GITHUB_PREVIOUS_LEGACY_VERSION = v0.3.3
 P14CLEAN_GITHUB_REUSE_LEGACY_TAGS = NO
 P14CLEAN_GITHUB_IMMUTABLE_RELEASE_WARNING_ACK = YES
-PUBLICATION_STATUS = PRIVATE_ONLY
-PUBLIC_OPENING = NOT_AUTHORIZED
+P14CLEAN_GITHUB_INITIAL_PUBLICATION_STATUS = PRIVATE_ONLY
+P14CLEAN_GITHUB_INITIAL_PUBLIC_OPENING = NOT_AUTHORIZED
 LATEST_CHANGED = NO
+# The two P14CLEAN_GITHUB_INITIAL_* keys are historical metadata for the clean-tree
+# bootstrap (v0.4.0). The current release identity is RELEASE_STATUS, generated into
+# README/SECURITY/PROJECT_STATUS: VERSION = 0.9.3, PUBLICATION_STATUS = PUBLISHED.
 ```
 
 This repository is a **clean source tree**. Legacy tags from the previous GitHub repository
@@ -25,13 +28,13 @@ GitHub immutable release history for the name `ExyonQ/ExyonQ` blocks recreating 
 
 ```text
 VERSION = 0.9.3
-PUBLICATION_STATUS = PREPARED (patch committed as C; signed tag v0.9.3 belongs on seal commit S)
+PUBLICATION_STATUS = PUBLISHED (signed tag v0.9.3 on S; C = patch commit c2a64f6, S = b0d25ed; GitHub Release, binaries, packages and multi-arch images verified by digest; record in docs/release/v0.9.3.md)
 TAG = v0.9.3 on S (signed annotated tag; see docs/release/v0.9.3.md)
 BASE_TAG = v0.9.2
 DEPENDENCY = wasmtime =51.0.0 (0.9.2 shipped =49.0.5; includes the 49.0.6 fix for RUSTSEC-2026-0566..0572)
 ADVISORIES = RUSTSEC-2026-0566 .. RUSTSEC-2026-0572, cleared by the bump; none waived
 RELEASE_NOTES = docs/release/v0.9.3.md
-PENDING_OWNER = Docker Hub mirror credential, cosign layer, stability sign-off
+PENDING_OWNER = cosign/attestation layer (not implemented in 0.9.3)
 ```
 
 ### Added

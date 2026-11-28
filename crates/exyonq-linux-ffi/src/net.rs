@@ -145,6 +145,58 @@ pub fn write_all_fd(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// One `send(2)` with explicit flags. Retries `EINTR`; returns the byte count
+/// (0 allowed) without looping on partial progress.
+pub fn send_once_with_flags(fd: RawFd, buf: &[u8], flags: i32) -> io::Result<usize> {
+    loop {
+        let written = unsafe {
+            // SAFETY: `fd` is open for write and `buf` is live for the call;
+            // `flags` is forwarded only from callers that build it from
+            // MSG_NOSIGNAL/MSG_MORE.
+            libc::send(fd, buf.as_ptr() as *const libc::c_void, buf.len(), flags)
+        };
+        if written < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        return Ok(written as usize);
+    }
+}
+
+/// One `send(2)` with `MSG_NOSIGNAL`. Retries `EINTR`; returns the byte count
+/// (0 allowed) without looping on partial progress.
+pub fn send_once_nosignal(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+    send_once_with_flags(fd, buf, MSG_NOSIGNAL)
+}
+
+/// Set `SO_SNDBUF` (`send == true`) or `SO_RCVBUF` on a live socket.
+pub fn set_socket_buffer(fd: RawFd, send: bool, bytes: i32) -> io::Result<()> {
+    let option = if send {
+        libc::SO_SNDBUF
+    } else {
+        libc::SO_RCVBUF
+    };
+    let rc = unsafe {
+        // SAFETY: `fd` is a live socket and `bytes` is a live `c_int` passed
+        // with its exact size.
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            option,
+            &bytes as *const _ as *const libc::c_void,
+            std::mem::size_of_val(&bytes) as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 /// Set `SO_LINGER(1, 0)` so a subsequent close sends RST (no TIME-WAIT).
 ///
 /// Best-effort: returns `Ok(())` even when the kernel rejects the option; callers

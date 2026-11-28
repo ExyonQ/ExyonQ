@@ -42,11 +42,10 @@ pub fn acquire(gen_dir: &Path) -> io::Result<DataplaneLock> {
             .write(true)
             .truncate(false)
             .open(&path)?;
-        // SAFETY: `file` owns the fd for the lifetime of `DataplaneLock`.
-        // LOCK_EX|LOCK_NB is advisory flock on that fd only; no other aliases.
+        // SAFETY: `file` owns the fd for the lifetime of `DataplaneLock`; the
+        // capsule holds the flock(2) contract and reports would-block as false.
         // Failure means another live dataplane holds exclusivity — fail closed.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
+        if !exyonq_linux_ffi::try_flock_exclusive(file.as_raw_fd())? {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "competitive H1 dataplane lock held (exclusive ownership required)",

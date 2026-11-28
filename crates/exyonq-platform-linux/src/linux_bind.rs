@@ -25,6 +25,8 @@ pub(crate) fn bind_tuned_std(addr: SocketAddr) -> io::Result<TcpListener> {
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
     unsafe {
+        // SAFETY: `socket` owns a live fd for this block and `yes` is a live
+        // `c_int` passed with its exact size.
         let yes: libc::c_int = 1;
         let rc = libc::setsockopt(
             socket.as_raw_fd(),
