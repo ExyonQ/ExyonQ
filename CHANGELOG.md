@@ -311,6 +311,15 @@ This is the first 0.9.x changelog entry; 0.9.0 and 0.9.1 are documented in
 
 ### Added
 
+- **L4 stream hardening:** `[[stream]]` gains `max_connections_per_ip` (per-remote-IP
+  concurrency, enforced on accept before any relay) and `[stream.access]`, the AP-05
+  policy from routes (`allow`/`deny` lists, ordered `rules`, `country:XX` with GeoIP,
+  no `methods`). A rejected peer is closed before a backend connection exists. See
+  `docs/architecture/087-l4-stream-hardening.md`.
+- **Multiple TCP listeners:** every distinct `[[server]] listen` now gets its own
+  socket in production (the test-only `pin_listen` helper had collapsed the config
+  to the primary address), including its own TLS acceptor with that listener's
+  certificates. See `docs/architecture/090-multi-listen.md`.
 - **HTTP/3 per-listener sockets:** `http3_listen` is no longer limited to the first
   `[[server]]` block. A new global `[http3] listen` sets the QUIC endpoint for the
   TLS listeners, any block may override it per listener, and every host of one TCP
@@ -320,6 +329,15 @@ This is the first 0.9.x changelog entry; 0.9.0 and 0.9.1 are documented in
 
 ### Fixed
 
+- The path named `io_uring` was renamed to the std accept-thread pool it always was
+  (`accept_pool_start`/`accept_pool_worker`, `TransportKind::AcceptPool`, log field
+  `accept_pool=`); `EXYONQ_ACCEPT_POOL` is the gate and `EXYONQ_IO_URING` remains a
+  deprecated alias. No io_uring syscall was ever issued. See
+  `docs/architecture/089-accept-pool-naming.md`.
+- The static-native dataplane's framing guard now reports "request body exceeds
+  content-length" instead of "pipelining unsupported"; the default Hyper path is
+  covered by `scripts/e2e/http1-pipelining-e2e.sh` (two pipelined requests, two
+  ordered 200 responses).
 - `cache_headers.by_mime` now accepts `max_age = 0` and emits `Cache-Control: no-cache`; `immutable = true` with zero is rejected.
 - Routes with `rewrite` or `redirect` now use the compiled rewrite engine in the full dispatcher, including pattern captures; external redirects preserve the original query unless the replacement declares its own `?`.
 - systemd `RuntimeDirectory` and the control socket use `%p`, so the single-instance unit keeps `/run/exyonq` and the two production units get separate `/run/exyonq-http` and `/run/exyonq-sites` paths.

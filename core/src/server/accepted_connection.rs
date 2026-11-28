@@ -27,7 +27,7 @@ use std::net::{SocketAddr, TcpStream};
 pub enum TransportKind {
     SyncAccept,
     Epoll,
-    IoUring,
+    AcceptPool,
 }
 
 /// Owned delivery unit from worker mechanism to core policy.

@@ -414,14 +414,36 @@ pub fn prepare_tls_acceptor_with_acme(
     tls_session_cache: &TlsSessionCache,
     acme_alpn: &AcmeTlsAlpnStore,
 ) -> anyhow::Result<Option<TlsAcceptor>> {
-    if config.primary_server().tls.is_none() {
+    prepare_tls_acceptor_for_listen(
+        config,
+        config.primary_server().listen.as_str(),
+        tls_session_cache,
+        acme_alpn,
+    )
+}
+
+/// Prepare the TLS acceptor for ONE `listen` group (all servers sharing that
+/// address). Every distinct listener gets its own acceptor: a certificate
+/// configured on a non-primary listener must not be served on the primary
+/// listener, and vice versa.
+pub fn prepare_tls_acceptor_for_listen(
+    config: &AppConfig,
+    listen: &str,
+    tls_session_cache: &TlsSessionCache,
+    acme_alpn: &AcmeTlsAlpnStore,
+) -> anyhow::Result<Option<TlsAcceptor>> {
+    let group: Vec<&exyonq_config_ir::ServerConfig> = config
+        .servers
+        .iter()
+        .filter(|server| server.listen == listen)
+        .collect();
+    if group.iter().all(|server| server.tls.is_none()) {
         return Ok(None);
     }
-    let listen = &config.primary_server().listen;
     let mut certs = Vec::new();
     let mut tls_alpn01 = false;
     for (idx, server) in config.servers.iter().enumerate() {
-        if &server.listen != listen {
+        if server.listen != listen {
             continue;
         }
         let Some(tls) = &server.tls else {
@@ -453,10 +475,9 @@ pub fn prepare_tls_acceptor_with_acme(
     if certs.is_empty() && !tls_alpn01 {
         return Ok(None);
     }
-    let (strict_sni, crypto) = config
-        .primary_server()
-        .tls
-        .as_ref()
+    let (strict_sni, crypto) = group
+        .iter()
+        .find_map(|server| server.tls.as_ref())
         .map(|tls| {
             (
                 tls.strict_sni,
@@ -504,6 +525,58 @@ pub fn prepare_tls_acceptor_with_acme(
     Ok(Some(acceptor))
 }
 
+/// Per-listener acceptors for the additional `listen` addresses (NG-25).
+///
+/// The primary listener keeps its own [`SharedTlsAcceptor`] so the rest of the
+/// process (ACME publication) can hold it directly; every other TLS listener
+/// registers its acceptor here and the reload path refreshes all of them.
+static LISTEN_ACCEPTORS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::BTreeMap<String, SharedTlsAcceptor>>,
+> = std::sync::OnceLock::new();
+
+fn listen_acceptors(
+) -> &'static std::sync::Mutex<std::collections::BTreeMap<String, SharedTlsAcceptor>> {
+    LISTEN_ACCEPTORS.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Register (or replace) the acceptor a listener group uses. Called once per
+/// non-primary TLS listener at startup, before the accept loop starts.
+pub fn register_listen_acceptor(listen: String, acceptor: SharedTlsAcceptor) {
+    let mut map = listen_acceptors()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.insert(listen, acceptor);
+}
+
+/// Re-prepare every registered listener acceptor from `config`.
+///
+/// The set of listeners cannot change on reload (a bind change is rejected with
+/// `EXY-RELOAD-0005`), so this only refreshes certificate material and SNI
+/// names for the addresses that already exist.
+pub fn prepare_registered_listen_acceptors(
+    config: &AppConfig,
+    tls_session_cache: &TlsSessionCache,
+) -> anyhow::Result<()> {
+    let acceptors: Vec<(String, SharedTlsAcceptor)> = {
+        let map = listen_acceptors()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.iter()
+            .map(|(listen, acceptor)| (listen.clone(), acceptor.clone()))
+            .collect()
+    };
+    for (listen, acceptor) in acceptors {
+        let prepared = prepare_tls_acceptor_for_listen(
+            config,
+            &listen,
+            tls_session_cache,
+            &acceptor.acme_alpn_store(),
+        )?;
+        acceptor.install(prepared);
+    }
+    Ok(())
+}
+
 /// Immediate TLS publish (ACME / certificate publication). Not used by Cap013 config reload.
 pub fn reload_tls_acceptor(
     config: &AppConfig,
@@ -513,6 +586,7 @@ pub fn reload_tls_acceptor(
     let prepared =
         prepare_tls_acceptor_with_acme(config, tls_session_cache, &tls_acceptor.acme_alpn_store())?;
     tls_acceptor.install(prepared);
+    prepare_registered_listen_acceptors(config, tls_session_cache)?;
     Ok(())
 }
 

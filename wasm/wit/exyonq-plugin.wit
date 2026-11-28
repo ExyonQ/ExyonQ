@@ -95,7 +95,7 @@ interface host-io {
     ) -> result<u32, string>;
 
     // Escribe bytes desde linear memory del guest directamente al socket.
-    // El core usa writev/io_uring para evitar copias kernel adicionales.
+    // El core usa writev para evitar copias kernel adicionales.
     write-conn-bytes: func(
         conn: conn-id,
         buf-ptr: u32,

@@ -20,15 +20,26 @@
 //! pinned to one selected endpoint. UDP sessions are capped per listener and
 //! expire after `idle_timeout_ms`; every relay has bounded buffers and a
 //! connect timeout inherited from `upstream.timeout_ms`.
+//!
+//! L4 hardening (rows 4.4–4.6 of the nginx parity matrix): a listener may
+//! carry an AP-05 `access` policy and `max_connections_per_ip`. Both are
+//! enforced in the accept/receive loop — before a relay task exists — so a
+//! rejected connection is dropped and the peer sees EOF immediately. The ACL
+//! is the same [`exyonq_module_api::CompiledAccessPolicy`] used for routes;
+//! country rules are resolved through a [`StreamCountryResolver`] (the
+//! compiled runtime plan in production) so L4 and HTTP share the MMDB and the
+//! `on_missing_db` policy.
 
 use crate::lifecycle::LifecycleState;
 use exyonq_config_ir::{
-    AdminEndpointState, Endpoint, StreamConfig, StreamProtocol, UpstreamConfig,
+    AdminEndpointState, Endpoint, RouteAccessConfig, StreamConfig, StreamProtocol, UpstreamConfig,
 };
 use exyonq_mod_proxy::selector::{EndpointAdmin, EndpointSelector};
 use exyonq_mod_proxy::{EndpointSpec, FailoverMode, PassivePeer, SelectionOutcome};
+use exyonq_module_api::CompiledAccessPolicy;
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -127,19 +138,173 @@ fn stream_endpoint_spec(endpoint: &Endpoint) -> EndpointSpec {
     }
 }
 
+/// Country lookup seam for the L4 access policy.
+///
+/// The compiled runtime plan implements this, so `[[stream]]` and `[[route]]`
+/// resolve the same MMDB with the same `on_missing_db` policy. Tests may pass
+/// their own resolver, but production must pass the plan.
+pub trait StreamCountryResolver: Send + Sync {
+    /// ISO 3166-1 alpha-2 code for `ip`, or `None` when the database has no
+    /// usable record.
+    fn country_code(&self, ip: IpAddr) -> Option<String>;
+    /// True when an unknown country must not fail a country rule
+    /// (`geoip.on_missing_db = "fail_open"`).
+    fn fail_open(&self) -> bool;
+    /// True when a country database is actually loaded.
+    fn geoip_available(&self) -> bool;
+}
+
+impl StreamCountryResolver for crate::RuntimePlan {
+    fn country_code(&self, ip: IpAddr) -> Option<String> {
+        self.geoip_country(ip)
+            .map(|country| country.code().to_string())
+    }
+
+    fn fail_open(&self) -> bool {
+        self.geoip_fail_open()
+    }
+
+    fn geoip_available(&self) -> bool {
+        self.geoip.is_some()
+    }
+}
+
+/// Compiled AP-05 policy for one listener plus its country source.
+struct StreamAccessPolicy {
+    policy: Arc<CompiledAccessPolicy>,
+    country: Option<Arc<dyn StreamCountryResolver>>,
+}
+
+impl StreamAccessPolicy {
+    fn compile(
+        name: &str,
+        config: &RouteAccessConfig,
+        country: Option<Arc<dyn StreamCountryResolver>>,
+    ) -> anyhow::Result<Self> {
+        let policy = CompiledAccessPolicy::compile(config)
+            .map_err(|err| anyhow::anyhow!("stream `{name}`: invalid access policy: {err}"))?;
+        Ok(Self {
+            policy: Arc::new(policy),
+            country,
+        })
+    }
+
+    /// AP-05 evaluation, mirroring the HTTP handler: with
+    /// `on_missing_db = "fail_open"` an unknown country skips country
+    /// constraints; otherwise a missing country fails a country-aware policy
+    /// closed. The method argument is empty because L4 has no HTTP method.
+    fn allows(&self, ip: IpAddr) -> bool {
+        let country = self
+            .country
+            .as_ref()
+            .and_then(|resolver| resolver.country_code(ip));
+        let fail_open = self
+            .country
+            .as_ref()
+            .is_some_and(|resolver| resolver.fail_open());
+        if country.is_none() && fail_open {
+            self.policy.allows_ignoring_country(ip, "")
+        } else {
+            self.policy.allows_with_country(ip, "", country.as_deref())
+        }
+    }
+}
+
+/// Concurrent-connection accounting for one remote IP on one listener.
+struct PerIpCounter {
+    limit: usize,
+    counts: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl PerIpCounter {
+    fn new(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            counts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Reserve one slot for `ip`. `None` means the per-IP cap is reached.
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<PerIpPermit> {
+        let mut counts = self.counts.lock().expect("L4 per-IP counter poisoned");
+        let count = counts.entry(ip).or_insert(0);
+        if *count >= self.limit {
+            return None;
+        }
+        *count += 1;
+        Some(PerIpPermit {
+            counter: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+/// One reserved per-IP slot. Dropping it releases the slot on every exit path
+/// (normal close, relay error, idle timeout, shutdown), so the counter cannot
+/// leak.
+struct PerIpPermit {
+    counter: Arc<PerIpCounter>,
+    ip: IpAddr,
+}
+
+impl Drop for PerIpPermit {
+    fn drop(&mut self) {
+        let mut counts = self
+            .counter
+            .counts
+            .lock()
+            .expect("L4 per-IP counter poisoned");
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
 /// Bind every configured L4 listener, then spawn its accept/receive loop.
 ///
 /// All binds happen before any task is spawned, so a bad listener is a
 /// startup/config error instead of a partially running L4 surface.
+///
+/// This entry point carries no GeoIP resolver: a listener whose `access` uses
+/// `country:XX` fails startup instead of running a policy it cannot evaluate.
+/// Use [`start_streams_with_country`] to supply the compiled runtime plan.
 pub async fn start_streams(
     streams: &[StreamConfig],
     upstreams: &HashMap<String, UpstreamConfig>,
     ops: Arc<LifecycleState>,
 ) -> anyhow::Result<Vec<std::net::SocketAddr>> {
+    start_streams_with_country(streams, upstreams, ops, None).await
+}
+
+/// [`start_streams`] with a country resolver for `access` country rules.
+///
+/// The resolver is captured at bind time. `[[stream]]` bind/upstream changes
+/// already require a restart (EXY-RELOAD-0005), so the L4 policy is never
+/// evaluated against a stale plan.
+pub async fn start_streams_with_country(
+    streams: &[StreamConfig],
+    upstreams: &HashMap<String, UpstreamConfig>,
+    ops: Arc<LifecycleState>,
+    country: Option<Arc<dyn StreamCountryResolver>>,
+) -> anyhow::Result<Vec<std::net::SocketAddr>> {
     let mut bound = Vec::with_capacity(streams.len());
     let mut addresses = Vec::with_capacity(streams.len());
+    let geoip_available = country
+        .as_ref()
+        .is_some_and(|resolver| resolver.geoip_available());
 
     for config in streams {
+        // Hardening surface: the deserializer already validated TOML input;
+        // repeat it here because `[[stream]]` can also be built in code.
+        config
+            .validate_access()
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        config
+            .validate_geoip(geoip_available)
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
         let upstream = upstreams.get(&config.upstream).ok_or_else(|| {
             anyhow::anyhow!(
                 "stream `{}` references unknown upstream `{}`",
@@ -149,6 +314,14 @@ pub async fn start_streams(
         })?;
         let pool = Arc::new(StreamPool::build(config, upstream)?);
         let idle = Duration::from_millis(config.idle_timeout_ms);
+        let access = config
+            .access
+            .as_ref()
+            .map(|access| {
+                StreamAccessPolicy::compile(&config.name, access, country.clone()).map(Arc::new)
+            })
+            .transpose()?;
+        let per_ip = config.max_connections_per_ip.map(PerIpCounter::new);
         match config.protocol {
             StreamProtocol::Tcp => {
                 let listener = TcpListener::bind(&config.listen).await?;
@@ -159,6 +332,8 @@ pub async fn start_streams(
                     listener,
                     pool,
                     idle,
+                    access,
+                    per_ip,
                 });
             }
             StreamProtocol::Udp => {
@@ -171,6 +346,8 @@ pub async fn start_streams(
                     pool,
                     idle,
                     max_sessions: config.max_sessions,
+                    access,
+                    per_ip,
                 });
             }
         }
@@ -183,10 +360,14 @@ pub async fn start_streams(
                 listener,
                 pool,
                 idle,
+                access,
+                per_ip,
             } => {
                 info!(
                     stream = %name,
                     listen = %listener.local_addr().map(|a| a.to_string()).unwrap_or_default(),
+                    access = access.is_some(),
+                    max_connections_per_ip = per_ip.as_ref().map(|counter| counter.limit),
                     "L4 TCP stream listening"
                 );
                 tokio::spawn(run_tcp_listener(
@@ -194,6 +375,8 @@ pub async fn start_streams(
                     listener,
                     pool,
                     idle,
+                    access,
+                    per_ip,
                     Arc::clone(&ops),
                 ));
             }
@@ -203,10 +386,14 @@ pub async fn start_streams(
                 pool,
                 idle,
                 max_sessions,
+                access,
+                per_ip,
             } => {
                 info!(
                     stream = %name,
                     listen = %socket.local_addr().map(|a| a.to_string()).unwrap_or_default(),
+                    access = access.is_some(),
+                    max_connections_per_ip = per_ip.as_ref().map(|counter| counter.limit),
                     "L4 UDP stream listening"
                 );
                 tokio::spawn(run_udp_listener(
@@ -215,6 +402,8 @@ pub async fn start_streams(
                     pool,
                     idle,
                     max_sessions,
+                    access,
+                    per_ip,
                     Arc::clone(&ops),
                 ));
             }
@@ -230,6 +419,8 @@ enum BoundStream {
         listener: TcpListener,
         pool: Arc<StreamPool>,
         idle: Duration,
+        access: Option<Arc<StreamAccessPolicy>>,
+        per_ip: Option<Arc<PerIpCounter>>,
     },
     Udp {
         name: String,
@@ -237,14 +428,19 @@ enum BoundStream {
         pool: Arc<StreamPool>,
         idle: Duration,
         max_sessions: usize,
+        access: Option<Arc<StreamAccessPolicy>>,
+        per_ip: Option<Arc<PerIpCounter>>,
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_tcp_listener(
     name: String,
     listener: TcpListener,
     pool: Arc<StreamPool>,
     idle: Duration,
+    access: Option<Arc<StreamAccessPolicy>>,
+    per_ip: Option<Arc<PerIpCounter>>,
     ops: Arc<LifecycleState>,
 ) {
     let mut shutdown = ops.shutdown_rx();
@@ -265,6 +461,36 @@ async fn run_tcp_listener(
                 continue;
             }
         };
+        // Access policy first: an unauthorised peer must not consume a per-IP
+        // slot or a lifecycle slot. Debug level so a port scan cannot flood
+        // the log; the capability gap (no L4 access log) is documented.
+        if let Some(access) = &access {
+            if !access.allows(peer.ip()) {
+                debug!(
+                    stream = %name,
+                    %peer,
+                    "L4 TCP connection rejected by access policy; closing"
+                );
+                drop(client);
+                continue;
+            }
+        }
+        let permit = match &per_ip {
+            Some(counter) => match counter.try_acquire(peer.ip()) {
+                Some(permit) => Some(permit),
+                None => {
+                    warn!(
+                        stream = %name,
+                        %peer,
+                        limit = counter.limit,
+                        "L4 TCP per-IP connection cap reached; closing connection"
+                    );
+                    drop(client);
+                    continue;
+                }
+            },
+            None => None,
+        };
         let token = match ops.try_enter() {
             Ok(token) => token,
             Err(_) => break,
@@ -273,11 +499,14 @@ async fn run_tcp_listener(
         let ops = Arc::clone(&ops);
         let name = name.clone();
         tokio::spawn(async move {
-            relay_tcp(name, client, peer, pool, idle, ops, token).await;
+            // The permit lives for the whole relay task and is released by
+            // `Drop` on every exit path.
+            relay_tcp(name, client, peer, pool, idle, ops, token, permit).await;
         });
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_tcp(
     name: String,
     client: TcpStream,
@@ -286,6 +515,7 @@ async fn relay_tcp(
     idle: Duration,
     ops: Arc<LifecycleState>,
     _token: crate::lifecycle::ConnectionLifecycleToken,
+    _permit: Option<PerIpPermit>,
 ) {
     if ops.shutdown_requested() {
         return;
@@ -361,6 +591,8 @@ async fn connect_tcp(target: &str, timeout: Duration) -> io::Result<TcpStream> {
 struct UdpSession {
     id: u64,
     tx: mpsc::Sender<Vec<u8>>,
+    /// Reserved per-IP slot, released when the session is removed.
+    _permit: Option<PerIpPermit>,
 }
 
 struct UdpRelay {
@@ -374,12 +606,15 @@ struct UdpRelay {
     ops: Arc<LifecycleState>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_udp_listener(
     name: String,
     socket: Arc<UdpSocket>,
     pool: Arc<StreamPool>,
     idle: Duration,
     max_sessions: usize,
+    access: Option<Arc<StreamAccessPolicy>>,
+    per_ip: Option<Arc<PerIpCounter>>,
     ops: Arc<LifecycleState>,
 ) {
     let sessions: Arc<Mutex<HashMap<std::net::SocketAddr, UdpSession>>> =
@@ -407,6 +642,19 @@ async fn run_udp_listener(
         if len == 0 {
             continue;
         }
+        // Access policy first; a denied datagram is dropped without creating
+        // state. UDP has no connection to close, so this is the observable
+        // rejection for the datagram transport.
+        if let Some(access) = &access {
+            if !access.allows(peer.ip()) {
+                debug!(
+                    stream = %name,
+                    %peer,
+                    "L4 UDP datagram rejected by access policy; dropping"
+                );
+                continue;
+            }
+        }
         let data = buf[..len].to_vec();
         let mut new_session = None;
         let tx = {
@@ -422,10 +670,32 @@ async fn run_udp_listener(
                     );
                     continue;
                 }
+                let permit = match &per_ip {
+                    Some(counter) => match counter.try_acquire(peer.ip()) {
+                        Some(permit) => Some(permit),
+                        None => {
+                            warn!(
+                                stream = %name,
+                                %peer,
+                                limit = counter.limit,
+                                "L4 UDP per-IP session cap reached; dropping datagram"
+                            );
+                            continue;
+                        }
+                    },
+                    None => None,
+                };
                 let id = next_id;
                 next_id = next_id.wrapping_add(1);
                 let (tx, rx) = mpsc::channel::<Vec<u8>>(UDP_SESSION_QUEUE);
-                guard.insert(peer, UdpSession { id, tx: tx.clone() });
+                guard.insert(
+                    peer,
+                    UdpSession {
+                        id,
+                        tx: tx.clone(),
+                        _permit: permit,
+                    },
+                );
                 new_session = Some((id, rx));
                 tx
             }

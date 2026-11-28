@@ -8,7 +8,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # Allow dead_code for env-gated epoll/io_uring paths (EXYONQ_EPOLL_*) that
+  # Allow dead_code for env-gated epoll/accept-pool paths (EXYONQ_EPOLL_*/EXYONQ_ACCEPT_POOL) that
   # compile on Linux but are only reachable via runtime flags, matching ci.yml.
   RUSTFLAGS: -Dwarnings -Adead_code
 

@@ -886,13 +886,13 @@ fn process_parsed_request(
 ) -> io::Result<()> {
     let body_start_len = conn.client_head.len().saturating_sub(parsed.header_end);
     if u64::try_from(body_start_len).map_or(true, |n| n > parsed.content_length) {
-        queue_error(conn, 400, "pipelining unsupported\n")?;
+        queue_error(conn, 400, "request body exceeds content-length\n")?;
         obs_error(
             conn,
             ctx.args,
             crate::obs::ObsEvent::FramingReject,
             400,
-            "pipelining",
+            "body_overrun",
         );
         return Ok(());
     }

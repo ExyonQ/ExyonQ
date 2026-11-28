@@ -17,7 +17,8 @@
 //! INTERNAL WORKSPACE PLATFORM CRATE
 //! NOT STABLE PUBLIC API
 //!
-//! PS3A-PM1/PM2: owns Linux `sync_accept` + `io_uring` accept workers.
+//! PS3A-PM1/PM2: owns Linux `sync_accept` + std accept-thread-pool workers.
+//! (The pool was misnamed `io_uring` until 0.9.4: no io_uring syscalls.)
 //! PS3A-PM3-R2: owns Linux `epoll` listen + keepalive FSM (single productive implementation).
 //! Consumes F1/F2 attach contracts + allowlisted module-api (`static_epoll` / `static_wire`).
 //! Policy via opaque [`PlatformConnectionEntry`] only (D1: platform → core).
@@ -41,6 +42,8 @@ use exyonq_module_api::static_epoll;
 use exyonq_module_api::static_wire;
 
 #[cfg(target_os = "linux")]
+use exyonq_core::server::register_accept_pool_start;
+#[cfg(target_os = "linux")]
 use exyonq_core::server::register_epoll_keepalive_enqueue;
 #[cfg(target_os = "linux")]
 use exyonq_core::server::register_epoll_keepalive_prepare;
@@ -51,8 +54,6 @@ use exyonq_core::server::register_epoll_keepalive_stop;
 #[cfg(target_os = "linux")]
 use exyonq_core::server::register_epoll_listen_start;
 #[cfg(target_os = "linux")]
-use exyonq_core::server::register_io_uring_start;
-#[cfg(target_os = "linux")]
 use exyonq_core::server::register_sync_accept_start;
 
 #[cfg(target_os = "linux")]
@@ -60,10 +61,10 @@ mod conn_pool;
 #[cfg(target_os = "linux")]
 mod epoll_worker;
 // Compiled on every host so the epoll header geometry is testable off Linux.
+#[cfg(target_os = "linux")]
+mod accept_pool_worker;
 #[cfg(any(target_os = "linux", test))]
 mod header_geometry;
-#[cfg(target_os = "linux")]
-mod io_uring_worker;
 #[cfg(target_os = "linux")]
 mod linux_bind;
 #[cfg(target_os = "linux")]
@@ -85,7 +86,7 @@ pub fn ensure_composition_link() {
     #[cfg(target_os = "linux")]
     {
         register_sync_accept_start(sync_accept::start_sync_accept_workers);
-        register_io_uring_start(io_uring_worker::start_io_uring_workers);
+        register_accept_pool_start(accept_pool_worker::start_accept_pool_workers);
         register_epoll_listen_start(epoll_worker::start_epoll_listen_workers);
         register_epoll_keepalive_prepare(epoll_worker::prepare_keepalive_pool);
         register_epoll_keepalive_signal_stop(epoll_worker::signal_keepalive_pool_stop);
@@ -205,10 +206,10 @@ mod tests {
         let (_s, peer) = listener.accept().unwrap();
         let pref = Some((Bytes::from_static(b"GET /"), Bytes::new()));
         let conn =
-            accepted_connection_from_pair(client, peer, pref.clone(), TransportKind::IoUring);
+            accepted_connection_from_pair(client, peer, pref.clone(), TransportKind::AcceptPool);
         assert_eq!(conn.peer, peer);
         assert_eq!(conn.prefetched, pref);
-        assert_eq!(conn.transport, TransportKind::IoUring);
+        assert_eq!(conn.transport, TransportKind::AcceptPool);
     }
 
     #[test]
@@ -218,10 +219,10 @@ mod tests {
     }
 
     #[test]
-    fn pm2_io_uring_module_present() {
+    fn pm2_accept_pool_module_present() {
         #[cfg(target_os = "linux")]
         {
-            let _ = io_uring_worker::start_io_uring_workers
+            let _ = accept_pool_worker::start_accept_pool_workers
                 as fn(
                     std::net::SocketAddr,
                     usize,

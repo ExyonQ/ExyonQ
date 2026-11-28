@@ -181,7 +181,7 @@ pub fn keepalive_handoff_enabled() -> bool {
     (epoll_hooks().keepalive_handoff_enabled)()
 }
 
-/// Blocking wire serve hook (sync accept / io_uring path) — no `StaticRoot` in core.
+/// Blocking wire serve hook (sync accept / accept-pool path) — no `StaticRoot` in core.
 #[cfg(target_os = "linux")]
 pub struct StaticWireServeHooks {
     pub serve_blocking_sync: fn(

@@ -45,7 +45,7 @@ fn facade_accept_loop(
             stream,
             peer,
             None,
-            TransportKind::IoUring,
+            TransportKind::AcceptPool,
         )) {
             ConnectionServeOutcome::Completed
             | ConnectionServeOutcome::ConnectionClosed(_)
@@ -167,7 +167,7 @@ fn ps2_iu2_non_transient_listener_error_still_fatal() {
 }
 
 #[test]
-fn ps1a_io_uring_admission_drain_waits_for_token() {
+fn ps1a_accept_pool_admission_drain_waits_for_token() {
     let ops = LifecycleState::new();
     let token = ops.try_enter().expect("enter");
     ops.start_drain();

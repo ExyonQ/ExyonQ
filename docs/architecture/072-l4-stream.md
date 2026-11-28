@@ -138,3 +138,36 @@ bench host (13/13, `RESULT=PASS OL-04`) and fails only in the runner. They stay
 open and are not attributed to the stream proxy. The per-run logs live in
 `target/ng20-*.log` (untracked); the tracked record is
 `docs/releases/0.9.2-release-evidence.md`.
+
+
+## L4 hardening (0.9.4)
+
+A `[[stream]]` listener may now restrict who can use it:
+
+```toml
+[[stream]]
+name = "mysql"
+listen = "127.0.0.1:3306"
+upstream = "mysql-pool"
+max_connections_per_ip = 32
+
+[stream.access]
+deny = ["0.0.0.0/8", "169.254.0.0/16"]
+[[upstream]]
+name = "mysql-pool"
+
+[[upstream.endpoints]]
+id = "mysql-a"
+address = "127.0.0.1"
+port = 3307
+```
+
+- `max_connections_per_ip` caps concurrent connections per remote IP (TCP
+  connections, UDP sessions) and is enforced on accept, before a relay exists.
+- `[stream.access]` is the AP-05 policy reused from routes: `allow`/`deny`
+  lists (deny wins), ordered `rules`, and `country:XX` when the GeoIP module is
+  enabled. `methods` is rejected because a raw stream has no HTTP method.
+- Rejection is a closed connection before any byte reaches the backend.
+
+See `docs/architecture/087-l4-stream-hardening.md` for the design, the
+integration tests and the limits (no L4 variables/maps).

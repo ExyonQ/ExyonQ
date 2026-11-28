@@ -65,7 +65,8 @@ pub enum ParseError {
 ///
 /// Returns `Incomplete` until `\r\n\r\n` is present.
 /// Bytes after `header_end` are either the start of a declared CL body or
-/// unsupported pipelining; the caller owns that policy.
+/// bytes beyond the declared body are a framing reject; the caller owns that
+/// policy and answers 400 instead of splicing them into the next request.
 pub fn try_parse_request(buf: &[u8]) -> Result<ParsedRequest, ParseError> {
     let header_end = find_header_end(buf).ok_or(ParseError::Incomplete)?;
     if header_end > MAX_HEADER_BYTES + MAX_REQUEST_LINE + 4 {
