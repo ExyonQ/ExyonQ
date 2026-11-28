@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Canonical extension → `Content-Type` table.
 //!
 //! Single source of truth for every path that emits a static representation

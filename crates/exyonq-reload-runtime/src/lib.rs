@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 /*
  * Copyright 2026 Antonio Cantallops Alba
  *
