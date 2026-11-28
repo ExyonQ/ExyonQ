@@ -447,7 +447,7 @@ pub async fn serve_blocking_pool(
     }
 }
 
-/// KD2_TEMPORARY_SHIM: sync accept / io_uring handoff until wire trait (KD2.5).
+/// KD2_TEMPORARY_SHIM: sync accept / accept-pool handoff until wire trait (KD2.5).
 /// Cross-crate visibility required; core exposes via `static_conn` shim as `pub(crate)` only.
 #[cfg(target_os = "linux")]
 #[doc(hidden)]

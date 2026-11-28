@@ -30,8 +30,8 @@ pub mod proxy_protocol;
 pub(crate) mod proxy_request_body;
 #[cfg(target_os = "linux")]
 pub use hyper_handoff::{spawn_hyper_handoff, xff_from_peer};
+pub mod accept_pool_start;
 pub mod epoll_start;
-pub mod io_uring_start;
 #[cfg(target_os = "linux")]
 pub mod os_worker_guard;
 pub mod runtime_parallelism;
@@ -50,6 +50,9 @@ mod ps2_iu2_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod ps3a_epoll_fsm_twin_tests;
 
+pub use accept_pool_start::accept_pool_env_enabled;
+#[cfg(target_os = "linux")]
+pub use accept_pool_start::register_accept_pool_start;
 pub use epoll_start::{epoll_listen_env_enabled, epoll_static_env_enabled};
 #[cfg(target_os = "linux")]
 pub use epoll_start::{
@@ -61,9 +64,6 @@ pub use io::header_read_timeout;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub use io::reset_header_read_timeout_cache_for_tests;
-pub use io_uring_start::io_uring_env_enabled;
-#[cfg(target_os = "linux")]
-pub use io_uring_start::register_io_uring_start;
 #[cfg(target_os = "linux")]
 pub use os_worker_guard::OsWorkerGuard;
 pub use runtime_parallelism::{
@@ -103,11 +103,16 @@ use tokio::net::{TcpListener, TcpSocket};
 use tracing::{info, warn};
 use wire_dispatch::{dispatch_stream, dispatch_tcp, WireDispatchContext};
 
-/// Run the configured HTTP listener until shutdown.
+/// Run the configured HTTP listeners until shutdown.
+///
+/// Production entry point: every distinct `[[server]] listen` keeps its own
+/// address and gets its own socket (NG-25). Do not route this through
+/// [`run_on`] — that helper pins all servers to one address for tests and
+/// would silently collapse a multi-listener config into the primary one.
 pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     install_rustls_provider();
     let listen = config.primary_listen_addr()?;
-    run_on(listen, config).await
+    run_on_impl(listen, None, config).await
 }
 
 async fn bind_tuned(addr: SocketAddr) -> std::io::Result<TcpListener> {
@@ -600,7 +605,27 @@ async fn run_on_impl(
     let mut extra_tasks = Vec::with_capacity(extra_listens.len());
     if !extra_listens.is_empty() {
         for addr in extra_listens {
-            let acceptor = config.listen_uses_tls(addr).then(|| shared_tls.clone());
+            // A non-primary TLS listener needs its OWN acceptor: the primary
+            // one only carries the certificates of the primary listen group.
+            let acceptor = if config.listen_uses_tls(addr) {
+                let listen_acceptor = SharedTlsAcceptor::new();
+                let prepared = reload::prepare_tls_acceptor_for_listen(
+                    &config,
+                    &addr.to_string(),
+                    &tls_session_cache,
+                    &listen_acceptor.acme_alpn_store(),
+                )?;
+                let Some(prepared) = prepared else {
+                    anyhow::bail!(
+                        "listen {addr}: HTTP/TLS listener configured but no certificate material"
+                    );
+                };
+                listen_acceptor.install(Some(prepared));
+                reload::register_listen_acceptor(addr.to_string(), listen_acceptor.clone());
+                Some(listen_acceptor)
+            } else {
+                None
+            };
             let listener = bind_tuned(addr).await?;
             info!(
                 %addr,
@@ -936,9 +961,9 @@ async fn run_on_impl(
     crate::worker_memory::set_server_worker_count(workers);
     let tls_on_listen = shared_tls.snapshot().is_some();
     #[cfg(target_os = "linux")]
-    let use_io_uring = io_uring_start::io_uring_env_enabled(tls_on_listen);
+    let use_accept_pool = accept_pool_start::accept_pool_env_enabled(tls_on_listen);
     #[cfg(not(target_os = "linux"))]
-    let use_io_uring = false;
+    let use_accept_pool = false;
     #[cfg(target_os = "linux")]
     let epoll_keepalive =
         !config.waf.enabled && epoll_start::epoll_static_env_enabled(tls_on_listen);
@@ -950,7 +975,7 @@ async fn run_on_impl(
     let use_epoll = false;
     #[cfg(target_os = "linux")]
     let use_sync_accept =
-        !use_io_uring && !use_epoll && sync_accept_start::sync_accept_env_enabled(tls_on_listen);
+        !use_accept_pool && !use_epoll && sync_accept_start::sync_accept_env_enabled(tls_on_listen);
     #[cfg(not(target_os = "linux"))]
     let use_sync_accept = false;
     #[cfg(target_os = "linux")]
@@ -958,7 +983,7 @@ async fn run_on_impl(
     // reach Cap067 sendfile via register_sendfile_from_tokio_first — that requires the
     // divert/keepalive pool even when EPOLL_LISTEN owns accept. Without it, P1 falls to
     // Hyper (~140k vs ~280k Cap067). geom4: 4 listen + 4 pool is intentional (not 8+8).
-    let epoll_keepalive_active = epoll_keepalive && !use_io_uring;
+    let epoll_keepalive_active = epoll_keepalive && !use_accept_pool;
     #[cfg(not(target_os = "linux"))]
     let epoll_keepalive_active = false;
     #[cfg(target_os = "linux")]
@@ -973,7 +998,7 @@ async fn run_on_impl(
         sync_accept = use_sync_accept,
         epoll_static = use_epoll,
         epoll_keepalive = epoll_keepalive_active,
-        io_uring = use_io_uring,
+        accept_pool = use_accept_pool,
         sdp_p1 = use_sdp,
         "exyonq listening"
     );
@@ -994,7 +1019,7 @@ async fn run_on_impl(
     // PS3A-F3 I7 / PS1C-FACADE / PS3A-PM1: composition builds executor; sync_accept takes facade Arc.
     #[cfg(target_os = "linux")]
     let connection_executor =
-        if epoll_keepalive_active || use_io_uring || use_epoll || use_sync_accept {
+        if epoll_keepalive_active || use_accept_pool || use_epoll || use_sync_accept {
             Some(Arc::new(connection_executor::CoreConnectionExecutor::new(
                 reload::SharedServerState::clone(&shared),
                 proxy_client.clone(),
@@ -1005,15 +1030,16 @@ async fn run_on_impl(
             None
         };
     #[cfg(target_os = "linux")]
-    let platform_entry = if use_sync_accept || use_io_uring || use_epoll || epoll_keepalive_active {
-        Some(Arc::new(
-            crate::kernel::PlatformConnectionEntry::from_executor(Arc::clone(
-                connection_executor.as_ref().expect("connection executor"),
-            )),
-        ))
-    } else {
-        None
-    };
+    let platform_entry =
+        if use_sync_accept || use_accept_pool || use_epoll || epoll_keepalive_active {
+            Some(Arc::new(
+                crate::kernel::PlatformConnectionEntry::from_executor(Arc::clone(
+                    connection_executor.as_ref().expect("connection executor"),
+                )),
+            ))
+        } else {
+            None
+        };
 
     // Cap067 divert pool: Tokio→OS-thread handoff for sendfile after Hyper wire plan.
     // Also required under EPOLL_LISTEN=1 so WouldBlock→Hyper static can divert (P1).
@@ -1027,7 +1053,7 @@ async fn run_on_impl(
 
     #[cfg(target_os = "linux")]
     if use_sdp {
-        // Exclusive accept: do not start Tokio/epoll/io_uring listeners on this bind.
+        // Exclusive accept: do not start Tokio/epoll/accept-pool listeners on this bind.
         let sdp = sdp_start::start_sdp(
             listen,
             reload::SharedServerState::clone(&shared),
@@ -1045,9 +1071,10 @@ async fn run_on_impl(
     }
 
     #[cfg(target_os = "linux")]
-    if use_io_uring {
-        let entry = platform_entry.expect("platform entry for io_uring");
-        let workers_handle = io_uring_start::start_registered_io_uring(listen, workers, entry)?;
+    if use_accept_pool {
+        let entry = platform_entry.expect("platform entry for accept pool");
+        let workers_handle =
+            accept_pool_start::start_registered_accept_pool(listen, workers, entry)?;
         LifecycleState::wait_for_shutdown(&ops).await;
         info!("shutdown requested, stopping listener");
         workers_handle.signal_stop();

@@ -91,9 +91,14 @@ one worker per detected CPU up to 16. The memory harness for defaults is
 `scripts/e2e/worker-memory-e2e.sh`, which compares idle and concurrent RSS
 against `exyonq_worker_pool_resident_memory_bytes{workers="N"}` on native Linux.
 
-Measurement status: **NOT EXECUTED in this increment.** It needs a native Linux
-amd64/arm64 host; Docker Desktop on macOS is not canonical Linux evidence, so no
-RSS figure is claimed here.
+Measurement status: **now measured for idle keep-alive connections** on
+netcup (native Linux amd64, 2026-11-28): 10,000 real HTTP/1.1 keep-alive
+connections cost **502,604 KiB RSS delta (~490.8 MiB, ≈50.3 KiB per
+connection)** with exactly 10,000 file descriptors, measured by
+`scripts/e2e/keepalive-memory-probe.py` (evidence
+`docs/architecture/088-sni-evidence-and-keepalive-memory.md`). The worker
+geometry comparison (`worker-memory-e2e.sh`) is still **NOT EXECUTED** in this
+increment; it needs native Linux amd64/arm64 and is not claimed here.
 
 ## Verification
 

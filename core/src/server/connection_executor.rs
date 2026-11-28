@@ -236,7 +236,7 @@ impl CoreConnectionExecutor {
                 }
             }
 
-            // Inline health wire (io_uring / shared static_epoll path) before blocking pool.
+            // Inline health wire (accept-pool / shared static_epoll path) before blocking pool.
             match static_epoll::try_write_inline_wire_response(
                 site_slot,
                 conn.stream.as_raw_fd(),

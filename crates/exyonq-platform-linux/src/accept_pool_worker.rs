@@ -13,10 +13,15 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-//! Linux io_uring accept workers (PS3A-PM2): accept + facade serve.
+//! Linux std accept-thread-pool workers (PS3A-PM2): accept + facade serve.
+//!
+//! NOT io_uring: each worker blocks on `TcpListener::accept()` and hands the
+//! connection to the platform entry. Renamed from `io_uring_worker` in 0.9.4;
+//! see `docs/architecture/089-accept-pool-naming.md`.
 //!
 //! INTERNAL WORKSPACE PLATFORM CRATE — NOT STABLE PUBLIC API
-//! Single productive implementation (moved from `exyonq-core::server::io_uring_worker`).
+//! Single productive implementation (moved from `exyonq-core::server`, the
+//! module was called `io_uring_worker` there before the 0.9.4 rename).
 //!
 //! IU2: connection-local WouldBlock/timeout outcomes never kill this loop — only listener Err does.
 //! Policy remains in `PlatformConnectionEntry` / core executor.
@@ -33,8 +38,8 @@ use std::sync::Arc;
 use std::thread;
 use tracing::warn;
 
-/// Productive io_uring-mode starter registered at composition root.
-pub fn start_io_uring_workers(
+/// Productive accept-pool starter registered at composition root.
+pub fn start_accept_pool_workers(
     listen: SocketAddr,
     workers: usize,
     entry: Arc<PlatformConnectionEntry>,
@@ -50,8 +55,8 @@ pub fn start_io_uring_workers(
         let shutdown = Arc::clone(&shutdown);
         let entry = Arc::clone(&entry);
         handles.push(thread::spawn(move || {
-            if let Err(err) = uring_accept_loop(listener, shutdown, entry) {
-                warn!(%err, "io_uring static worker stopped");
+            if let Err(err) = accept_pool_loop(listener, shutdown, entry) {
+                warn!(%err, "accept-pool worker stopped");
             }
         }));
     }
@@ -59,7 +64,7 @@ pub fn start_io_uring_workers(
     Ok(OsWorkerGuard::new(shutdown, handles, listeners))
 }
 
-fn uring_accept_loop(
+fn accept_pool_loop(
     listener: TcpListener,
     shutdown: Arc<AtomicBool>,
     entry: Arc<PlatformConnectionEntry>,
@@ -75,7 +80,7 @@ fn uring_accept_loop(
             stream,
             peer,
             None,
-            TransportKind::IoUring,
+            TransportKind::AcceptPool,
         )) {
             ConnectionServeOutcome::Completed
             | ConnectionServeOutcome::ConnectionClosed(_)
@@ -93,7 +98,7 @@ mod tests {
     #[test]
     fn pm2_loop_survives_connection_closed_outcomes_structurally() {
         // Compile/shape proof: starter signature is facade-only (no SharedServerState).
-        let _ = start_io_uring_workers
+        let _ = start_accept_pool_workers
             as fn(SocketAddr, usize, Arc<PlatformConnectionEntry>) -> io::Result<OsWorkerGuard>;
         let _ = AtomicUsize::new(0);
     }
