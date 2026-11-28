@@ -7,10 +7,14 @@
 # when the set grows. Shrinking the baseline is always allowed (and reported).
 #
 # Usage:
-#   unsafe-allowlist-gate.sh --tree DIR [--baseline FILE] [--strict]
+#   unsafe-allowlist-gate.sh --tree DIR [--baseline FILE] [--strict] [--fail-on-stale]
 #   unsafe-allowlist-gate.sh --selftest
 #
-# Exit: 0 pass, 1 new/growing unsafe outside the allowlist (or --strict hit).
+# --fail-on-stale turns a stale baseline entry (a file that shrank or no longer
+# exists) into a failure, so the ratchet cannot rot silently.
+#
+# Exit: 0 pass, 1 new/growing unsafe outside the allowlist, a stale baseline
+# with --fail-on-stale, or --strict hit.
 set -euo pipefail
 LC_ALL=C
 export LC_ALL
@@ -21,6 +25,7 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TREE=""
 BASELINE=""
 STRICT=0
+FAIL_ON_STALE=0
 SELFTEST=0
 
 while [[ $# -gt 0 ]]; do
@@ -28,8 +33,9 @@ while [[ $# -gt 0 ]]; do
     --tree) TREE="${2:?}"; shift 2 ;;
     --baseline) BASELINE="${2:?}"; shift 2 ;;
     --strict) STRICT=1; shift ;;
+    --fail-on-stale) FAIL_ON_STALE=1; shift ;;
     --selftest) SELFTEST=1; shift ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -136,6 +142,11 @@ run_gate() {
   done <<<"$expected"
 
   echo "BASELINE_STALE_ENTRIES=$stale"
+  if [[ "$FAIL_ON_STALE" == "1" && "$stale" -gt 0 ]]; then
+    echo "UNSAFE_ALLOWLIST_GATE=FAIL"
+    echo "STALE_BASELINE_ENTRIES=$stale"
+    return 1
+  fi
   if [[ "$failures" -gt 0 ]]; then
     echo "UNSAFE_ALLOWLIST_GATE=FAIL"
     echo "NEW_UNSAFE_OUTSIDE_ALLOWLIST=$failures"
@@ -192,6 +203,14 @@ selftest() {
     status=1
   else
     echo "SELFTEST_PASS strict_must_fail"
+  fi
+
+  printf '1 core/src/gone.rs\n' >"$tmp/baseline_stale.txt"
+  if ( TREE="$tmp/clean"; STRICT=0; BASELINE="$tmp/baseline_stale.txt"; FAIL_ON_STALE=1; run_gate "$TREE" "$BASELINE" ) >/dev/null; then
+    echo "SELFTEST_FAIL stale_baseline_must_fail"
+    status=1
+  else
+    echo "SELFTEST_PASS stale_baseline_must_fail"
   fi
 
   echo "UNSAFE_ALLOWLIST_GATE_SELFTEST=$([[ $status -eq 0 ]] && echo PASS || echo FAIL)"

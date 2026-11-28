@@ -17,5 +17,3 @@
 9 crates/exyonq-mod-static/src/sendfile.rs
 6 crates/exyonq-mod-static/src/sendfile_fsm.rs
 1 crates/exyonq-mod-static/src/wire_conn.rs
-3 crates/exyonq-ops-runtime/src/control_socket.rs
-3 tools/upstream/src/main.rs
