@@ -23,6 +23,10 @@
 mod fd;
 #[cfg(unix)]
 mod flock;
+#[cfg(unix)]
+mod fs;
+#[cfg(unix)]
+mod map;
 #[cfg(target_os = "linux")]
 mod net;
 #[cfg(target_os = "linux")]
@@ -41,6 +45,10 @@ mod read_buf;
 pub use fd::{close_raw_fd, dup_raw_fd, set_nonblocking};
 #[cfg(unix)]
 pub use flock::try_flock_exclusive;
+#[cfg(unix)]
+pub use fs::mkfifo;
+#[cfg(unix)]
+pub use map::map_file_readonly;
 #[cfg(target_os = "linux")]
 pub use net::{
     send_all_nosignal, send_once_nosignal, send_once_with_flags, send_vectored_nosignal,
@@ -49,7 +57,7 @@ pub use net::{
 #[cfg(target_os = "linux")]
 pub use openat2::{openat2_beneath, openat2_rdonly_beneath, Openat2Error};
 #[cfg(target_os = "linux")]
-pub use sendfile::{sendfile64_step, SendfileStep};
+pub use sendfile::{sendfile64_step, sendfile_step, SendfileStep};
 #[cfg(target_os = "linux")]
 pub use stat::{fstatat_no_follow, FileIdentity};
 #[cfg(unix)]

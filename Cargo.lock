@@ -1444,6 +1444,7 @@ name = "exyonq-linux-ffi"
 version = "0.9.3"
 dependencies = [
  "libc",
+ "memmap2",
  "tokio",
 ]
 
@@ -1559,7 +1560,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "libc",
- "memmap2",
  "sha2 0.11.1",
  "tempfile",
  "thiserror",

@@ -134,7 +134,7 @@ jobs:
       - name: unsafe-allowlist selftest + tree (ADR-045)
         run: |
           bash scripts/gates/unsafe-allowlist-gate.sh --selftest
-          bash scripts/gates/unsafe-allowlist-gate.sh --tree . --fail-on-stale
+          bash scripts/gates/unsafe-allowlist-gate.sh --tree . --strict
       - name: publication-privacy selftest + release material (rule 135)
         run: |
           bash scripts/gates/publication-privacy-gate.sh --selftest

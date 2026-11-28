@@ -8,5 +8,3 @@
 # pre-existing debt recorded below: the gate fails when the count grows or a new
 # file appears, and reports entries that can be removed so this list shrinks.
 # Do not add lines without an ADR revision.
-3 crates/exyonq-cfd-dataplane/src/static_serve.rs
-1 crates/exyonq-mod-static/src/root.rs

@@ -18,20 +18,20 @@ totals and the gate agree.
 ## Current baseline (2026-11-28)
 
 ```text
-files=636
-lines=216310
-unsafe_constructs=54
-unsafe_blocks=53
-unsafe_block_lines=232
-unsafe_block_code_lines=191
-unsafe_block_pct=0.0883
+files=638
+lines=216409
+unsafe_constructs=53
+unsafe_blocks=52
+unsafe_block_lines=234
+unsafe_block_code_lines=192
+unsafe_block_pct=0.0887
 files_with_unsafe=13
-allowlist_constructs=50
-outside_allowlist_constructs=4
+allowlist_constructs=53
+outside_allowlist_constructs=0
 ```
 
-Four packages contain `unsafe`: `exyonq-mod-static`, `exyonq-linux-ffi`,
-`exyonq-platform-linux` and `exyonq-cfd-dataplane`. The other 52 carry
+Two packages contain `unsafe`: `exyonq-linux-ffi` (the capsule) and
+`exyonq-platform-linux` (temporary allowlist). The other 54 carry
 `#![forbid(unsafe_code)]`.
 
 Re-run the command before quoting these numbers; the tree moves.
@@ -73,7 +73,7 @@ Re-run the command before quoting these numbers; the tree moves.
 Safe Rust removes data races, out-of-bounds access, use-after-free and
 double-free from the code outside `unsafe`. It does not remove logic bugs:
 path traversal, SSRF, request smuggling, authentication mistakes or XSS are
-still possible in a fully safe Rust proxy. The 4 ratcheted constructs outside
-the FFI capsule (mmap, static serve) are
-exactly where a memory bug could still live, and they are the first review
-target.
+still possible in a fully safe Rust proxy. No ratcheted construct remains
+outside the FFI capsule: every syscall `unsafe` lives in `exyonq-linux-ffi` or
+the temporary `exyonq-platform-linux` crate, and any new `unsafe` outside them
+fails the gate.

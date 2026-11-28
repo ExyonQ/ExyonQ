@@ -162,17 +162,17 @@ mod sendfile_test_seam {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_sendfile(out_fd: i32, in_fd: i32, off: &mut libc::off_t, count: usize) -> isize {
+fn linux_sendfile(
+    out_fd: i32,
+    in_fd: i32,
+    off: &mut libc::off_t,
+    count: usize,
+) -> io::Result<exyonq_linux_ffi::SendfileStep> {
     #[cfg(feature = "test-utils")]
     if let Some(errno) = sendfile_test_seam::take_sendfile_errno_override() {
-        // SAFETY: POSIX thread-local errno location for this thread.
-        unsafe {
-            *libc::__errno_location() = errno;
-        }
-        return -1;
+        return Err(io::Error::from_raw_os_error(errno));
     }
-    // SAFETY: caller guarantees valid fds and `off` for the duration of the call.
-    unsafe { libc::sendfile(out_fd, in_fd, off, count) }
+    exyonq_linux_ffi::sendfile_step(out_fd, in_fd, off, count)
 }
 
 #[cfg(target_os = "linux")]
@@ -188,27 +188,27 @@ pub fn send_static_body_sendfile<W: Write + std::os::fd::AsRawFd>(
         let mut off = libc::off_t::try_from(*offset)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
         let count = usize::try_from((*remaining).min(usize::MAX as u64)).unwrap_or(usize::MAX);
-        let n = linux_sendfile(out.as_raw_fd(), file.as_raw_fd(), &mut off, count);
-        if n > 0 {
-            let wrote = u64::try_from(n).unwrap_or(0);
-            *offset = (*offset).saturating_add(wrote);
-            *remaining = (*remaining).saturating_sub(wrote);
-            continue;
-        }
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "static file truncated during sendfile",
-            ));
-        }
-        let e = io::Error::last_os_error();
-        match e.raw_os_error() {
-            Some(libc::EAGAIN) => return Ok(StaticWrite::Pending),
-            Some(libc::EINTR) => continue,
-            Some(libc::EINVAL) | Some(libc::ENOSYS) => {
-                return send_static_body_pread(out, file, offset, remaining);
+        match linux_sendfile(out.as_raw_fd(), file.as_raw_fd(), &mut off, count) {
+            Ok(exyonq_linux_ffi::SendfileStep::Progress(n)) => {
+                let wrote = u64::try_from(n).unwrap_or(0);
+                *offset = (*offset).saturating_add(wrote);
+                *remaining = (*remaining).saturating_sub(wrote);
+                continue;
             }
-            _ => return Err(e),
+            Ok(exyonq_linux_ffi::SendfileStep::Done) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "static file truncated during sendfile",
+                ));
+            }
+            Ok(exyonq_linux_ffi::SendfileStep::Parked) => return Ok(StaticWrite::Pending),
+            Err(e) => match e.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EINVAL) | Some(libc::ENOSYS) => {
+                    return send_static_body_pread(out, file, offset, remaining);
+                }
+                _ => return Err(e),
+            },
         }
     }
     Ok(StaticWrite::Complete)
@@ -540,9 +540,7 @@ mod tests {
             use std::os::unix::ffi::OsStrExt;
             let fifo_path = dir.path().join("pipe");
             let c = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
-            // SAFETY: path is a valid NUL-terminated test path; mode is a standard FIFO mode.
-            let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
-            assert_eq!(rc, 0);
+            exyonq_linux_ffi::mkfifo(&c, 0o600).unwrap();
             let err = open_static(&policy(dir.path()), "/static", "/static/pipe").unwrap_err();
             assert!(matches!(err, StaticErr::Forbidden));
         }

@@ -112,7 +112,9 @@ PY
 read_baseline() {
   local file="$1"
   [[ -f "$file" ]] || return 0
-  grep -vE '^\s*(#|$)' "$file" | awk '{print $1" "$2}'
+  # An empty (comment-only) baseline is valid: grep exits 1 when nothing is
+  # selected, which must not abort the gate under `set -e`.
+  grep -vE '^\s*(#|$)' "$file" | awk '{print $1" "$2}' || true
 }
 
 run_gate() {
@@ -262,6 +264,14 @@ selftest() {
     status=1
   else
     echo "SELFTEST_PASS missing_safety_must_fail"
+  fi
+
+  printf '# comment-only baseline\n' >"$tmp/baseline_empty.txt"
+  if ! ( TREE="$tmp/clean"; STRICT=0; BASELINE="$tmp/baseline_empty.txt"; run_gate "$TREE" "$BASELINE" ) >/dev/null; then
+    echo "SELFTEST_FAIL empty_baseline_must_pass"
+    status=1
+  else
+    echo "SELFTEST_PASS empty_baseline_must_pass"
   fi
 
   echo "UNSAFE_ALLOWLIST_GATE_SELFTEST=$([[ $status -eq 0 ]] && echo PASS || echo FAIL)"
