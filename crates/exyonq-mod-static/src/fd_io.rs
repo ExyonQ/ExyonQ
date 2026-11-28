@@ -17,48 +17,5 @@
 
 #[cfg(target_os = "linux")]
 pub fn write_response_fd(fd: i32, buf: &[u8]) -> std::io::Result<()> {
-    if buf.len() <= 16 * 1024 {
-        write_once_fd(fd, buf)
-    } else {
-        write_all_fd(fd, buf)
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn write_once_fd(fd: i32, buf: &[u8]) -> std::io::Result<()> {
-    let written = unsafe {
-        // SAFETY: `fd` is owned by the caller and open for writing; `buf` is a
-        // live slice covering exactly `buf.len()` readable bytes.
-        libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len())
-    };
-    if written < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if written as usize != buf.len() {
-        write_all_fd(fd, &buf[written as usize..])
-    } else {
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn write_all_fd(fd: i32, mut buf: &[u8]) -> std::io::Result<()> {
-    while !buf.is_empty() {
-        let written = unsafe {
-            // SAFETY: `fd` is owned by the caller and open for writing; `buf` is a
-            // live slice covering exactly `buf.len()` readable bytes.
-            libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len())
-        };
-        if written < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if written == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WriteZero,
-                "write returned 0",
-            ));
-        }
-        buf = &buf[written as usize..];
-    }
-    Ok(())
+    exyonq_linux_ffi::write_all_fd(fd, buf)
 }

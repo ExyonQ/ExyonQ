@@ -1551,6 +1551,7 @@ dependencies = [
  "brotli",
  "bytes",
  "exyonq-cache",
+ "exyonq-linux-ffi",
  "exyonq-mime",
  "exyonq-module-api",
  "flate2",

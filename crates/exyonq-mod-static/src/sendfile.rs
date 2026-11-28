@@ -736,27 +736,9 @@ mod cause2_request_count_tests {
         writer.set_nonblocking(false)?;
         reader.set_nonblocking(false)?;
         // Enlarge buffers so a single sendfile can complete when kernel allows.
-        unsafe {
-            // SAFETY: `writer` and `reader` are live sockets; both `c_int`
-            // sizes and their pointers are valid for the two calls.
-            let fd = writer.as_raw_fd();
-            let sz: libc::c_int = 2 * 1024 * 1024;
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                &sz as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            let rfd = reader.as_raw_fd();
-            libc::setsockopt(
-                rfd,
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                &sz as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
+        let sz: libc::c_int = 2 * 1024 * 1024;
+        let _ = exyonq_linux_ffi::set_socket_buffer(writer.as_raw_fd(), true, sz);
+        let _ = exyonq_linux_ffi::set_socket_buffer(reader.as_raw_fd(), false, sz);
         let out_fd = writer.as_raw_fd();
         let in_fd = asset.file.as_raw_fd();
         write_sendfile_fd(out_fd, in_fd, asset.header.as_ref(), asset.body_len)?;

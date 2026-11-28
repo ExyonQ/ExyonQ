@@ -36,11 +36,14 @@ mod umask;
 mod read_buf;
 
 #[cfg(target_os = "linux")]
-pub use fd::{close_raw_fd, dup_raw_fd};
+pub use fd::{close_raw_fd, dup_raw_fd, set_nonblocking};
 #[cfg(unix)]
 pub use flock::try_flock_exclusive;
 #[cfg(target_os = "linux")]
-pub use net::{send_all_nosignal, send_vectored_nosignal, set_abortive_linger, write_all_fd};
+pub use net::{
+    send_all_nosignal, send_once_nosignal, send_vectored_nosignal, set_abortive_linger,
+    set_socket_buffer, write_all_fd,
+};
 #[cfg(target_os = "linux")]
 pub use openat2::{openat2_beneath, openat2_rdonly_beneath, Openat2Error};
 #[cfg(target_os = "linux")]
