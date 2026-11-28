@@ -414,44 +414,28 @@ pub fn sendfile_body_nb(
     if *body_remaining == 0 {
         return Ok(NbSendfileOutcome::Complete);
     }
-    loop {
-        let count = sendfile_request_count(*body_remaining);
-        // count is always > 0 when body_remaining > 0 (PLATFORM_SAFE_MAX >> 0).
-        let sent = unsafe {
-            // SAFETY: `out_fd` and `in_fd` are open; `file_offset` is a live
-            // `i64` the kernel may update and `count` is positive and bounded.
-            libc::sendfile64(out_fd, in_fd, file_offset, count)
-        };
-        if sent < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+    let count = sendfile_request_count(*body_remaining);
+    match exyonq_linux_ffi::sendfile64_step(out_fd, in_fd, file_offset, count) {
+        Ok(exyonq_linux_ffi::SendfileStep::Progress(sent)) => {
+            if sent > *body_remaining {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "sendfile sent more than remaining",
+                ));
             }
-            if err.kind() == io::ErrorKind::WouldBlock {
-                return Ok(NbSendfileOutcome::Parked);
+            *body_remaining -= sent;
+            if *body_remaining == 0 {
+                return Ok(NbSendfileOutcome::Complete);
             }
-            return Err(err);
+            // Partial kernel write: offset advanced by sendfile64; park/progress to caller.
+            Ok(NbSendfileOutcome::Progress)
         }
-        if sent == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "sendfile returned 0",
-            ));
-        }
-        let sent_usize = usize::try_from(sent)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "sendfile sent negative"))?;
-        if sent_usize > *body_remaining {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "sendfile sent more than remaining",
-            ));
-        }
-        *body_remaining -= sent_usize;
-        if *body_remaining == 0 {
-            return Ok(NbSendfileOutcome::Complete);
-        }
-        // Partial kernel write: offset advanced by sendfile64; park/progress to caller.
-        return Ok(NbSendfileOutcome::Progress);
+        Ok(exyonq_linux_ffi::SendfileStep::Parked) => Ok(NbSendfileOutcome::Parked),
+        Ok(exyonq_linux_ffi::SendfileStep::Done) => Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "sendfile returned 0",
+        )),
+        Err(err) => Err(err),
     }
 }
 
@@ -505,37 +489,29 @@ pub async fn write_sendfile_response_try_io(
 
     while remaining > 0 {
         let count = sendfile_request_count(remaining);
-        let result = stream.try_io(Interest::WRITABLE, || {
-            let sent = unsafe {
-                // SAFETY: both fds are open, `offset` is a live stack `i64` and
-                // `count` is positive and bounded by the remaining body.
-                libc::sendfile64(out_fd, in_fd, &mut offset, count)
-            };
-            if sent < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    return Err(err);
+        let result = stream.try_io(
+            Interest::WRITABLE,
+            || match exyonq_linux_ffi::sendfile64_step(out_fd, in_fd, &mut offset, count) {
+                Ok(exyonq_linux_ffi::SendfileStep::Progress(sent)) => {
+                    if sent > remaining {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "sendfile sent more than remaining",
+                        ));
+                    }
+                    remaining -= sent;
+                    Ok(())
                 }
-                return Err(err);
-            }
-            if sent == 0 {
-                return Err(io::Error::new(
+                Ok(exyonq_linux_ffi::SendfileStep::Parked) => {
+                    Err(io::Error::from(io::ErrorKind::WouldBlock))
+                }
+                Ok(exyonq_linux_ffi::SendfileStep::Done) => Err(io::Error::new(
                     io::ErrorKind::WriteZero,
                     "sendfile returned 0",
-                ));
-            }
-            let sent_usize = usize::try_from(sent).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "sendfile sent negative")
-            })?;
-            if sent_usize > remaining {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "sendfile sent more than remaining",
-                ));
-            }
-            remaining -= sent_usize;
-            Ok(())
-        });
+                )),
+                Err(err) => Err(err),
+            },
+        );
         match result {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -615,33 +591,27 @@ fn sendfile_body_blocking_from(
 ) -> io::Result<()> {
     while remaining > 0 {
         let count = sendfile_request_count(remaining);
-        let sent = unsafe {
-            // SAFETY: both fds are open, `offset` is a live local `i64` and
-            // `count` is positive and bounded by `remaining`.
-            libc::sendfile64(out_fd, in_fd, &mut offset, count)
-        };
-        if sent < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
+        match exyonq_linux_ffi::sendfile64_step(out_fd, in_fd, &mut offset, count) {
+            Ok(exyonq_linux_ffi::SendfileStep::Progress(sent)) => {
+                if sent > remaining {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "sendfile sent more than remaining",
+                    ));
+                }
+                remaining -= sent;
             }
-            return Err(err);
+            Ok(exyonq_linux_ffi::SendfileStep::Parked) => {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            Ok(exyonq_linux_ffi::SendfileStep::Done) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "sendfile returned 0",
+                ));
+            }
+            Err(err) => return Err(err),
         }
-        if sent == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "sendfile returned 0",
-            ));
-        }
-        let sent_usize = usize::try_from(sent)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "sendfile sent negative"))?;
-        if sent_usize > remaining {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "sendfile sent more than remaining",
-            ));
-        }
-        remaining -= sent_usize;
     }
     Ok(())
 }
