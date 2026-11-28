@@ -29,6 +29,8 @@ mod net;
 mod openat2;
 #[cfg(target_os = "linux")]
 mod sendfile;
+#[cfg(target_os = "linux")]
+mod stat;
 #[cfg(unix)]
 mod umask;
 
@@ -48,6 +50,8 @@ pub use net::{
 pub use openat2::{openat2_beneath, openat2_rdonly_beneath, Openat2Error};
 #[cfg(target_os = "linux")]
 pub use sendfile::{sendfile64_step, SendfileStep};
+#[cfg(target_os = "linux")]
+pub use stat::{fstatat_no_follow, FileIdentity};
 #[cfg(unix)]
 pub use umask::with_umask;
 

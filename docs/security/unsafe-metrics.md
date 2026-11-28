@@ -18,16 +18,16 @@ totals and the gate agree.
 ## Current baseline (2026-11-28)
 
 ```text
-files=635
-lines=216321
-unsafe_constructs=60
-unsafe_blocks=59
-unsafe_block_lines=274
-unsafe_block_code_lines=220
-unsafe_block_pct=0.1017
-files_with_unsafe=13
-allowlist_constructs=48
-outside_allowlist_constructs=12
+files=636
+lines=216340
+unsafe_constructs=57
+unsafe_blocks=56
+unsafe_block_lines=247
+unsafe_block_code_lines=200
+unsafe_block_pct=0.0924
+files_with_unsafe=14
+allowlist_constructs=50
+outside_allowlist_constructs=7
 ```
 
 Four packages contain `unsafe`: `exyonq-mod-static`, `exyonq-linux-ffi`,
@@ -73,7 +73,7 @@ Re-run the command before quoting these numbers; the tree moves.
 Safe Rust removes data races, out-of-bounds access, use-after-free and
 double-free from the code outside `unsafe`. It does not remove logic bugs:
 path traversal, SSRF, request smuggling, authentication mistakes or XSS are
-still possible in a fully safe Rust proxy. The 12 ratcheted constructs outside
-the FFI capsule (`sendfile`, `openat2`, `fstatat`, mmap, static serve) are
+still possible in a fully safe Rust proxy. The 7 ratcheted constructs outside
+the FFI capsule (`sendfile64`, mmap, static serve) are
 exactly where a memory bug could still live, and they are the first review
 target.

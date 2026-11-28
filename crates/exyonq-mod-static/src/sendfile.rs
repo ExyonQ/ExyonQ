@@ -218,25 +218,8 @@ pub(crate) fn identity_from_c_str(
 ) -> io::Result<crate::conditional::ValidatorIdentity> {
     use std::os::fd::AsRawFd;
 
-    let mut st: libc::stat = unsafe {
-        // SAFETY: `libc::stat` is a plain integer C struct; all-zero is a valid
-        // initial value and `fstatat` overwrites it on success.
-        std::mem::zeroed()
-    };
-    let rc = unsafe {
-        // SAFETY: `rel` is a valid NUL-terminated C string, `root_dir_fd` is a
-        // live directory fd and `st` points to writable storage for the call.
-        libc::fstatat(
-            root_dir_fd.as_raw_fd(),
-            rel.as_ptr(),
-            &mut st,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+    let st = exyonq_linux_ffi::fstatat_no_follow(root_dir_fd.as_raw_fd(), rel)?;
+    if !st.is_regular_file {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "static sendfile target is not a regular file",
@@ -244,12 +227,12 @@ pub(crate) fn identity_from_c_str(
     }
     Ok(crate::conditional::ValidatorIdentity {
         #[cfg(unix)]
-        dev: st.st_dev,
+        dev: st.dev,
         #[cfg(unix)]
-        ino: st.st_ino,
-        len: st.st_size as u64,
-        mtime_secs: st.st_mtime as u64,
-        mtime_nsecs: st.st_mtime_nsec as u32,
+        ino: st.ino,
+        len: st.len,
+        mtime_secs: st.mtime_secs,
+        mtime_nsecs: st.mtime_nsecs,
     })
 }
 
@@ -292,7 +275,6 @@ fn try_openat2_beneath(
 ) -> Result<(File, std::fs::Metadata), Openat2Outcome> {
     use std::os::fd::AsRawFd;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::{FromRawFd, OwnedFd};
     use std::sync::atomic::Ordering;
 
     if OPENAT2_STATE.load(Ordering::Relaxed) == 2 {
@@ -325,52 +307,23 @@ fn try_openat2_beneath(
         }
     };
 
-    let mut how: libc::open_how = unsafe {
-        // SAFETY: `libc::open_how` is a plain integer struct; all-zero is valid
-        // and every field is assigned before the syscall below.
-        std::mem::zeroed()
-    };
-    how.flags = (libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as libc::__u64;
-    how.mode = 0;
-    how.resolve = libc::RESOLVE_BENEATH;
-
-    let raw = unsafe {
-        // SAFETY: `root_dir_fd` is an open directory fd, `c_path` is a valid
-        // NUL-terminated path and `how` is a fully initialized `open_how`
-        // whose exact size is passed.
-        libc::syscall(
-            libc::SYS_openat2,
-            root.root_dir_fd.as_raw_fd(),
-            c_path.as_ptr(),
-            &how as *const libc::open_how,
-            std::mem::size_of::<libc::open_how>(),
-        )
-    };
-
-    if raw < 0 {
-        let err = io::Error::last_os_error();
-        match err.raw_os_error() {
-            Some(e) if e == libc::ENOSYS => {
-                OPENAT2_STATE.store(2, Ordering::Relaxed);
-                return Err(Openat2Outcome::Unavailable);
-            }
-            // Kernel containment rejection (escape / .. / absolute outside).
-            Some(e) if e == libc::EXDEV || e == libc::ELOOP || e == libc::ENOTDIR => {
-                return Err(Openat2Outcome::Io(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "static open escaped configured root",
-                )));
-            }
-            _ => return Err(Openat2Outcome::Io(err)),
+    let file = match exyonq_linux_ffi::openat2_beneath(
+        root.root_dir_fd.as_raw_fd(),
+        c_path.as_c_str(),
+        (libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u64,
+        libc::RESOLVE_BENEATH,
+    ) {
+        Ok(file) => file,
+        Err(exyonq_linux_ffi::Openat2Error::Unavailable) => {
+            OPENAT2_STATE.store(2, Ordering::Relaxed);
+            return Err(Openat2Outcome::Unavailable);
         }
-    }
+        Err(exyonq_linux_ffi::Openat2Error::Io(err)) => {
+            return Err(Openat2Outcome::Io(err));
+        }
+    };
 
     OPENAT2_STATE.store(1, Ordering::Relaxed);
-    let file = File::from(unsafe {
-        // SAFETY: `raw` is a non-negative fd freshly returned by a successful
-        // `openat2` and not owned anywhere else, so `OwnedFd` takes ownership.
-        OwnedFd::from_raw_fd(raw as i32)
-    });
     let meta = file.metadata().map_err(Openat2Outcome::Io)?;
     if !meta.is_file() {
         return Err(Openat2Outcome::Io(io::Error::new(
