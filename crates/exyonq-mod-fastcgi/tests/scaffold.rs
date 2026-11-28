@@ -43,6 +43,9 @@ fn src_has_no_transport_symbols_outside_wire_module() {
             continue;
         }
         let content = fs::read_to_string(&path).expect("read src");
+        // The crate-level `#![forbid(unsafe_code)]` is the opposite of unsafe
+        // usage; strip it so the token scan keeps banning real `unsafe`.
+        let content = content.replace("#![forbid(unsafe_code)]", "");
         // P15-WS1-FCGI-002: precise tokens — avoid false positives on disconnect()/reconnect().
         for label in [
             "TcpStream",
