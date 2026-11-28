@@ -26,6 +26,9 @@ jobs:
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The same-run baseline builds the PR base commit in a git worktree.
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (pin; preserves toolchain input contract)
         with:
           toolchain: 1.99.1
@@ -39,15 +42,43 @@ jobs:
           if ! command -v oha >/dev/null 2>&1; then
             cargo install oha --version 1.14.0 --locked
           fi
-      - name: Build ExyonQ release
-        run: cargo build --release -p exyonq --bin exyonq --locked
-      - name: Run native benchmark
+      - name: Build ExyonQ release (candidate)
+        run: |
+          set -euo pipefail
+          cargo build --release -p exyonq --bin exyonq --locked
+          mkdir -p target/q12-bin
+          cp target/release/exyonq target/q12-bin/exyonq-candidate
+      - name: Build ExyonQ release (same-run baseline, PR base commit)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          git worktree add --detach base "$BASE_SHA"
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" \
+            cargo build --release -p exyonq --bin exyonq --locked \
+            --manifest-path base/Cargo.toml
+          cp target/release/exyonq target/q12-bin/exyonq-baseline
+      - name: Run native benchmark (candidate)
         env:
           Q12_SERVERS: exyonq,nginx,apache
           Q12_REPETITIONS: "3"
           Q12_DURATION: 5s
           Q12_CONNECTIONS: "16"
           Q12_OUT: target/q12-bench
+          Q12_EXYONQ_BIN: ${{ github.workspace }}/target/q12-bin/exyonq-candidate
+          Q12_HTTPD_BIN: /usr/sbin/apache2
+          Q12_MEASUREMENT_CLASS: ci_native_github_hosted
+        run: bash scripts/bench/run-http-bench.sh
+      - name: Run native benchmark (same-run baseline)
+        if: github.event_name == 'pull_request'
+        env:
+          Q12_SERVERS: exyonq,nginx,apache
+          Q12_REPETITIONS: "3"
+          Q12_DURATION: 5s
+          Q12_CONNECTIONS: "16"
+          Q12_OUT: target/q12-bench-base
+          Q12_EXYONQ_BIN: ${{ github.workspace }}/target/q12-bin/exyonq-baseline
           Q12_HTTPD_BIN: /usr/sbin/apache2
           Q12_MEASUREMENT_CLASS: ci_native_github_hosted
         run: bash scripts/bench/run-http-bench.sh
@@ -56,7 +87,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-evidence
-          path: target/q12-bench
+          path: |
+            target/q12-bench
+            target/q12-bench-base
           if-no-files-found: warn
           retention-days: 14
 
@@ -67,31 +100,20 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Download candidate evidence
+      - name: Download same-run evidence
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bench-evidence
-          path: candidate
-      - name: Download latest main baseline
-        env:
-          GH_TOKEN: ${{ github.token }}
+          path: evidence
+      - name: Fail on throughput or p99 regression (same host, same run)
         run: |
           set -euo pipefail
-          run_id="$(gh run list --workflow=bench.yml --branch=main --status=success --limit=1 --json databaseId --jq '.[0].databaseId')"
-          if [[ -z "$run_id" || "$run_id" == "null" ]]; then
-            echo "BENCH_BASELINE=NOT_FOUND"
-            echo "No successful main benchmark artifact exists. Run the HTTP benchmark workflow on main first."
-            exit 1
-          fi
-          mkdir -p baseline
-          gh run download "$run_id" --name bench-evidence --dir baseline
-          test -f baseline/report.json
-          echo "BENCH_BASELINE_RUN_ID=$run_id"
-      - name: Fail on throughput or p99 regression
-        run: |
+          test -f evidence/q12-bench/report.json
+          test -f evidence/q12-bench-base/report.json
           bash scripts/gates/bench-regression-gate.sh \
-            --baseline baseline/report.json \
-            --candidate candidate/report.json \
+            --baseline evidence/q12-bench-base/report.json \
+            --candidate evidence/q12-bench/report.json \
             --max-rps-drop-pct 25 \
             --max-p99-rise-pct 30 \
+            --product-servers exyonq \
             --normalize-to nginx

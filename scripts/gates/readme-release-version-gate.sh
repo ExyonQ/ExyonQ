@@ -127,7 +127,11 @@ render_block() {
   printf 'VERSION = %s\n' "$RS_VERSION"
   printf 'PUBLICATION_STATUS = %s\n' "$RS_PUBLICATION_STATUS"
   printf 'PREVIOUS_PUBLIC_VERSION = %s\n' "$RS_PREVIOUS_PUBLIC_VERSION"
-  printf 'PUBLIC_RELEASE = v%s\n' "$RS_PREVIOUS_PUBLIC_VERSION"
+  if [[ "$RS_PUBLICATION_STATUS" == "PUBLISHED" ]]; then
+    printf 'PUBLIC_RELEASE = v%s\n' "$RS_VERSION"
+  else
+    printf 'PUBLIC_RELEASE = v%s\n' "$RS_PREVIOUS_PUBLIC_VERSION"
+  fi
   printf 'RELEASE_NOTE = %s\n' "$RS_RELEASE_NOTE"
   printf 'AUDIT_NOTE = %s\n' "$RS_AUDIT_NOTE"
   printf '%s\n' "$BLOCK_END"
@@ -261,24 +265,28 @@ run_release_status() {
   done
 
   # A canonical doc must not claim a different public release in an ad-hoc line.
+  local expected_public="$RS_PREVIOUS_PUBLIC_VERSION"
+  if [[ "$RS_PUBLICATION_STATUS" == "PUBLISHED" ]]; then
+    expected_public="$RS_VERSION"
+  fi
   while IFS= read -r line; do
     [[ -z "$line" ]] && continue
     if [[ "$line" =~ ^([^:]+):([0-9]+):[[:space:]]*(PUBLIC_RELEASE|CURRENT_RELEASE)[[:space:]]*=[[:space:]]*v?([0-9]+\.[0-9]+\.[0-9]+) ]]; then
       file="${BASH_REMATCH[1]}"
       lineno="${BASH_REMATCH[2]}"
       value="${BASH_REMATCH[4]}"
-      if [[ "$value" != "$RS_PREVIOUS_PUBLIC_VERSION" ]]; then
-        echo "FAIL: $file:$lineno claims public release $value, expected $RS_PREVIOUS_PUBLIC_VERSION" >&2
+      if [[ "$value" != "$expected_public" ]]; then
+        echo "FAIL: $file:$lineno claims public release $value, expected $expected_public" >&2
         failures=$((failures + 1))
       fi
     fi
   done < <(grep -HnE '^[[:space:]]*(PUBLIC_RELEASE|CURRENT_RELEASE)[[:space:]]*=' "${docs[@]}" 2>/dev/null || true)
 
   if (( failures > 0 )); then
-    echo "RELEASE_STATUS_GATE=FAIL version=$RS_VERSION public=$RS_PREVIOUS_PUBLIC_VERSION failures=$failures"
+    echo "RELEASE_STATUS_GATE=FAIL version=$RS_VERSION public=$expected_public failures=$failures"
     return 1
   fi
-  echo "RELEASE_STATUS_GATE=PASS version=$RS_VERSION public=$RS_PREVIOUS_PUBLIC_VERSION status=$RS_PUBLICATION_STATUS"
+  echo "RELEASE_STATUS_GATE=PASS version=$RS_VERSION public=$expected_public status=$RS_PUBLICATION_STATUS"
   return 0
 }
 
@@ -379,6 +387,39 @@ selftest() {
   else
     echo "SELFTEST_OK_FAILS: release-status-stale-public"
   fi
+  # PUBLISHED: PUBLIC_RELEASE is the published version, not the previous one.
+  local pub="$tmp/release-published"
+  mkdir -p "$pub/docs/release" "$pub/docs/security"
+  printf '[workspace.package]\nversion = "0.9.2"\n' >"$pub/Cargo.toml"
+  printf 'VERSION = 0.9.2\nPUBLICATION_STATUS = PUBLISHED\nPREVIOUS_PUBLIC_VERSION = 0.9.1\nRELEASE_NOTE = docs/release/v0.9.2.md\nAUDIT_NOTE = docs/security/audit-v0.9.2.md\n' >"$pub/RELEASE_STATUS"
+  printf 'VERSION = 0.9.2\nPUBLICATION_STATUS = PUBLISHED\n' >"$pub/docs/release/v0.9.2.md"
+  printf 'AUDIT\n' >"$pub/docs/security/audit-v0.9.2.md"
+  for f in README.md SECURITY.md PROJECT_STATUS.md; do
+    printf '# %s\n\n<!-- BEGIN RELEASE_STATUS (generated from RELEASE_STATUS; do not edit) -->\n<!-- END RELEASE_STATUS -->\n' "$f" >"$pub/$f"
+  done
+  if ! "$0" --write "$pub" >"$tmp/published-write.out" 2>&1; then
+    echo "SELFTEST_UNEXPECTED_FAIL: published-write"
+    cat "$tmp/published-write.out" >&2
+    failures=$((failures + 1))
+  elif ! grep -q 'PUBLIC_RELEASE = v0.9.2' "$pub/README.md"; then
+    echo "SELFTEST_UNEXPECTED_FAIL: published-block-does-not-name-current"
+    cat "$pub/README.md" >&2
+    failures=$((failures + 1))
+  elif ! run_release_status "$pub" >"$tmp/published-pass.out" 2>&1; then
+    echo "SELFTEST_UNEXPECTED_FAIL: published-pass"
+    cat "$tmp/published-pass.out" >&2
+    failures=$((failures + 1))
+  else
+    echo "SELFTEST_OK_PASS: published-block-names-current"
+  fi
+  printf 'PUBLIC_RELEASE = v0.9.1\n' >>"$pub/PROJECT_STATUS.md"
+  if run_release_status "$pub" >"$tmp/published-fail.out" 2>&1; then
+    echo "SELFTEST_UNEXPECTED_PASS: published-stale-public"
+    failures=$((failures + 1))
+  else
+    echo "SELFTEST_OK_FAILS: published-stale-public"
+  fi
+
   sed -i.bak 's/VERSION = 0.9.2/VERSION = 0.9.3/' "$rel/RELEASE_STATUS"
   rm -f "$rel/RELEASE_STATUS.bak"
   if run_release_status "$rel" >"$tmp/release-mismatch.out" 2>&1; then

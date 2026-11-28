@@ -332,6 +332,22 @@ This is the first 0.9.x changelog entry; 0.9.0 and 0.9.1 are documented in
 
 ### Fixed
 
+- The benchmark regression gate now measures the PR candidate and its base commit
+  on the **same runner** (baseline built from a `git worktree` in the same job)
+  instead of comparing two ephemeral GitHub runners; the gate refuses a
+  cross-host pair with `BENCH_REGRESSION_GATE=NOT_EXECUTED reason=different_host`.
+  Tolerances gate only the product server (`--product-servers exyonq`); nginx and
+  Apache are the normalization reference and are reported as `INFO`, and a
+  product cell fails only when its 95% interval is separated from the baseline
+  (otherwise `WARN`). `--selftest` replays pass, regression, reference-noise,
+  overlapping-interval and cross-host cases. A docs-only PR had been failed by
+  comparing an AMD EPYC host with an Intel Xeon host; the same-host A/B (0.9.3 vs
+  main) shows no regression (`docs/benchmarks/q12-same-host-2026-11-29.md`).
+- The generated release-status block now names the **published** version in
+  `PUBLIC_RELEASE` when `PUBLICATION_STATUS = PUBLISHED` (it previously always
+  printed `PREVIOUS_PUBLIC_VERSION`, so README said `PUBLIC_RELEASE = v0.9.2`
+  next to 0.9.3 being published); `--selftest` covers the published and
+  stale-public cases.
 - The path named `io_uring` was renamed to the std accept-thread pool it always was
   (`accept_pool_start`/`accept_pool_worker`, `TransportKind::AcceptPool`, log field
   `accept_pool=`); `EXYONQ_ACCEPT_POOL` is the gate and `EXYONQ_IO_URING` remains a
