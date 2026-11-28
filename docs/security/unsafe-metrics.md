@@ -19,7 +19,7 @@ totals and the gate agree.
 
 ```text
 files=638
-lines=216409
+lines=216427
 unsafe_constructs=53
 unsafe_blocks=52
 unsafe_block_lines=234
