@@ -11,4 +11,3 @@
 3 crates/exyonq-cfd-dataplane/src/static_serve.rs
 1 crates/exyonq-mod-static/src/root.rs
 8 crates/exyonq-mod-static/src/sendfile.rs
-1 crates/exyonq-mod-static/src/sendfile_fsm.rs

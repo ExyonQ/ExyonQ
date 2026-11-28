@@ -145,18 +145,15 @@ pub fn write_all_fd(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// One `send(2)` with `MSG_NOSIGNAL`. Retries `EINTR`; returns the byte count
+/// One `send(2)` with explicit flags. Retries `EINTR`; returns the byte count
 /// (0 allowed) without looping on partial progress.
-pub fn send_once_nosignal(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+pub fn send_once_with_flags(fd: RawFd, buf: &[u8], flags: i32) -> io::Result<usize> {
     loop {
         let written = unsafe {
-            // SAFETY: `fd` is open for write and `buf` is live for the call.
-            libc::send(
-                fd,
-                buf.as_ptr() as *const libc::c_void,
-                buf.len(),
-                MSG_NOSIGNAL,
-            )
+            // SAFETY: `fd` is open for write and `buf` is live for the call;
+            // `flags` is forwarded only from callers that build it from
+            // MSG_NOSIGNAL/MSG_MORE.
+            libc::send(fd, buf.as_ptr() as *const libc::c_void, buf.len(), flags)
         };
         if written < 0 {
             let err = io::Error::last_os_error();
@@ -167,6 +164,12 @@ pub fn send_once_nosignal(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
         }
         return Ok(written as usize);
     }
+}
+
+/// One `send(2)` with `MSG_NOSIGNAL`. Retries `EINTR`; returns the byte count
+/// (0 allowed) without looping on partial progress.
+pub fn send_once_nosignal(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+    send_once_with_flags(fd, buf, MSG_NOSIGNAL)
 }
 
 /// Set `SO_SNDBUF` (`send == true`) or `SO_RCVBUF` on a live socket.

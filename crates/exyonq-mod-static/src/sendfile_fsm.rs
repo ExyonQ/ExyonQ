@@ -287,30 +287,12 @@ fn try_send_header_partial(
     if pending.is_empty() {
         return Ok(0);
     }
-    loop {
-        let written = unsafe {
-            // SAFETY: `out_fd` is an open socket, `pending` is a live slice and
-            // `flags` is limited to MSG_NOSIGNAL/MSG_MORE.
-            libc::send(
-                out_fd,
-                pending.as_ptr() as *const libc::c_void,
-                pending.len(),
-                flags,
-            )
-        };
-        if written < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if written == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "send returned 0"));
-        }
-        header.offset += written as usize;
-        return Ok(written as usize);
+    let written = exyonq_linux_ffi::send_once_with_flags(out_fd, pending, flags)?;
+    if written == 0 {
+        return Err(io::Error::new(io::ErrorKind::WriteZero, "send returned 0"));
     }
+    header.offset += written;
+    Ok(written)
 }
 
 /// Pump until `Parked`, `Complete`, or `Error`. EPOLLET: loops on `Progress` only.
