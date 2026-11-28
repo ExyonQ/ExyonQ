@@ -38,6 +38,8 @@ The `releases/latest` link is the authoritative current public release.
 
 Full release notes live under [`docs/release/`](docs/release/), with the running history in [`CHANGELOG.md`](CHANGELOG.md).
 
+Memory safety. 99,9% of ExyonQ's Rust lines (192 of 216,430 at 87494a7) compile outside unsafe. The remaining 0,09% is syscall glue confined to the exyonq-linux-ffi capsule and the temporary exyonq-platform-linux allowlist; 54 of 56 packages forbid unsafe_code. This counts our own code — dependencies such as tokio, hyper and rustls carry their own unsafe — and it is not a vulnerability-free claim. Reproduce with bash scripts/security/unsafe-metrics.sh
+
 ## Get it
 
 Set `VERSION` to the release you want to run:
