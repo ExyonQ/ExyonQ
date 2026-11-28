@@ -43,6 +43,9 @@ python3 scripts/benchmarks/generate-competitive-dashboard.py
 
 ### Linux CI baseline (2026-11-09)
 
+- [q12-same-host-2026-11-29.md](q12-same-host-2026-11-29.md) — same-host A/B
+  (published 0.9.3 vs `main`) that proved the CI benchmark regression signal was
+  runner variance, not a code regression.
 - [q12-ci-linux-2026-11-09.md](q12-ci-linux-2026-11-09.md) — first native
   Linux CI run (`42695705050`) on GitHub-hosted Ubuntu 24.04, 3 × 5 s,
   16 connections.

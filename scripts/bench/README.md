@@ -86,26 +86,41 @@ tolerance or p99 rises more than the tolerance.
 
 With `--normalize-to nginx`, each server's RPS and p99 are divided by the
 nginx measurement from the same run before applying the tolerances. This
-removes host-wide shifts between the main baseline and a PR candidate;
-absolute values remain in every report.
+removes host-wide shifts inside one run; absolute values remain in every
+report.
+
+Both reports must come from the **same host** (identical CPU model, logical CPU
+count, arch and OS, from `meta.hardware`). Two ephemeral CI runners are not a
+measurement: the gate exits 2 with
+`BENCH_REGRESSION_GATE=NOT_EXECUTED reason=different_host` instead of inventing
+a regression, and `--selftest` replays the pass, regression and cross-host
+cases.
 
 ## CI
 
 `.github/workflows/bench.yml` runs the native Linux benchmark on
-`ubuntu-24.04` for `main`/PR/manual runs and uploads `bench-evidence`. On a PR,
-`bench-regression` downloads the latest successful `main` artifact and runs
-the gate against it with wider shared-runner tolerances (25% RPS, 30% p99)
-and `--normalize-to nginx`.
-There is no fake baseline: if no successful `main` artifact exists, the job
-fails with `BENCH_BASELINE=NOT_FOUND`.
+`ubuntu-24.04` for `main`/PR/manual runs and uploads `bench-evidence`.
 
-The first branch run succeeded on 2026-11-09 (run `42695705050`, Ubuntu
-24.04, 3 × 5 s, 16 connections) and its evidence is committed as
-`docs/benchmarks/q12-ci-linux-2026-11-09.md`. That was a push run, so the PR
-gate was skipped. The `main` baseline is run `42705724344` at `68d1257`; the absolute PR gate
-failed on a different EPYC runner, so CI uses the normalized mode for
-cross-runner comparisons. The gate remains fail-closed when the reference or
-a cell is missing.
+On a pull request the same job measures **both** binaries on the **same
+runner**: the PR head (candidate) and the PR base commit (baseline), the latter
+built in a `git worktree` with a shared `CARGO_TARGET_DIR`. Two harness passes
+then produce `q12-bench/report.json` (candidate) and
+`q12-bench-base/report.json` (baseline) from one host, one kernel and the same
+nginx/Apache reference; `bench-regression` compares those two reports with the
+25% RPS / 30% p99 tolerances and `--normalize-to nginx`. Tolerances apply only
+to the product servers (`--product-servers exyonq`); nginx and Apache are
+printed as `INFO`, and a product cell beyond a tolerance fails only when the 95%
+intervals are separated (otherwise `WARN`). There is no download of a previous
+`main` artifact, so the `BENCH_BASELINE=NOT_FOUND` failure mode is gone, and a
+missing report or a cross-host pair stays fail-closed.
+
+Why this shape: the previous design compared a PR run against the last
+successful `main` run, which GitHub may schedule on a different CPU model under
+the same `ubuntu-24.04` label. On 2026-11-28 a docs-only PR failed the gate with
+`64k.bin/exyonq` p99 +62.6% while its code was byte-identical to the baseline:
+the baseline had run on an AMD EPYC 7763 and the candidate on an Intel Xeon
+6975P-C, with 2.5x different absolute throughput. The gate now refuses that
+comparison (exit 2) instead of reporting a fake regression.
 
 `.github/workflows/bench-ols.yml` installs the official native OLS Ubuntu
 package and runs `Q12_SERVERS=exyonq,nginx,apache,ols`; it uses the tracked

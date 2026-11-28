@@ -28,7 +28,7 @@ Until a release audit is owner-authorized and signed off for a given version, th
 VERSION = 0.9.3
 PUBLICATION_STATUS = PUBLISHED
 PREVIOUS_PUBLIC_VERSION = 0.9.2
-PUBLIC_RELEASE = v0.9.2
+PUBLIC_RELEASE = v0.9.3
 RELEASE_NOTE = docs/release/v0.9.3.md
 AUDIT_NOTE = docs/security/audit-v0.9.3.md
 <!-- END RELEASE_STATUS -->

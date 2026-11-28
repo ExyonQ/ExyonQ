@@ -83,6 +83,11 @@ cell in the candidate. A missing cell, an unsupported schema, a throughput
 drop above the tolerance or a p99 rise above the tolerance fails the gate.
 Local execution exercises the mechanism; it is not CI evidence.
 
+The two reports must come from the same host: the gate compares
+`meta.hardware` (CPU model, logical CPU count, arch, OS) and answers
+`BENCH_REGRESSION_GATE=NOT_EXECUTED reason=different_host` with exit 2 when
+they differ. `--selftest` replays the pass, regression and cross-host cases.
+
 ## CI workflow
 
 `.github/workflows/bench.yml` runs on `ubuntu-24.04` for `main`, pull requests
@@ -94,11 +99,34 @@ and manual dispatches:
    `3 × 5 s`, 16 connections;
 4. uploads `bench-evidence`.
 
-On a pull request, `bench-regression` downloads the latest successful `main`
-artifact and runs the gate with 25% RPS / 30% p99 tolerances. Shared GitHub
-runners are noisy, so those tolerances are wider than the native local ones.
-If no successful `main` artifact exists, the job fails with
-`BENCH_BASELINE=NOT_FOUND`; it never invents a baseline or soft-passes.
+On a pull request, the *same* `bench` job also builds the PR base commit in a
+`git worktree` (shared `CARGO_TARGET_DIR`) and runs a second harness pass
+against that baseline binary on the same runner, so the comparison is a
+same-host A/B in one job. `bench-regression` then compares
+`q12-bench/report.json` (candidate) with `q12-bench-base/report.json`
+(baseline) using 25% RPS / 30% p99 tolerances and `--normalize-to nginx`. The
+tolerances gate only the **product** servers (`--product-servers exyonq`, the
+default): nginx and Apache are the normalization reference and are printed as
+`INFO`, because their sub-millisecond p99 noise is not a property of the code
+we ship. A product cell beyond a tolerance still fails only when its 95%
+bootstrap interval is separated from the baseline interval; when they overlap
+the cell is `WARN`, because with three repetitions there is not enough evidence
+to call a regression. The gate also refuses a cross-host pair (exit 2,
+`reason=different_host`). There is no download of a previous `main` artifact,
+so `BENCH_BASELINE=NOT_FOUND` is no longer a failure mode.
+
+That shape replaced the earlier "latest successful `main` run" baseline after a
+real false positive: on 2026-11-28 a docs-only PR (`052645f`, code identical to
+`main`) failed with `64k.bin/exyonq` p99 +62.6% because the baseline had run on
+an AMD EPYC 7763 and the candidate on an Intel Xeon 6975P-C (2.5x absolute
+throughput difference, same `ubuntu-24.04` label). Comparing ephemeral runners
+was measuring the runners, not the code.
+
+The ground truth was then measured on one host (netcup, AMD EPYC 9645): the
+published 0.9.3 binary vs the `main` build are within noise (64k/exyonq
+normalized p99 +2.4%, RPS −4.9%), so the failure was variance, not a
+regression — see
+[q12-same-host-2026-11-29.md](../benchmarks/q12-same-host-2026-11-29.md).
 
 The first native Linux CI baseline ran on 2026-11-09 as
 [run 42695705050](https://github.com/ExyonQ/ExyonQ/actions/runs/42695705050)
@@ -108,9 +136,9 @@ on `feat/q12-bench`, commit `5bf2695`, with 3 × 5 s and 16 connections. The
 The numbers are in
 [q12-ci-linux-2026-11-09.md](../benchmarks/q12-ci-linux-2026-11-09.md).
 
-There is still **no `main` baseline**: `origin/main` is 0.9.1 and does not
-contain the 0.9.2 tag, so the PR gate cannot download a matching baseline yet.
-It remains fail-closed with `BENCH_BASELINE=NOT_FOUND`. A separate native OLS
+The `main`-artifact baseline described in that first run has been retired: the
+PR gate now measures its own baseline on the same host (above), so a matching
+`main` artifact is no longer required. A separate native OLS
 lane (`.github/workflows/bench-ols.yml`) installs the official OpenLiteSpeed
 Ubuntu package and runs the same harness with `Q12_SERVERS=...,ols`; it is
 described under [Native OpenLiteSpeed](#native-openlitespeed). It ran
