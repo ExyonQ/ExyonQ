@@ -381,6 +381,8 @@ pub(crate) fn read_until_headers_blocking(
 pub(crate) fn write_once_fd(fd: i32, buf: &[u8]) -> io::Result<()> {
     const MSG_NOSIGNAL: i32 = 0x4000;
     let written = unsafe {
+        // SAFETY: `fd` is an open socket owned by the caller for this call and
+        // `buf` is a live slice, so pointer and length are valid for `send(2)`.
         libc::send(
             fd,
             buf.as_ptr() as *const libc::c_void,
@@ -409,7 +411,11 @@ pub(crate) fn write_response_fd(fd: i32, buf: &[u8]) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 pub(crate) fn write_all_fd(fd: i32, mut buf: &[u8]) -> io::Result<()> {
     while !buf.is_empty() {
-        let written = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
+        let written = unsafe {
+            // SAFETY: `fd` is owned by the caller and open for writing; `buf`
+            // is a live slice covering exactly `buf.len()` readable bytes.
+            libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len())
+        };
         if written < 0 {
             return Err(io::Error::last_os_error());
         }

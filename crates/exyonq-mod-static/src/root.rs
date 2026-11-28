@@ -804,7 +804,13 @@ fn load_preload_body_bounded(
         return Err(StaticError::BudgetExceeded);
     }
     if logical_len >= PRELOAD_MMAP_THRESHOLD {
-        let mmap = unsafe { Mmap::map(&file).map_err(StaticError::Io)? };
+        let mmap = unsafe {
+            // SAFETY: `file` is an open regular file whose length was checked
+            // against the budget. The asset is opened read-only and never
+            // truncated by this process while the map is alive; concurrent
+            // external truncation is the documented memmap2 hazard.
+            Mmap::map(&file).map_err(StaticError::Io)?
+        };
         let mapped = mmap.len() as u64;
         if mapped > max_file_bytes {
             drop(mmap);

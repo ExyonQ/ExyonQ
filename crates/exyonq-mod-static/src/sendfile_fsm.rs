@@ -289,6 +289,8 @@ fn try_send_header_partial(
     }
     loop {
         let written = unsafe {
+            // SAFETY: `out_fd` is an open socket, `pending` is a live slice and
+            // `flags` is limited to MSG_NOSIGNAL/MSG_MORE.
             libc::send(
                 out_fd,
                 pending.as_ptr() as *const libc::c_void,
@@ -414,7 +416,11 @@ mod tests {
     use std::sync::Arc;
 
     fn set_nonblocking(fd: RawFd, nonblocking: bool) -> io::Result<()> {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let flags = unsafe {
+            // SAFETY: `fd` is an open file descriptor and `F_GETFL` takes no
+            // pointer argument.
+            libc::fcntl(fd, libc::F_GETFL)
+        };
         if flags < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -423,7 +429,12 @@ mod tests {
         } else {
             flags & !libc::O_NONBLOCK
         };
-        if unsafe { libc::fcntl(fd, libc::F_SETFL, new_flags) } < 0 {
+        if unsafe {
+            // SAFETY: `fd` is open and `new_flags` was derived from a
+            // successful `F_GETFL` on the same descriptor.
+            libc::fcntl(fd, libc::F_SETFL, new_flags)
+        } < 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -438,6 +449,8 @@ mod tests {
 
     fn set_small_send_buffer(fd: RawFd, bytes: libc::c_int) {
         unsafe {
+            // SAFETY: `fd` is an open socket, the size value is a live `c_int`
+            // and its exact size is passed.
             libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
@@ -453,6 +466,8 @@ mod tests {
         let chunk = [0u8; 4096];
         loop {
             let written = unsafe {
+                // SAFETY: `fd` is a live socket and `chunk` is a live buffer;
+                // only MSG_NOSIGNAL is passed.
                 libc::send(
                     fd,
                     chunk.as_ptr() as *const libc::c_void,
@@ -549,6 +564,8 @@ mod tests {
         let fd = writer.as_raw_fd();
         let sndbuf: libc::c_int = 128;
         unsafe {
+            // SAFETY: `fd` is an open socket, the size value is a live `c_int`
+            // and its exact size is passed.
             libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,

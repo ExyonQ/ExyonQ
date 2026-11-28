@@ -23,6 +23,8 @@ use std::os::fd::RawFd;
 pub fn set_tcp_cork(fd: RawFd, on: bool) -> io::Result<()> {
     let val: libc::c_int = if on { 1 } else { 0 };
     let rc = unsafe {
+        // SAFETY: `fd` is a connected TCP socket owned by the caller and `val`
+        // is a live `c_int` passed with its exact size.
         libc::setsockopt(
             fd,
             libc::IPPROTO_TCP,

@@ -15,15 +15,16 @@ Read-only. It prints `key=value` lines plus a per-file table. The script uses
 the same construct regex as `scripts/gates/unsafe-allowlist-gate.sh`, so the
 totals and the gate agree.
 
-## Current baseline (2026-11-28, `main` at `1fea7a1`)
+## Current baseline (2026-11-28)
 
 ```text
 files=635
-lines=216312
+lines=216392
 unsafe_constructs=71
 unsafe_blocks=70
-unsafe_block_lines=304
-unsafe_block_pct=0.1405
+unsafe_block_lines=381
+unsafe_block_code_lines=306
+unsafe_block_pct=0.1414
 files_with_unsafe=19
 allowlist_constructs=44
 outside_allowlist_constructs=27
@@ -46,8 +47,12 @@ Re-run the command before quoting these numbers; the tree moves.
 - **Blocks**: `unsafe { ... }` pairs matched by brace counting.
 - **Block lines**: first line of `unsafe {` through its matching `}`,
   inclusive. Braces, blank lines and comments inside the block count.
-- **Percentage**: `unsafe_block_lines / lines`. This is why the headline is
-  "0.14% of lines sit inside an `unsafe` block", not "0.14% of the code is
+- **Block code lines**: the same span minus blank lines and lines whose first
+  non-space characters are `//`. It still includes the `unsafe {` and `}`
+  delimiters and every statement. This is the stable figure: documenting a
+  block with a `SAFETY` comment moves the raw span but not the code lines.
+- **Percentage**: `unsafe_block_code_lines / lines`. This is why the headline
+  is "~0.14% of lines sit inside an `unsafe` block", not "0.14% of the code is
   dangerous".
 
 ## Limits

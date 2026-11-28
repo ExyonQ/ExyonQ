@@ -41,6 +41,7 @@ total_lines = 0
 constructs = 0
 blocks = 0
 block_lines = 0
+block_code_lines = 0
 allowlisted = 0
 per_file = collections.Counter()
 
@@ -75,14 +76,19 @@ for path in files:
         start = src.count("\n", 0, match.start()) + 1
         end = src.count("\n", 0, j) + 1
         block_lines += end - start + 1
+        for line in lines[start - 1:end]:
+            stripped = line.strip()
+            if stripped and not stripped.startswith("//"):
+                block_code_lines += 1
 
-pct = (100.0 * block_lines / total_lines) if total_lines else 0.0
+pct = (100.0 * block_code_lines / total_lines) if total_lines else 0.0
 
 print(f"files={len(files)}")
 print(f"lines={total_lines}")
 print(f"unsafe_constructs={constructs}")
 print(f"unsafe_blocks={blocks}")
 print(f"unsafe_block_lines={block_lines}")
+print(f"unsafe_block_code_lines={block_code_lines}")
 print(f"unsafe_block_pct={pct:.4f}")
 print(f"files_with_unsafe={len(per_file)}")
 print(f"allowlist_constructs={allowlisted}")

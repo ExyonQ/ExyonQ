@@ -218,8 +218,14 @@ pub(crate) fn identity_from_c_str(
 ) -> io::Result<crate::conditional::ValidatorIdentity> {
     use std::os::fd::AsRawFd;
 
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    let mut st: libc::stat = unsafe {
+        // SAFETY: `libc::stat` is a plain integer C struct; all-zero is a valid
+        // initial value and `fstatat` overwrites it on success.
+        std::mem::zeroed()
+    };
     let rc = unsafe {
+        // SAFETY: `rel` is a valid NUL-terminated C string, `root_dir_fd` is a
+        // live directory fd and `st` points to writable storage for the call.
         libc::fstatat(
             root_dir_fd.as_raw_fd(),
             rel.as_ptr(),
@@ -319,12 +325,19 @@ fn try_openat2_beneath(
         }
     };
 
-    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    let mut how: libc::open_how = unsafe {
+        // SAFETY: `libc::open_how` is a plain integer struct; all-zero is valid
+        // and every field is assigned before the syscall below.
+        std::mem::zeroed()
+    };
     how.flags = (libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) as libc::__u64;
     how.mode = 0;
     how.resolve = libc::RESOLVE_BENEATH;
 
     let raw = unsafe {
+        // SAFETY: `root_dir_fd` is an open directory fd, `c_path` is a valid
+        // NUL-terminated path and `how` is a fully initialized `open_how`
+        // whose exact size is passed.
         libc::syscall(
             libc::SYS_openat2,
             root.root_dir_fd.as_raw_fd(),
@@ -353,7 +366,11 @@ fn try_openat2_beneath(
     }
 
     OPENAT2_STATE.store(1, Ordering::Relaxed);
-    let file = File::from(unsafe { OwnedFd::from_raw_fd(raw as i32) });
+    let file = File::from(unsafe {
+        // SAFETY: `raw` is a non-negative fd freshly returned by a successful
+        // `openat2` and not owned anywhere else, so `OwnedFd` takes ownership.
+        OwnedFd::from_raw_fd(raw as i32)
+    });
     let meta = file.metadata().map_err(Openat2Outcome::Io)?;
     if !meta.is_file() {
         return Err(Openat2Outcome::Io(io::Error::new(
@@ -447,7 +464,11 @@ pub fn sendfile_body_nb(
     loop {
         let count = sendfile_request_count(*body_remaining);
         // count is always > 0 when body_remaining > 0 (PLATFORM_SAFE_MAX >> 0).
-        let sent = unsafe { libc::sendfile64(out_fd, in_fd, file_offset, count) };
+        let sent = unsafe {
+            // SAFETY: `out_fd` and `in_fd` are open; `file_offset` is a live
+            // `i64` the kernel may update and `count` is positive and bounded.
+            libc::sendfile64(out_fd, in_fd, file_offset, count)
+        };
         if sent < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -532,7 +553,11 @@ pub async fn write_sendfile_response_try_io(
     while remaining > 0 {
         let count = sendfile_request_count(remaining);
         let result = stream.try_io(Interest::WRITABLE, || {
-            let sent = unsafe { libc::sendfile64(out_fd, in_fd, &mut offset, count) };
+            let sent = unsafe {
+                // SAFETY: both fds are open, `offset` is a live stack `i64` and
+                // `count` is positive and bounded by the remaining body.
+                libc::sendfile64(out_fd, in_fd, &mut offset, count)
+            };
             if sent < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::WouldBlock {
@@ -637,7 +662,11 @@ fn sendfile_body_blocking_from(
 ) -> io::Result<()> {
     while remaining > 0 {
         let count = sendfile_request_count(remaining);
-        let sent = unsafe { libc::sendfile64(out_fd, in_fd, &mut offset, count) };
+        let sent = unsafe {
+            // SAFETY: both fds are open, `offset` is a live local `i64` and
+            // `count` is positive and bounded by `remaining`.
+            libc::sendfile64(out_fd, in_fd, &mut offset, count)
+        };
         if sent < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -708,6 +737,8 @@ mod cause2_request_count_tests {
         reader.set_nonblocking(false)?;
         // Enlarge buffers so a single sendfile can complete when kernel allows.
         unsafe {
+            // SAFETY: `writer` and `reader` are live sockets; both `c_int`
+            // sizes and their pointers are valid for the two calls.
             let fd = writer.as_raw_fd();
             let sz: libc::c_int = 2 * 1024 * 1024;
             libc::setsockopt(

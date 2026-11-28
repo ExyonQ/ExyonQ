@@ -26,7 +26,11 @@ pub fn write_response_fd(fd: i32, buf: &[u8]) -> std::io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn write_once_fd(fd: i32, buf: &[u8]) -> std::io::Result<()> {
-    let written = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
+    let written = unsafe {
+        // SAFETY: `fd` is owned by the caller and open for writing; `buf` is a
+        // live slice covering exactly `buf.len()` readable bytes.
+        libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len())
+    };
     if written < 0 {
         return Err(std::io::Error::last_os_error());
     }
@@ -40,7 +44,11 @@ fn write_once_fd(fd: i32, buf: &[u8]) -> std::io::Result<()> {
 #[cfg(target_os = "linux")]
 fn write_all_fd(fd: i32, mut buf: &[u8]) -> std::io::Result<()> {
     while !buf.is_empty() {
-        let written = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
+        let written = unsafe {
+            // SAFETY: `fd` is owned by the caller and open for writing; `buf` is a
+            // live slice covering exactly `buf.len()` readable bytes.
+            libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len())
+        };
         if written < 0 {
             return Err(std::io::Error::last_os_error());
         }

@@ -7,14 +7,17 @@
 # when the set grows. Shrinking the baseline is always allowed (and reported).
 #
 # Usage:
-#   unsafe-allowlist-gate.sh --tree DIR [--baseline FILE] [--strict] [--fail-on-stale]
+#   unsafe-allowlist-gate.sh --tree DIR [--baseline FILE] [--strict] [--fail-on-stale] [--no-safety]
 #   unsafe-allowlist-gate.sh --selftest
 #
 # --fail-on-stale turns a stale baseline entry (a file that shrank or no longer
 # exists) into a failure, so the ratchet cannot rot silently.
 #
-# Exit: 0 pass, 1 new/growing unsafe outside the allowlist, a stale baseline
-# with --fail-on-stale, or --strict hit.
+# Every `unsafe { ... }` block must carry a SAFETY comment within +/-6 lines;
+# --no-safety disables that check.
+#
+# Exit: 0 pass, 1 new/growing unsafe outside the allowlist, a missing SAFETY
+# comment, a stale baseline with --fail-on-stale, or --strict hit.
 set -euo pipefail
 LC_ALL=C
 export LC_ALL
@@ -26,6 +29,7 @@ TREE=""
 BASELINE=""
 STRICT=0
 FAIL_ON_STALE=0
+REQUIRE_SAFETY=1
 SELFTEST=0
 
 while [[ $# -gt 0 ]]; do
@@ -34,8 +38,9 @@ while [[ $# -gt 0 ]]; do
     --baseline) BASELINE="${2:?}"; shift 2 ;;
     --strict) STRICT=1; shift ;;
     --fail-on-stale) FAIL_ON_STALE=1; shift ;;
+    --no-safety) REQUIRE_SAFETY=0; shift ;;
     --selftest) SELFTEST=1; shift ;;
-    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
     *) echo "ERROR: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -79,6 +84,31 @@ for rel in sorted(counts):
 PY
 }
 
+scan_safety() {
+  local tree="$1"
+  python3 - "$tree" "${SKIP_PREFIXES[@]}" <<'PY'
+import re, sys, pathlib
+
+tree = pathlib.Path(sys.argv[1])
+skip = tuple(sys.argv[2:])
+pattern = re.compile(r"\bunsafe\s*(?:extern\s*\"[^\"]*\"\s*)?\{")
+missing = 0
+for path in tree.rglob("*.rs"):
+    rel = str(path.relative_to(tree)).replace("\\", "/")
+    if any(rel.startswith(p) for p in skip):
+        continue
+    src = path.read_text(errors="ignore")
+    lines = src.split("\n")
+    for match in pattern.finditer(src):
+        line = src.count("\n", 0, match.start())
+        window = "\n".join(lines[max(0, line - 6):line + 6]).upper()
+        if "SAFETY" not in window:
+            print(f"UNSAFE_MISSING_SAFETY {rel}:{line + 1}")
+            missing += 1
+print(f"UNSAFE_BLOCKS_WITHOUT_SAFETY={missing}")
+PY
+}
+
 read_baseline() {
   local file="$1"
   [[ -f "$file" ]] || return 0
@@ -102,8 +132,18 @@ run_gate() {
   echo "UNSAFE_OUTSIDE_ALLOWLIST_FILES=$files"
   echo "UNSAFE_OUTSIDE_ALLOWLIST_OCCURRENCES=$total"
 
+  local safety_missing=0
+  if [[ "$REQUIRE_SAFETY" == "1" ]]; then
+    local safety_out
+    safety_out="$(scan_safety "$tree")"
+    safety_missing="$(sed -n 's/^UNSAFE_BLOCKS_WITHOUT_SAFETY=//p' <<<"$safety_out")"
+    [[ -z "$safety_missing" ]] && safety_missing=0
+    grep -v '^UNSAFE_BLOCKS_WITHOUT_SAFETY=' <<<"$safety_out" || true
+    echo "UNSAFE_BLOCKS_WITHOUT_SAFETY=$safety_missing"
+  fi
+
   if [[ "$STRICT" == "1" ]]; then
-    if [[ "$total" -gt 0 ]]; then
+    if [[ "$total" -gt 0 || "$safety_missing" -gt 0 ]]; then
       echo "STRICT_MODE=1"
       echo "UNSAFE_ALLOWLIST_GATE=FAIL"
       echo "UNSAFE_ALLOWLIST_VIOLATIONS=$total"
@@ -147,9 +187,10 @@ run_gate() {
     echo "STALE_BASELINE_ENTRIES=$stale"
     return 1
   fi
-  if [[ "$failures" -gt 0 ]]; then
+  if [[ "$failures" -gt 0 || "$safety_missing" -gt 0 ]]; then
     echo "UNSAFE_ALLOWLIST_GATE=FAIL"
     echo "NEW_UNSAFE_OUTSIDE_ALLOWLIST=$failures"
+    echo "UNSAFE_BLOCKS_WITHOUT_SAFETY=$safety_missing"
     return 1
   fi
   echo "UNSAFE_ALLOWLIST_GATE=PASS"
@@ -163,7 +204,7 @@ selftest() {
 
   mkdir -p "$tmp/clean/crates/exyonq-linux-ffi/src" "$tmp/clean/core/src"
   printf 'pub fn a() { let _ = 1; }\n' >"$tmp/clean/core/src/lib.rs"
-  printf 'pub fn b() { unsafe { std::ptr::null::<u8>(); } }\n' \
+  printf 'pub fn b() { unsafe { /* SAFETY: selftest */ std::ptr::null::<u8>(); } }\n' \
     >"$tmp/clean/crates/exyonq-linux-ffi/src/lib.rs"
   if ! ( TREE="$tmp/clean"; STRICT=0; BASELINE=""; run_gate "$TREE" "$BASELINE" ) >/dev/null; then
     echo "SELFTEST_FAIL allowlisted_only_must_pass"
@@ -173,7 +214,7 @@ selftest() {
   fi
 
   mkdir -p "$tmp/dirty/core/src"
-  printf 'pub fn c() { unsafe { std::ptr::null::<u8>(); } }\n' >"$tmp/dirty/core/src/lib.rs"
+  printf 'pub fn c() { unsafe { /* SAFETY: selftest */ std::ptr::null::<u8>(); } }\n' >"$tmp/dirty/core/src/lib.rs"
   if ( TREE="$tmp/dirty"; STRICT=0; BASELINE=""; run_gate "$TREE" "$BASELINE" ) >/dev/null; then
     echo "SELFTEST_FAIL new_unsafe_must_fail"
     status=1
@@ -189,7 +230,7 @@ selftest() {
     echo "SELFTEST_PASS baselined_unsafe_must_pass"
   fi
 
-  printf 'pub fn c() { unsafe { std::ptr::null::<u8>(); } unsafe { std::ptr::null::<u8>(); } }\n' \
+  printf 'pub fn c() { unsafe { /* SAFETY: selftest */ std::ptr::null::<u8>(); } unsafe { /* SAFETY: selftest */ std::ptr::null::<u8>(); } }\n' \
     >"$tmp/dirty/core/src/lib.rs"
   if ( TREE="$tmp/dirty"; STRICT=0; BASELINE="$tmp/baseline.txt"; run_gate "$TREE" "$BASELINE" ) >/dev/null; then
     echo "SELFTEST_FAIL growth_over_baseline_must_fail"
@@ -211,6 +252,16 @@ selftest() {
     status=1
   else
     echo "SELFTEST_PASS stale_baseline_must_fail"
+  fi
+
+  mkdir -p "$tmp/nosafety/core/src"
+  printf 'pub fn d() { unsafe { std::ptr::null::<u8>(); } }\n' >"$tmp/nosafety/core/src/lib.rs"
+  printf '1 core/src/lib.rs\n' >"$tmp/baseline_nosafety.txt"
+  if ( TREE="$tmp/nosafety"; STRICT=0; BASELINE="$tmp/baseline_nosafety.txt"; REQUIRE_SAFETY=1; run_gate "$TREE" "$BASELINE" ) >/dev/null; then
+    echo "SELFTEST_FAIL missing_safety_must_fail"
+    status=1
+  else
+    echo "SELFTEST_PASS missing_safety_must_fail"
   fi
 
   echo "UNSAFE_ALLOWLIST_GATE_SELFTEST=$([[ $status -eq 0 ]] && echo PASS || echo FAIL)"

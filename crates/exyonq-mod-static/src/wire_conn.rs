@@ -1197,6 +1197,8 @@ mod tests {
                     l_linger: 0,
                 };
                 unsafe {
+                    // SAFETY: `std_stream` is a live connected socket; `linger`
+                    // is a valid `libc::linger` passed with its exact size.
                     libc::setsockopt(
                         std_stream.as_raw_fd(),
                         libc::SOL_SOCKET,
