@@ -148,6 +148,18 @@ pub trait KernelControlPort: Send + Sync {
     async fn request_reload(&self, config_path: &Path) -> OpsCommandOutcome;
     fn request_drain(&self) -> OpsCommandOutcome;
     fn request_shutdown(&self) -> OpsCommandOutcome;
+
+    /// OL-07: drain admitted work and exit once the process is idle.
+    ///
+    /// Unlike [`Self::request_shutdown`], there is no fixed grace deadline: a
+    /// live WebSocket tunnel keeps the process alive until it is torn down, so
+    /// a supervisor can start the new binary (SO_REUSEPORT), send `SIGUSR2` to
+    /// the old one and let it finish exactly the connections it already owns.
+    /// The default keeps implementors honest: without a real lifecycle it is a
+    /// plain drain.
+    fn request_drain_and_exit(&self) -> OpsCommandOutcome {
+        self.request_drain()
+    }
     fn read_status(&self, include_version: bool) -> OpsCommandOutcome;
 
     /// AP-01: member table for `exyonqctl server list`. Default: unsupported.

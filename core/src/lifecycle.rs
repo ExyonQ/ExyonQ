@@ -46,6 +46,10 @@ pub struct LifecycleState {
     active_connections: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
+    /// OL-07: set by drain-and-exit so the listeners close immediately and a
+    /// SO_REUSEPORT successor owns new connections (no 503 window).
+    accept_stop: tokio::sync::Notify,
+    accepting_stopped: AtomicBool,
     /// Instance-scoped only: arming pause on one `LifecycleState` must not affect peers.
     #[cfg(test)]
     try_enter_hook: TryEnterTestHook,
@@ -59,6 +63,8 @@ impl LifecycleState {
             active_connections: AtomicU64::new(0),
             shutdown_tx,
             shutdown_rx,
+            accept_stop: tokio::sync::Notify::new(),
+            accepting_stopped: AtomicBool::new(false),
             #[cfg(test)]
             try_enter_hook: TryEnterTestHook::default(),
         })
@@ -90,6 +96,60 @@ impl LifecycleState {
     pub fn request_shutdown(self: &Arc<Self>) {
         self.draining.store(true, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
+    }
+
+    /// OL-07: close the listening sockets without waiting for shutdown.
+    ///
+    /// A blue-green upgrade starts the successor on the same addresses
+    /// (SO_REUSEPORT) and then asks the old process to drain-and-exit. Closing
+    /// the old listeners first means every new connection goes to the
+    /// successor; the old process only finishes the work it already admitted
+    /// (including live WebSocket tunnels). Ordinary drain/shutdown keeps the
+    /// listeners open on purpose so `/live` and `/ready` can answer 503.
+    pub fn stop_accepting(&self) {
+        if !self.accepting_stopped.swap(true, Ordering::AcqRel) {
+            self.accept_stop.notify_waiters();
+        }
+    }
+
+    pub fn accepting_stopped(&self) -> bool {
+        self.accepting_stopped.load(Ordering::Acquire)
+    }
+
+    /// Resolve once [`Self::stop_accepting`] has been called (idempotent, no
+    /// lost wakeup: the flag is checked around the notification registration).
+    pub async fn wait_accepting_stopped(&self) {
+        loop {
+            if self.accepting_stopped() {
+                return;
+            }
+            let notified = self.accept_stop.notified();
+            if self.accepting_stopped() {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// OL-07: drain and exit when idle, without a fixed grace deadline.
+    ///
+    /// Stop admitting new work, then wait until every admitted connection —
+    /// including upgraded WebSocket tunnels counted through
+    /// [`Self::extend_for_upgraded_tunnel`] — is released, and only then ask the
+    /// runtime for shutdown. A supervisor drives the blue-green upgrade: start
+    /// the new binary on the same listeners (SO_REUSEPORT), signal the old one
+    /// with `SIGUSR2`, and it exits after finishing its own connections. A
+    /// supervisor-level kill timeout bounds the pathological case.
+    pub fn request_drain_and_exit(self: &Arc<Self>) {
+        self.start_drain();
+        self.stop_accepting();
+        let ops = Arc::clone(self);
+        tokio::spawn(async move {
+            while !ops.drain_complete() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            ops.request_shutdown();
+        });
     }
 
     pub fn shutdown_requested(&self) -> bool {
@@ -501,6 +561,61 @@ mod tests {
         drop(token);
         assert!(waiter.await.expect("join"));
         assert!(ops.drain_complete());
+    }
+
+    #[tokio::test]
+    async fn drain_and_exit_waits_for_live_tunnels_and_closes_listeners() {
+        let ops = LifecycleState::new();
+        let http = ops.try_enter().unwrap();
+        let tunnel = ops.extend_for_upgraded_tunnel();
+        ops.request_drain_and_exit();
+        tokio::task::yield_now().await;
+        assert!(ops.is_draining());
+        assert!(
+            ops.accepting_stopped(),
+            "listeners must close for the successor"
+        );
+        assert!(
+            !ops.shutdown_requested(),
+            "the process must not exit while work is admitted"
+        );
+        drop(http);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !ops.shutdown_requested(),
+            "a live WebSocket tunnel keeps the process alive"
+        );
+        drop(tunnel);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            LifecycleState::wait_for_shutdown(&ops),
+        )
+        .await
+        .expect("shutdown after the last tunnel closes");
+        assert!(ops.shutdown_requested());
+    }
+
+    #[tokio::test]
+    async fn stop_accepting_wakes_every_listener_waiter() {
+        let ops = LifecycleState::new();
+        assert!(!ops.accepting_stopped());
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let ops = Arc::clone(&ops);
+                tokio::spawn(async move { ops.wait_accepting_stopped().await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        ops.stop_accepting();
+        for waiter in waiters {
+            tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("listener waiter must resolve")
+                .expect("join");
+        }
+        assert!(ops.accepting_stopped());
+        // Idempotent: a second call must not panic or double-notify.
+        ops.stop_accepting();
     }
 
     #[tokio::test]
