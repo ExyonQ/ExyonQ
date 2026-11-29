@@ -365,7 +365,7 @@ async fn serve_http3_request_bytes(
                     .expect("valid 413");
             }
         }
-        let response = dispatch_core(
+        let dispatch = dispatch_core(
             &ctx.state,
             ctx.scheme,
             ctx.local_port,
@@ -378,8 +378,15 @@ async fn serve_http3_request_bytes(
             budget,
             post_body.map(DispatchBody::Memory),
             &ctx.ops,
-        )
-        .await;
+        );
+        let response = match identity.as_ref() {
+            Some(id) => {
+                crate::observability::REQUEST_ID
+                    .scope(id.internal_request_id.clone(), dispatch)
+                    .await
+            }
+            None => dispatch.await,
+        };
         let response = maybe_error_page(
             &ctx.state,
             &parts.method,
@@ -585,6 +592,54 @@ pub async fn serve_connection(
     )
 }
 
+/// EXQ-11 / EXQ-12: HTTP/1 head contract, enforced before any dispatch.
+///
+/// RFC 9112 §3.2: an HTTP/1.1 request must carry exactly one non-empty `Host`
+/// (absolute-form targets carry their authority instead); a missing, empty or
+/// duplicated value is a `400`. The documented head cap (`max_header_bytes`,
+/// 8 KiB by default) produces a visible `431` here instead of a bare connection
+/// reset when Hyper's read buffer overflows.
+fn reject_invalid_http1_head(req: &Request<Incoming>) -> Option<Response<BoxBody>> {
+    if req.version() != hyper::Version::HTTP_11 {
+        return None;
+    }
+    if req.uri().authority().is_none() {
+        let mut hosts = req.headers().get_all(hyper::header::HOST).iter();
+        let Some(first) = hosts.next() else {
+            return Some(close_connection(text_response(
+                StatusCode::BAD_REQUEST,
+                "Host header required",
+            )));
+        };
+        if hosts.next().is_some() || first.as_bytes().is_empty() {
+            return Some(close_connection(text_response(
+                StatusCode::BAD_REQUEST,
+                "invalid Host header",
+            )));
+        }
+    }
+    let head_bytes: usize = req
+        .headers()
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.as_bytes().len() + 4)
+        .sum::<usize>()
+        + req.uri().path_and_query().map_or(1, |pq| pq.as_str().len());
+    if head_bytes > crate::server::io::max_header_cap() {
+        return Some(close_connection(text_response(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "request headers too large",
+        )));
+    }
+    None
+}
+
+fn close_connection(mut response: Response<BoxBody>) -> Response<BoxBody> {
+    response
+        .headers_mut()
+        .insert(hyper::header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
 async fn serve_connection_inner(
     ctx: ConnectionContext,
     req: Request<Incoming>,
@@ -606,6 +661,22 @@ async fn serve_connection_inner(
     let method = req.method().clone();
     let request_path = req.uri().path().to_string();
     let request_host_value = request_host(&req);
+    if let Some(response) = reject_invalid_http1_head(&req) {
+        return Ok(finish_hyper(
+            identity.as_ref(),
+            access_needed,
+            method.as_str(),
+            &request_path,
+            request_host_value.as_deref(),
+            ctx.scheme,
+            started,
+            None,
+            None,
+            None,
+            response,
+            Some("bad_request"),
+        ));
+    }
     let state = Arc::clone(&ctx.state);
     // NG-11: trusted-peer chain resolution; defaults to the socket peer.
     let xff = effective_xff(&ctx.state, &ctx.x_forwarded_for, req.headers());
@@ -862,7 +933,18 @@ async fn serve_connection_inner(
                     }
                 }
             }
-            let response = fast_bench_request(&ctx, req).await;
+            // EXQ-07: the fast (module-less) path answers most requests; scope
+            // the access event's id around it exactly like the module branch so
+            // header- and body-phase WAF lines correlate.
+            let dispatch = fast_bench_request(&ctx, req);
+            let response = match identity.as_ref() {
+                Some(id) => {
+                    crate::observability::REQUEST_ID
+                        .scope(id.internal_request_id.clone(), dispatch)
+                        .await
+                }
+                None => dispatch.await,
+            };
             if ctx.state.wire_cheap_modules_active() {
                 let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 if let Some(labels) = response
@@ -889,16 +971,25 @@ async fn serve_connection_inner(
             response
         } else {
             let req = inject_client_ip(req, &client_ip);
-            match handle_request(
+            let dispatch = handle_request(
                 ctx.state,
                 ctx.scheme,
                 ctx.local_port,
                 req,
                 Some(&xff),
                 Arc::clone(&ctx.ops),
-            )
-            .await
-            {
+            );
+            // EXQ-07: WAF lines deep in the dispatcher correlate with this
+            // request's access event through the scoped internal id.
+            let outcome = match identity.as_ref() {
+                Some(id) => {
+                    crate::observability::REQUEST_ID
+                        .scope(id.internal_request_id.clone(), dispatch)
+                        .await
+                }
+                None => dispatch.await,
+            };
+            match outcome {
                 Ok(response) => response,
                 Err(response) => response,
             }
@@ -1205,8 +1296,15 @@ async fn handle_request_inner(
         }
     }
 
+    // EXQ-05: this predicate must match the one in `serve_connection_inner`.
+    // Route-bound module work (`sub_filter`/`mirror`/`slice`) was declared as
+    // needing the module pipeline there but silently fell through here, so the
+    // module response-body ceiling never applied to those routes.
+    let route_module_pipeline =
+        state.route_requires_module_pipeline(path, request_host(&req).as_deref(), local_port);
     if state.hyper_required_for_modules()
         || state.path_requires_module_pipeline(path)
+        || route_module_pipeline
         || state.compression_configured()
         || state.gunzip_configured()
     {
@@ -1813,6 +1911,10 @@ async fn handle_core_request_with_body(
             Some(DispatchBody::Proxy(collected.body)),
             ops,
             false,
+            // The header gate ran above (abuse charged); the proxy body is
+            // inspected inside the dispatcher.
+            true,
+            false,
         )
         .await;
     }
@@ -1860,6 +1962,10 @@ async fn handle_core_request_with_body(
         Some(DispatchBody::Memory(bytes::Bytes::from(body))),
         ops,
         waf_body_limited,
+        // Header gate above charged abuse and this entrypoint inspected the
+        // body itself: do not judge or inspect the same request twice.
+        true,
+        true,
     )
     .await
 }
@@ -1947,6 +2053,8 @@ async fn dispatch_core(
         request_body,
         ops,
         false,
+        false,
+        false,
     )
     .await
 }
@@ -1972,6 +2080,10 @@ async fn dispatch_core_with_limit(
     request_body: Option<DispatchBody>,
     ops: &Arc<crate::lifecycle::LifecycleState>,
     waf_body_limited: bool,
+    // EXQ-02: the caller already ran the authoritative abuse gate and/or the
+    // request-body inspection for this request (the POST/body entrypoint does).
+    abuse_checked: bool,
+    body_inspected: bool,
 ) -> Response<BoxBody> {
     let canonical_uri = match canonicalize_uri(uri) {
         Some(uri) => uri,
@@ -1996,6 +2108,8 @@ async fn dispatch_core_with_limit(
         request_body,
         ops,
         &mut limited,
+        abuse_checked,
+        body_inspected,
     )
     .await;
     if limited {
@@ -2020,11 +2134,16 @@ async fn dispatch_core_inner(
     request_body: Option<DispatchBody>,
     ops: &Arc<crate::lifecycle::LifecycleState>,
     waf_body_limited: &mut bool,
+    abuse_checked: bool,
+    body_inspected: bool,
 ) -> Response<BoxBody> {
     let path = uri.path();
     let client_ip = client_ip_from_xff(x_forwarded_for);
     let client_country = state.snapshot.geoip_country(client_ip).map(|c| c.iso_code);
     let header_view = crate::waf::PairsHeaderView(request_headers);
+    // EXQ-02: `abuse_checked` is the caller's word that this request already
+    // consumed its one authoritative abuse judgement (body entrypoint).
+    // The static branch below serves and returns, so it passes `false`.
 
     if *method == Method::GET && (path == "/health" || path == "/live") {
         return text_response(StatusCode::OK, if path == "/live" { "live" } else { "ok" });
@@ -2085,22 +2204,25 @@ async fn dispatch_core_inner(
             && !route_forces_dispatch
             && !state.wire_incompatible_features_active()
         {
-            if let Some(reject) = waf_header_gate(
-                state,
-                method,
-                host.as_deref(),
-                path,
-                uri.query(),
-                &header_view,
-                client_ip,
-                false,
-                None,
-            ) {
-                return reject;
-            }
             if let Some(root_slot) =
                 static_root_slot_for_request(state, path, host.as_deref(), local_port)
             {
+                // The gate runs only for a path this branch actually serves;
+                // otherwise the full-dispatch gate below is the authoritative
+                // one and must not be pre-empted by a second judgement.
+                if let Some(reject) = waf_header_gate(
+                    state,
+                    method,
+                    host.as_deref(),
+                    path,
+                    uri.query(),
+                    &header_view,
+                    client_ip,
+                    false,
+                    None,
+                ) {
+                    return reject;
+                }
                 return static_dispatch_via_service(
                     method,
                     root_slot,
@@ -2280,8 +2402,10 @@ async fn dispatch_core_inner(
 
     // H1/H3: inspect the client-visible URI before htaccess/structural rewrite so
     // path-based signature rules cannot be dodged by InternalRewrite normalization.
-    // Abuse was already evaluated by the early gate above; running it again would
-    // consume a second token for one request (and challenge every burst=1 request).
+    // EXQ-02: abuse is charged exactly once per request. This gate is the
+    // authoritative one for GET/HEAD full dispatch (respond/redirect/rewrite
+    // routes forced past the static shortcut); the body entrypoint already
+    // charged it, so only the signature inspection runs for those.
     if let Some(reject) = waf_header_gate(
         state,
         method,
@@ -2290,25 +2414,17 @@ async fn dispatch_core_inner(
         uri.query(),
         &header_view,
         client_ip,
-        true,
+        abuse_checked,
         None,
     ) {
         return reject;
     }
-    if let Some(body) = request_body.as_ref() {
-        let gate = match body {
-            DispatchBody::Memory(bytes) => waf_body_gate(
-                state,
-                method,
-                host.as_deref(),
-                path,
-                uri.query(),
-                &header_view,
-                client_ip,
-                bytes.as_ref(),
-            ),
-            DispatchBody::Proxy(body) => {
-                waf_body_gate_proxy(
+    // EXQ-07: the non-proxy body entrypoint already inspected these exact bytes
+    // before dispatch; inspecting again logged every violation twice.
+    if !body_inspected {
+        if let Some(body) = request_body.as_ref() {
+            let gate = match body {
+                DispatchBody::Memory(bytes) => waf_body_gate(
                     state,
                     method,
                     host.as_deref(),
@@ -2316,14 +2432,28 @@ async fn dispatch_core_inner(
                     uri.query(),
                     &header_view,
                     client_ip,
-                    body,
-                )
-                .await
+                    bytes.as_ref(),
+                ),
+                DispatchBody::Proxy(body) => {
+                    waf_body_gate_proxy(
+                        state,
+                        method,
+                        host.as_deref(),
+                        path,
+                        uri.query(),
+                        &header_view,
+                        client_ip,
+                        body,
+                    )
+                    .await
+                }
+            };
+            match gate {
+                WafBodyGate::Reject(reject) => return reject,
+                WafBodyGate::Continue { inspection_limited } => {
+                    *waf_body_limited |= inspection_limited
+                }
             }
-        };
-        match gate {
-            WafBodyGate::Reject(reject) => return reject,
-            WafBodyGate::Continue { inspection_limited } => *waf_body_limited |= inspection_limited,
         }
     }
 
@@ -2554,37 +2684,71 @@ async fn dispatch_core_inner(
     }
 
     if let Some(root_slot) = static_root_slot_for_route(state, route_idx) {
-        let response = if let Some(ctx) = fpc_miss {
-            static_dispatch_fpc_fill(
-                state,
-                method,
-                root_slot,
-                path,
-                request_headers,
-                materialization_budget_bytes,
-                scheme,
-                uri.query(),
-                uri.authority().map(|a| a.as_str()).or(host.as_deref()),
-                local_port,
-                ctx,
-            )
-            .await
+        // NG-03 / ADR-049 / EXQ-23: `fallback_rewrite` (nginx `try_files`) is a
+        // root modifier. The migrator emitted `fallback_rewrite`/`try_uri`/
+        // `try_uri_dir`, but nothing read them at runtime, so every SPA route
+        // migrated from nginx answered `404`. Serve it here: dispatch `$uri`
+        // unless `try_uri = false`, retry `$uri/` when `try_uri_dir`, then
+        // rematch once to the fallback target within the same static root, with
+        // the original query preserved.
+        let route_cfg = state.config.routes.get(route_idx);
+        let fallback_target = route_cfg.and_then(|r| r.fallback_rewrite.as_deref());
+        let try_uri = route_cfg.and_then(|r| r.try_uri).unwrap_or(true);
+        let mut response = if try_uri || fallback_target.is_none() {
+            if let Some(ctx) = fpc_miss {
+                static_dispatch_fpc_fill(
+                    state,
+                    method,
+                    root_slot,
+                    path,
+                    request_headers,
+                    materialization_budget_bytes,
+                    scheme,
+                    uri.query(),
+                    uri.authority().map(|a| a.as_str()).or(host.as_deref()),
+                    local_port,
+                    ctx,
+                )
+                .await
+            } else {
+                static_dispatch_maybe_cached(
+                    state,
+                    scheme,
+                    local_port,
+                    route_idx,
+                    method,
+                    &uri,
+                    host.as_deref(),
+                    root_slot,
+                    path,
+                    request_headers,
+                    materialization_budget_bytes,
+                )
+                .await
+            }
         } else {
-            static_dispatch_maybe_cached(
-                state,
-                scheme,
-                local_port,
-                route_idx,
-                method,
-                &uri,
-                host.as_deref(),
-                root_slot,
-                path,
-                request_headers,
-                materialization_budget_bytes,
-            )
-            .await
+            text_response(StatusCode::NOT_FOUND, "not found")
         };
+        if response.status() == StatusCode::NOT_FOUND {
+            if let Some(target) = fallback_target {
+                response = fallback_rewrite_rematch(
+                    state,
+                    scheme,
+                    local_port,
+                    route_idx,
+                    method,
+                    &uri,
+                    host.as_deref(),
+                    root_slot,
+                    path,
+                    target,
+                    request_headers,
+                    materialization_budget_bytes,
+                    response,
+                )
+                .await;
+            }
+        }
         return fpc_bypassed!(response);
     }
 
@@ -2703,6 +2867,76 @@ async fn dispatch_core_inner(
     }
 
     fpc_bypassed!(text_response(StatusCode::NOT_FOUND, "not found"))
+}
+
+/// NG-03 / ADR-049: one-shot `try_files` rematch after a static miss.
+///
+/// `fallback_rewrite` names an absolute path served from the same static root,
+/// like nginx `try_files $uri $uri/ /index.html`. The query string is preserved
+/// (`uri_with_path`) and there is no second rematch, so a fallback can never
+/// select itself. `try_uri_dir` tries `<path>/` first, which is what makes
+/// directory indexes win over the SPA fallback.
+#[allow(clippy::too_many_arguments)]
+async fn fallback_rewrite_rematch(
+    state: &ServerState,
+    scheme: &'static str,
+    local_port: Option<u16>,
+    route_idx: usize,
+    method: &Method,
+    uri: &hyper::Uri,
+    host: Option<&str>,
+    root_slot: u32,
+    path: &str,
+    target: &str,
+    request_headers: &[(String, String)],
+    materialization_budget_bytes: Option<u64>,
+    not_found: Response<BoxBody>,
+) -> Response<BoxBody> {
+    let try_uri_dir = state
+        .config
+        .routes
+        .get(route_idx)
+        .and_then(|route| route.try_uri_dir)
+        .unwrap_or(false);
+    if try_uri_dir && !path.is_empty() && !path.ends_with('/') {
+        let dir_path = format!("{path}/");
+        if let Some(dir_uri) = uri_with_path(uri, &dir_path) {
+            let response = static_dispatch_maybe_cached(
+                state,
+                scheme,
+                local_port,
+                route_idx,
+                method,
+                &dir_uri,
+                host,
+                root_slot,
+                &dir_path,
+                request_headers,
+                materialization_budget_bytes,
+            )
+            .await;
+            if response.status() != StatusCode::NOT_FOUND {
+                return response;
+            }
+        }
+    }
+    let Some(next_uri) = uri_with_path(uri, target) else {
+        return not_found;
+    };
+    static_dispatch_maybe_cached(
+        state,
+        scheme,
+        local_port,
+        route_idx,
+        method,
+        &next_uri,
+        host,
+        root_slot,
+        target,
+        request_headers,
+        materialization_budget_bytes,
+    )
+    .await
 }
 
 async fn apply_htaccess_adjustment_terminal(

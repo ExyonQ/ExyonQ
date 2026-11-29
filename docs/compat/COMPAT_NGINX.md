@@ -35,7 +35,7 @@ place and lossy in another.
 | `listen` | 6 | 0 | 0 | ✅ exact | `ssl` is served by `[server.tls]` (mapped 2026-11-16) |
 | `location` | 18 | 2 | 0 | ⚠️ partial | `=`/prefix are exact; `~`/`~*` precedence under a prefix is a documented differential |
 | `map` | 2 | 0 | 0 | ✅ exact | `[[map]]` with the ADR-051 source allowlist |
-| `proxy_pass` | 2 | 0 | 0 | ✅ exact | — |
+| `proxy_pass` | 2 | 0 | 0 | ✅ exact | A URI part replaces the location prefix via a `break` rewrite (EXQ-24, 2026-11-29): `location /api/` + `proxy_pass http://b/v1/` forwards `/api/x?q` as `/v1/x?q` |
 | `proxy_set_header` | 6 | 0 | 1 | ⚠️ partial | `X-Forwarded-For $proxy_add_x_forwarded_for` is runtime-managed (2 ignored-safe); `Upgrade`/`Connection` are hop-by-hop |
 | `return` | 1 | 0 | 0 | ✅ exact | Literal body mapped to `route.respond` and served by the handler; a body containing `$` stays lossy (IR bodies are not interpolated) |
 | `root` | 14 | 0 | 0 | ✅ exact | — |
@@ -43,8 +43,33 @@ place and lossy in another.
 | `server_name` | 5 | 0 | 0 | ✅ exact | — |
 | `ssl_certificate` | 1 | 0 | 0 | ✅ exact | `[server.tls].cert` (mapped 2026-11-16) |
 | `ssl_certificate_key` | 1 | 0 | 0 | ✅ exact | `[server.tls].key` (mapped 2026-11-16) |
-| `try_files` | 3 | 5 | 0 | ⚠️ partial | Variable forms map to `front_controller`; terminal `=404` is the default 404 |
+| `try_files` | 3 | 5 | 0 | ⚠️ partial | `fallback_rewrite` + `try_uri`/`try_uri_dir` are executed after a static miss (NG-03, runtime wired 2026-11-29, EXQ-23); variable forms map to `front_controller`; terminal `=404` is the default 404 |
 | `upstream` | 1 | 0 | 0 | ✅ exact | — |
+
+## Directory-redirect shaping (`dir_redirect*`)
+
+`absolute_redirect`, `port_in_redirect` and `server_name_in_redirect` are
+location→server inherited; absent values use the nginx defaults
+(`on`/`on`/host-echo). The migrator sets the `[[route]]` fields
+`dir_redirect`, `dir_redirect_absolute`, `dir_redirect_port` and
+`dir_redirect_host`. EXQ-16: these route fields were only described in the
+public configuration reference, not in this repository; the IR authority is
+`config/ir/src/lib.rs` (`run1` / `dir_redirect_*`).
+
+```toml
+[[route]]
+name = "site"
+match = { path = "/" }
+root = "/srv/www"
+dir_redirect = false            # emit the directory-slash redirect
+dir_redirect_absolute = true    # absolute Location (nginx absolute_redirect on)
+dir_redirect_port = true        # include the listener port
+# dir_redirect_host = "example.com"  # server_name_in_redirect on
+```
+
+mTLS fields (`[server.tls].client_auth`, `client_ca`, `crl`, `min_version`)
+are documented with their fail-closed rules in
+[`docs/security/tls-hardening.md`](../security/tls-hardening.md#mutual-tls).
 
 ## Open gaps
 
@@ -56,7 +81,12 @@ place and lossy in another.
   routes reproduces the intent, but a migrated config alone can route a URI to
   the prefix route where nginx would have used the regex block.
 - The approximated entries left are P3 with a documented workaround
-  (`expires`, `index`, `try_files`) and the five refusals are P3 as well.
+  (`expires`, `index`) and the five refusals are P3 as well.
+- `try_files` is no longer silently ignored at runtime: the migrator has always
+  emitted `fallback_rewrite`, and since 2026-11-29 the dispatcher rematches a
+  static miss to that target once, with the query preserved (`try_uri_dir`
+  tries the directory index first). Variable forms and terminal `=404` keep
+  their documented approximations.
 
 `return <status> "<body>"` is no longer a gap: the IR carries a literal
 response (`route.respond` with `status`, `body` and optional `content_type`),

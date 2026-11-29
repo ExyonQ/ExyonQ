@@ -163,6 +163,61 @@ pub async fn read_until_headers_async<S: AsyncRead + Unpin>(
     }
 }
 
+/// EXQ-11 (wire path): HTTP/1.1 without exactly one non-empty `Host`.
+///
+/// The Hyper path enforces the same rule in `handler::reject_invalid_http1_head`;
+/// the epoll fast path needs it before it plans a static/proxy answer, because
+/// it never reaches Hyper for those requests. HTTP/1.0 may omit `Host`.
+pub(crate) fn http11_host_violation(head: &[u8]) -> bool {
+    let Some(line_end) = head.windows(2).position(|w| w == b"\r\n") else {
+        return false;
+    };
+    let request_line = &head[..line_end];
+    if !request_line.ends_with(b" HTTP/1.1") {
+        return false;
+    }
+    // Absolute-form request targets carry their authority in the target.
+    let first_space = request_line.iter().position(|&b| b == b' ');
+    if let Some(start) = first_space {
+        let target_start = start + 1;
+        if request_line
+            .get(target_start..target_start + 7)
+            .is_some_and(|t| t.eq_ignore_ascii_case(b"http://"))
+        {
+            return false;
+        }
+    }
+    if header_field_name_count(head, b"host") != 1 {
+        return true;
+    }
+    header_values_empty(head, b"host")
+}
+
+/// True when the single field `name_lower` has an empty trimmed value.
+fn header_values_empty(head: &[u8], name_lower: &[u8]) -> bool {
+    let mut start = 0usize;
+    if let Some(i) = head.windows(2).position(|w| w == b"\r\n") {
+        start = i + 2;
+    }
+    while start < head.len() {
+        let end = head[start..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .map_or(head.len(), |i| start + i);
+        let line = &head[start..end];
+        if line.is_empty() {
+            break;
+        }
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            if line[..colon].trim_ascii().eq_ignore_ascii_case(name_lower) {
+                return line[colon + 1..].trim_ascii().is_empty();
+            }
+        }
+        start = end + 2;
+    }
+    true
+}
+
 async fn read_until_headers_inner<S: AsyncRead + Unpin>(
     stream: &mut S,
 ) -> io::Result<(Bytes, Bytes)> {

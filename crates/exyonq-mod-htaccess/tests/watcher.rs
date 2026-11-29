@@ -74,3 +74,39 @@ fn compile_and_publish_roundtrip() {
     compile_and_publish(&site, &publisher).expect("publish");
     assert!(publisher.get("site-a").is_some());
 }
+
+/// EXQ-22: startup must refuse to serve a site whose overlay did not compile.
+/// Serving it would publish the document root without the ACLs of its
+/// `.htaccess`.
+#[test]
+fn spawn_watcher_refuses_startup_without_overlay() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        // Legacy Allow/Deny is EXY-HTACCESS-0003: an ACL the overlay cannot
+        // enforce, so the compile must fail.
+        std::fs::write(
+            tmp.path().join(".htaccess"),
+            "Order deny,allow\nDeny from all\n",
+        )
+        .expect("write");
+        let publisher = Arc::new(OverlayPublisher::new(1));
+        let site = HtaccessSite {
+            site_id: "site-a".into(),
+            document_root: tmp.path().to_path_buf(),
+        };
+        let err = spawn_watcher(vec![site], Arc::clone(&publisher))
+            .expect_err("startup must fail closed");
+        assert!(
+            err.to_string().contains("refusing to serve"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            publisher.get("site-a").is_none(),
+            "no overlay may be published for a failed site"
+        );
+    });
+}

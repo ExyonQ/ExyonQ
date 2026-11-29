@@ -411,6 +411,22 @@ fn classify_and_apply(
             d.loc.line,
             other = d.name
         )),
+        // EXQ-22: `<IfModule mod_rewrite.c>` is the standard wrapper of the
+        // stock WordPress `.htaccess` and the module it tests for is the one
+        // this overlay emulates, so the wrapper is transparent: the inner
+        // directives are compiled normally. A negated condition (`!mod_x`)
+        // means the opposite and cannot be honoured — fail closed.
+        "<ifmodule" | "<ifdefine" => {
+            let raw = d.args.first().map(String::as_str).unwrap_or("");
+            if raw.contains('!') {
+                return Err(format!(
+                    "EXY-HTACCESS-0003 {}:{} `{}` — negated container conditions are not supported",
+                    d.loc.file, d.loc.line, d.name
+                ));
+            }
+            // `apply_file` emits the `parsed:` diagnostic for ParsedOnly.
+            Ok(DirectiveSupport::ParsedOnly)
+        }
         other => {
             if let Some(msg) = q03_fail_closed_error(d.loc.file.as_str(), d.loc.line, other) {
                 return Err(msg);
@@ -609,7 +625,9 @@ fn compile_safe_rewrite_redirect(
     let pattern = &d.args[0];
     let replacement = &d.args[1];
     let flags = d.args.get(2).map(String::as_str).unwrap_or("");
-    let (status, has_redirect) = parse_rewrite_flags(flags)?;
+    let Some((status, has_redirect)) = parse_rewrite_flags(flags)? else {
+        return Ok(None);
+    };
     if !has_redirect {
         return Ok(None);
     }
@@ -628,17 +646,38 @@ fn compile_safe_rewrite_redirect(
     }))
 }
 
-fn parse_rewrite_flags(flags: &str) -> Result<(u16, bool), String> {
+/// Parse the `[flags]` argument of `RewriteRule` for the literal-redirect
+/// compiler.
+///
+/// Apache writes flags inside brackets (`[L]`, `[R=301,L]`, `[NC,QSA]`); the
+/// previous version split the raw argument on commas, so `[L]` was rejected as
+/// `unsupported RewriteRule flag \`[L]\`` and, with the whole overlay discarded
+/// on compile errors, a single standard `.htaccess` silently disabled every ACL
+/// of the document root (EXQ-22). Brackets are stripped here.
+///
+/// Returns `Ok(None)` when the flags are valid Apache but outside the subset
+/// this literal-redirect compiler can honour (`[NC]`, `[QSA]`, `[F]`, …). The
+/// caller then reports the rule as parsed-only instead of aborting the site:
+/// an unsupported *action* is a scope gap, not a malformed rules file. Only a
+/// syntactically invalid flag or redirect code is an error.
+fn parse_rewrite_flags(flags: &str) -> Result<Option<(u16, bool)>, String> {
+    let flags = flags.trim();
+    let inner = flags
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(flags);
     let mut status = 302u16;
     let mut has_redirect = false;
-    for flag in flags.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-        if flag.eq_ignore_ascii_case("l") {
-            continue;
-        }
-        if flag.eq_ignore_ascii_case("nc") {
+    for flag in inner.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if flag.eq_ignore_ascii_case("l")
+            || flag.eq_ignore_ascii_case("last")
+            || flag.eq_ignore_ascii_case("end")
+        {
             continue;
         }
         if let Some(code) = flag.strip_prefix('R').or_else(|| flag.strip_prefix('r')) {
+            // Apache spells the status `R=301`; bare `R` means 302.
+            let code = code.strip_prefix('=').unwrap_or(code);
             has_redirect = true;
             if code.is_empty() {
                 status = 302;
@@ -652,12 +691,15 @@ fn parse_rewrite_flags(flags: &str) -> Result<(u16, bool), String> {
             }
             continue;
         }
-        if flag.eq_ignore_ascii_case("last") || flag.eq_ignore_ascii_case("break") {
-            return Ok((302, false));
+        if flag.eq_ignore_ascii_case("break") {
+            return Ok(Some((302, false)));
         }
-        return Err(format!("unsupported RewriteRule flag `{flag}`"));
+        // Valid Apache flags this literal compiler cannot honour without
+        // changing the outcome (case-insensitive matching, query handling,
+        // forbidden/proxy actions, …): compile nothing, report parsed-only.
+        return Ok(None);
     }
-    Ok((status, has_redirect))
+    Ok(Some((status, has_redirect)))
 }
 
 fn literal_from_pattern(pattern: &str) -> Option<String> {

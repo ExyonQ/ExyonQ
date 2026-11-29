@@ -269,6 +269,10 @@ impl ServerState {
                     // EXY-03: a literal response is emitted by full dispatch;
                     // the wire path would answer 404 for the route.
                     || route.respond.is_some()
+                    // NG-03/EXQ-23: the one-shot `try_files` rematch after a
+                    // static miss only exists in full dispatch; the wire/static
+                    // fast paths would answer the pre-fallback 404.
+                    || route.fallback_rewrite.is_some()
                     || route.access.is_some()
                     || modules.auth.routes.contains_key(name)
                     || modules.ratelimit.client.enabled

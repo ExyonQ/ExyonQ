@@ -80,6 +80,14 @@ name = "waf_abuse_burst"
 path = "waf_abuse_burst.rs"
 
 [[test]]
+name = "fallback_rewrite"
+path = "fallback_rewrite.rs"
+
+[[test]]
+name = "module_body_limit"
+path = "module_body_limit.rs"
+
+[[test]]
 name = "path_representation"
 path = "path_representation.rs"
 

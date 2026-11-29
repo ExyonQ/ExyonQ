@@ -266,7 +266,12 @@ async fn serve_hyper<S>(
         let mut http1 = builder.http1();
         http1.keep_alive(true);
         http1.header_read_timeout(io::header_read_timeout());
-        http1.max_buf_size(io::max_header_cap());
+        // EXQ-12: leave room above the cap so Hyper can parse a head that is
+        // over `max_header_bytes` and the service can answer it with a visible
+        // `431` (the head guard in `handler`). With the buffer at exactly the
+        // cap, an oversized single header made Hyper fail mid-parse and the
+        // connection died with a reset instead of a response.
+        http1.max_buf_size(io::max_header_cap().saturating_add(8192));
         http1.timer(hyper_util::rt::TokioTimer::new());
     }
     {

@@ -309,3 +309,75 @@ fn require_ip_and_method_compile_to_access_policy() {
     assert!(!access.allows("198.51.100.1".parse().unwrap(), "GET"));
     assert!(!access.allows("192.0.2.10".parse().unwrap(), "POST"));
 }
+
+/// EXQ-22: Apache writes `RewriteRule` flags inside brackets. `[L]` is the
+/// most common flag in the wild and used to be rejected as
+/// `unsupported RewriteRule flag`, which discarded the whole overlay.
+#[test]
+fn standard_bracket_flags_compile_without_error() {
+    let files = vec![
+        DiscoveredFile {
+            absolute: PathBuf::from("/virtual/.htaccess"),
+            relative_directory: "/".into(),
+            content: "RewriteEngine On\nRewriteRule ^a$ /b [L]\nRewriteRule ^c$ /d [R=301,L]\n"
+                .into(),
+        },
+        DiscoveredFile {
+            absolute: PathBuf::from("/virtual/secret/.htaccess"),
+            relative_directory: "/secret/".into(),
+            content: "Require all denied\n".into(),
+        },
+    ];
+    let out = compile_from_discovered("site", Path::new("/virtual"), 1, files).expect("compile");
+    assert!(
+        out.report.errors.is_empty(),
+        "bracket flags must not fail the overlay: {:?}",
+        out.report.errors
+    );
+    // The `[R=301]` rule is a literal redirect and compiles; the `[L]` rule is
+    // an internal rewrite outside the literal compiler and stays parsed-only
+    // (reported, not an error that would discard the ACL below).
+    assert!(
+        out.report.executed >= 2,
+        "executed={:?}",
+        out.report.diagnostics
+    );
+    let access = lookup_overlay_access("/secret/", &out.overlay)
+        .expect("nested Require all denied must survive the [L] rewrite");
+    assert!(!access.allows("192.0.2.1".parse().unwrap(), "GET"));
+}
+
+/// The stock WordPress `.htaccess` is the reference for EXQ-22: the ACLs of
+/// the document root must survive it, so it has to compile (the `<IfModule>`
+/// wrapper is transparent because the module is emulated).
+#[test]
+fn stock_wordpress_htaccess_compiles() {
+    let content = "# BEGIN WordPress\n\
+<IfModule mod_rewrite.c>\n\
+RewriteEngine On\n\
+RewriteBase /\n\
+RewriteRule ^index\\.php$ - [L]\n\
+RewriteCond %{REQUEST_FILENAME} !-f\n\
+RewriteCond %{REQUEST_FILENAME} !-d\n\
+RewriteRule . /index.php [L]\n\
+</IfModule>\n\
+# END WordPress\n";
+    let files = vec![DiscoveredFile {
+        absolute: PathBuf::from("/virtual/.htaccess"),
+        relative_directory: "/".into(),
+        content: content.into(),
+    }];
+    let out = compile_from_discovered("site", Path::new("/virtual"), 1, files).expect("compile");
+    assert!(
+        out.report.errors.is_empty(),
+        "stock WordPress .htaccess must compile: {:?}",
+        out.report.errors
+    );
+    assert!(
+        out.overlay
+            .entries
+            .iter()
+            .any(|entry| entry.front_controller.is_some()),
+        "the catch-all rule must compile to a front controller"
+    );
+}

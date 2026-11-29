@@ -287,14 +287,16 @@ pub fn parse_client_ip(raw: Option<&str>) -> IpAddr {
 
 /// EXQ-031: request context shared by every WAF log event so a violation can
 /// be correlated with the access event without parsing prose.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct WafLogContext<'a> {
     client_ip: IpAddr,
     host: Option<&'a str>,
     method: &'a str,
     path: &'a str,
     user_agent: Option<&'a [u8]>,
-    request_id: Option<&'a str>,
+    // Owned: the id is resolved from the request-scoped task local when the
+    // caller did not pass one, so it cannot borrow from the request stack.
+    request_id: Option<String>,
 }
 
 fn log_context<'a>(
@@ -304,7 +306,11 @@ fn log_context<'a>(
     path: &'a str,
     headers: &'a dyn HeaderView,
 ) -> WafLogContext<'a> {
-    log_context_with_id(client_ip, host, method, path, headers, None)
+    // EXQ-07: the access log's internal id is scoped on the request task; use
+    // it so header- and body-phase violations correlate with the access line.
+    let mut ctx = log_context_with_id(client_ip, host, method, path, headers, None);
+    ctx.request_id = crate::observability::current_request_id();
+    ctx
 }
 
 fn log_context_with_id<'a>(
@@ -321,7 +327,12 @@ fn log_context_with_id<'a>(
         method,
         path,
         user_agent: headers.get("user-agent"),
-        request_id,
+        // EXQ-07: an explicit id wins; otherwise use the request-scoped one so
+        // header- and body-phase lines correlate with the access event.
+        request_id: request_id
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .or_else(crate::observability::current_request_id),
     }
 }
 
@@ -334,7 +345,20 @@ fn emit_decision(phase: WafPhase, decision: &WafDecision, ctx: WafLogContext<'_>
         .user_agent
         .map(|value| String::from_utf8_lossy(value).into_owned())
         .unwrap_or_else(|| "-".to_string());
+    // EXQ-07: one request can match the same rule through several request
+    // surfaces (raw body and its parsed form); emitting the identical line per
+    // match doubled the log volume for one decision. Keep the first.
+    let mut emitted: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
     for v in &decision.violations {
+        let key = (
+            v.rule_id.to_string(),
+            format!("{:?}", v.evidence.field),
+            v.message.clone(),
+        );
+        if !emitted.insert(key) {
+            continue;
+        }
         warn!(
             target: "exyonq_waf",
             phase = ?phase,
@@ -343,7 +367,7 @@ fn emit_decision(phase: WafPhase, decision: &WafDecision, ctx: WafLogContext<'_>
             method = %ctx.method,
             path = %ctx.path,
             user_agent = %user_agent,
-            request_id = ctx.request_id.unwrap_or("-"),
+            request_id = ctx.request_id.as_deref().unwrap_or("-"),
             rule_id = %v.rule_id,
             action = ?decision.action,
             truncated = decision.inspection_truncated,
@@ -417,7 +441,7 @@ fn finish(
     generation: u64,
     enforce: bool,
 ) -> WafHookResult {
-    emit_decision(phase, &decision, ctx);
+    emit_decision(phase, &decision, ctx.clone());
     if enforce && decision.is_blocking() {
         let rule_id = decision
             .violations
@@ -617,7 +641,13 @@ pub(crate) fn inspect_request_headers_with_id(
             gate.record_violation(client_ip);
         }
     }
-    match finish(WafPhase::RequestHeaders, decision, ctx, generation, enforce) {
+    match finish(
+        WafPhase::RequestHeaders,
+        decision,
+        ctx.clone(),
+        generation,
+        enforce,
+    ) {
         reject @ WafHookResult::Reject(_) => reject,
         WafHookResult::Continue => {
             let cookie = headers.get("cookie");

@@ -156,8 +156,11 @@ server {
     assert!(out.config.trim().is_empty());
 }
 
+/// EXQ-24: the reverse-proxy profile used to refuse a `proxy_pass` with a URI
+/// part. It is representable now, so the profile accepts it and emits the
+/// prefix rewrite nginx performs.
 #[test]
-fn reject_uri_bearing_proxy_pass() {
+fn accept_uri_bearing_proxy_pass() {
     let src = r#"
 server {
     listen 80;
@@ -166,10 +169,70 @@ server {
     }
 }
 "#;
-    let out = migrate_source("rej.conf", src, &opts()).expect("migrate");
+    let out = migrate_source("acc.conf", src, &opts()).expect("migrate");
     assert_eq!(
         out.exit_code_for_profile(MigrateProfile::ReverseProxyMvp, false),
-        1
+        0
     );
-    assert!(out.config.trim().is_empty());
+    assert!(
+        out.config.contains("^/(.*)$") && out.config.contains("/app/$1"),
+        "URI part must be kept as a rewrite:\n{}",
+        out.config
+    );
+}
+
+/// EXQ-24: nginx replaces the matched location prefix with the `proxy_pass`
+/// URI part; the migrated IR must carry that rewrite (flag `break`, so the
+/// request keeps this route and is forwarded with the rewritten path).
+#[test]
+fn proxy_pass_uri_part_strips_the_location_prefix() {
+    let src = r#"
+server {
+    listen 127.0.0.1:18080;
+    location /api/ {
+        proxy_pass http://127.0.0.1:9101/v1/;
+    }
+}
+"#;
+    let out = migrate_source("strip.conf", src, &opts()).expect("migrate");
+    assert!(
+        out.config.contains("rewrite"),
+        "proxy_pass URI part must become a rewrite:\n{}",
+        out.config
+    );
+    assert!(
+        out.config.contains("^/api/(.*)$"),
+        "rewrite pattern must keep the location prefix:\n{}",
+        out.config
+    );
+    assert!(
+        out.config.contains("/v1/$1"),
+        "rewrite replacement must keep the proxy_pass URI and the remainder:\n{}",
+        out.config
+    );
+    assert!(
+        out.config.contains("flag = \"break\"") || out.config.contains("flag = \"Break\""),
+        "the prefix strip must not rematch another route:\n{}",
+        out.config
+    );
+}
+
+/// A `proxy_pass` without a URI part keeps nginx's "forward the original URI"
+/// behaviour: no rewrite is emitted.
+#[test]
+fn proxy_pass_without_uri_part_has_no_rewrite() {
+    let src = r#"
+server {
+    listen 127.0.0.1:18080;
+    location /api/ {
+        proxy_pass http://127.0.0.1:9101;
+    }
+}
+"#;
+    let out = migrate_source("nourl.conf", src, &opts()).expect("migrate");
+    assert!(
+        !out.config.contains("rewrite"),
+        "no URI part means no rewrite:\n{}",
+        out.config
+    );
 }

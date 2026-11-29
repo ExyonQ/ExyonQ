@@ -12,8 +12,10 @@
 # Current status: green on native Netcup amd64 and Oracle arm64 over CRS
 # v4.25.0 (2026-11-04), and re-measured green on macOS arm64 on 2026-11-17 over
 # source_revision cfd84c2 (debug binary sha256 691d379c...): block mode
-# failures=0/4628 with the same 33 evidence-backed exclusions, and the dry-run
-# pass failures=0/4628 with real rule hits (violations_949110=5947). The earlier
+# failures=0/4628 with 32 evidence-backed exclusions (33 until 2026-11-29: EXQ-11
+# rejects an empty HTTP/1.1 Host with 400, which made the CRS-920290-t1 parser
+# difference disappear and its exclusion stale), and the dry-run pass
+# failures=0/4628 with real rule hits (violations_949110=5947). The earlier
 # 10/4628 red was a request-pipeline defect, not this harness: the canonical
 # path was returned decoded and re-injected into `http::Uri`, so requests whose
 # path carried `%20`/`%FF` answered 400 before the WAF ran (hits=0) while

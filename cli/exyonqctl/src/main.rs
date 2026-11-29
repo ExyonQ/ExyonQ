@@ -220,7 +220,9 @@ enum GeoipCommand {
     Check {
         #[arg(conflicts_with = "config", required_unless_present = "config")]
         path: Option<PathBuf>,
-        #[arg(long)]
+        // EXQ-14: the configuration reference documents `-c <config>` for this
+        // subcommand, and every other subcommand accepts it.
+        #[arg(short = 'c', long)]
         config: Option<PathBuf>,
         /// Resolve this address to country and continent using the MMDB.
         #[arg(long)]

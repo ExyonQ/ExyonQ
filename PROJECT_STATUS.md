@@ -17,12 +17,14 @@ AUDIT_NOTE = docs/security/audit-v0.9.3.md
 
 ## Current state
 
-- The workspace version is **0.9.3** and is **not published**: no tag, GitHub
-  Release, image or cosign signature exists for it.
-- The latest public release is **v0.9.2**. Its binaries, GHCR images and Docker
-  Hub mirror were verified by digest; see `docs/release/v0.9.2.md`.
-- The 0.9.3 candidate was merged into `main` as `1b92e6a` (PR #110) and closes
-  issue #109. Publication still requires the owner's explicit authorization.
+- The workspace version is **0.9.3** and it **is published**: signed tag
+  `v0.9.3`, GitHub Release with 13 assets, multi-arch GHCR and Docker Hub
+  images. The publication record is `docs/release/v0.9.3.md`.
+- The latest public release is **v0.9.3**; the previous one is **v0.9.2**,
+  whose binaries, GHCR images and Docker Hub mirror were verified by digest.
+- The 0.9.3 workspace carries post-release work; the stability declaration
+  (release checklist row 16) and the cosign/attestation layer stay open and are
+  owner decisions.
 - Release identity is generated from `RELEASE_STATUS`; do not edit the block
   above. `scripts/gates/readme-release-version-gate.sh --tree .` fails closed on
   a stale block, a workspace-version mismatch or a contradictory public-release

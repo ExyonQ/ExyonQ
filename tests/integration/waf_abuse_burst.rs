@@ -138,7 +138,12 @@ burst = 1
 
 [[server]]
 listen = "127.0.0.1:0"
-routes = ["site"]
+routes = ["site", "probe"]
+
+[[route]]
+name = "probe"
+match = {{ path = "/probe", exact = true }}
+respond = {{ body = "ok", content_type = "text/plain" }}
 
 [[route]]
 name = "site"
@@ -366,4 +371,38 @@ async fn probes_do_not_spend_the_quota() {
         1,
         "the file must be judged once: the wire pre-check may not spend a unit"
     );
+}
+
+/// EXQ-02: the abuse gate is independent of the signature mode and counts every
+/// request, so a literal `respond` route (health-style endpoints, login pages,
+/// light APIs) must consume its quota unit too. Before the fix `respond` forced
+/// full dispatch past the only gate that charged abuse, so `rate_limit` and
+/// `challenge` never applied to it.
+#[tokio::test]
+async fn respond_routes_consume_the_abuse_quota() {
+    let _guard = GLOBAL.lock().await;
+    let Harness { listen, gate } = harness().await;
+    let client = client();
+
+    let (status, body) = get(&client, listen, "/probe").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the first request owns the burst; body={:?}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(body.as_ref(), b"ok");
+    assert_eq!(
+        gate.calls.load(Ordering::SeqCst),
+        1,
+        "a respond route must be judged exactly once"
+    );
+
+    let (status, _) = get(&client, listen, "/probe").await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "abuse rate_limit must apply to respond routes"
+    );
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 2);
 }

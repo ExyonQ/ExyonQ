@@ -54,17 +54,25 @@ pub async fn module_response_from_boxed(
     limit: usize,
 ) -> anyhow::Result<HttpResponse> {
     let (parts, body) = response.into_parts();
-    let bytes = BodyExt::collect(body)
-        .await
-        .map_err(|err| anyhow::anyhow!("collect response body: {err}"))?
-        .to_bytes();
-    if bytes.len() > limit {
-        return Err(anyhow::Error::new(ModuleBodyTooLarge {
-            limit,
-            observed: bytes.len(),
-        }));
+    // EXQ-05: bound the collection at the configured ceiling. The previous
+    // `collect()` buffered the whole response and only then compared its size
+    // with the limit, so a close-delimited body was fully materialised in
+    // memory before the 413 (and a very large one was a memory DoS). Stop as
+    // soon as the first byte over the limit arrives.
+    let mut body = body;
+    let mut collected: Vec<u8> = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.map_err(|err| anyhow::anyhow!("collect response body: {err}"))?;
+        let Some(data) = frame.data_ref() else {
+            continue;
+        };
+        let observed = collected.len().saturating_add(data.len());
+        if observed > limit {
+            return Err(anyhow::Error::new(ModuleBodyTooLarge { limit, observed }));
+        }
+        collected.extend_from_slice(data);
     }
-    Ok(Response::from_parts(parts, Body::from(bytes)))
+    Ok(Response::from_parts(parts, Body::from(collected)))
 }
 
 /// Typed pipeline failure: the response body is larger than the configured
@@ -110,4 +118,41 @@ pub fn inject_client_ip(req: Request<Incoming>, client_ip: &str) -> Request<Inco
         client_ip.parse().expect("valid client ip header"),
     );
     Request::from_parts(parts, body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    fn boxed_full(bytes: &'static [u8]) -> BoxBody {
+        http_body_util::Full::from(Bytes::from_static(bytes))
+            .map_err(|never| match never {})
+            .boxed()
+    }
+
+    /// EXQ-05: an unknown-length body is refused as soon as it crosses the
+    /// ceiling, with the limit and the observed size in the typed error (the
+    /// caller turns it into `413`, not `500`).
+    #[tokio::test]
+    async fn over_limit_body_returns_module_body_too_large() {
+        let response = Response::new(boxed_full(&[0u8; 4096]));
+        let err = module_response_from_boxed(response, 1024)
+            .await
+            .expect_err("over-limit body must be refused");
+        let too_large = err
+            .downcast_ref::<ModuleBodyTooLarge>()
+            .expect("typed over-limit error");
+        assert_eq!(too_large.limit, 1024);
+        assert_eq!(too_large.observed, 4096);
+    }
+
+    #[tokio::test]
+    async fn body_at_the_limit_is_accepted() {
+        let response = Response::new(boxed_full(&[0u8; 1024]));
+        assert!(
+            module_response_from_boxed(response, 1024).await.is_ok(),
+            "an at-limit body is allowed"
+        );
+    }
 }
