@@ -468,16 +468,23 @@ fn validate_proxy_pass(directive: &Directive, report: &mut CompatibilityReport) 
     }
 
     let authority = raw.trim_start_matches("http://");
-    // Allow optional trailing slash on authority only: http://host:port/
-    let authority = authority.strip_suffix('/').unwrap_or(authority);
-    if authority.contains('/') {
-        reject(
-            &directive.loc,
-            "proxy_pass",
-            "reverse-proxy-mvp rejects URI path in `proxy_pass` (authority only)",
-            report,
-        );
-        return;
+    // EXQ-24: a `proxy_pass` URI part is representable now — the migrator emits
+    // a `break` rewrite that replaces the location prefix with it. Validate the
+    // authority half and let the URI half through.
+    let (authority, uri_part) = match authority.find('/') {
+        Some(idx) => (&authority[..idx], Some(&authority[idx..])),
+        None => (authority, None),
+    };
+    if let Some(uri) = uri_part {
+        if uri.is_empty() || !uri.starts_with('/') || uri.contains('$') {
+            reject(
+                &directive.loc,
+                "proxy_pass",
+                format!("reverse-proxy-mvp rejects unmappable `proxy_pass` URI part `{uri}`"),
+                report,
+            );
+            return;
+        }
     }
     if authority.is_empty() {
         reject(

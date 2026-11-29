@@ -1063,10 +1063,19 @@ async fn read_wire_plan<S>(mut stream: S, state: &ServerState) -> Option<WirePla
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Ok((head, rest)) = io::read_until_headers_async(&mut stream).await else {
-        return None;
-    };
-    plan_wire_after_headers(stream, state, head, rest)
+    match io::read_until_headers_async(&mut stream).await {
+        Ok((head, rest)) => plan_wire_after_headers(stream, state, head, rest),
+        // EXQ-12: an over-cap head is a client error (431), not a silent reset.
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut stream,
+                b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await;
+            None
+        }
+        Err(_) => None,
+    }
 }
 
 fn generation_view_from_state(state: &ServerState) -> GenerationView {
@@ -1088,6 +1097,12 @@ where
 {
     // Fail closed: never route/static/proxy on ambiguous HTTP/1 framing.
     if io::request_framing_ambiguous(head.as_ref()) {
+        return Some(WirePlan::Reject(stream));
+    }
+    // EXQ-11: HTTP/1.1 requires exactly one non-empty Host; the wire answers
+    // static and proxy requests without reaching Hyper, so it enforces the
+    // same rule here.
+    if io::http11_host_violation(head.as_ref()) {
         return Some(WirePlan::Reject(stream));
     }
     // Chunked bodies are decoded by Hyper, not by the wire fast path.
@@ -2007,7 +2022,8 @@ mod tests {
         let _gate = crate::kernel::test_hooks::wire_hooks_gate().await;
         let (with_site, _static_guard) =
             state_for_inner(bench_site_config(Some(dir.path().to_path_buf()))).await;
-        let health = Bytes::from_static(b"GET /health HTTP/1.1\r\n");
+        // A complete HTTP/1.1 head: EXQ-11 rejects a missing Host with 400.
+        let health = Bytes::from_static(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
         let plan =
             plan_wire_after_headers(PlanStream, &with_site, health, Bytes::new()).expect("plan");
         assert!(matches!(plan, WirePlan::Static(..)));

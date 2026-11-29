@@ -39,6 +39,18 @@ pub fn spawn_watcher(
     if sites.is_empty() {
         return Ok(());
     }
+    // Fail closed (EXQ-22): a site that cannot compile its overlay must not be
+    // served without it. The old order published nothing, logged a warning and
+    // kept serving, so a single `.htaccess` line the compiler rejected silently
+    // removed every `Require all denied` of the document root. Compile before
+    // arming the watcher: a failure aborts startup with the compiler message.
+    if let Err(err) = compile_all_strict(&sites, &publisher) {
+        return Err(anyhow::anyhow!(
+            "htaccess overlay failed to compile; refusing to serve the site without it \
+             (ADR-055 fail-closed, EXQ-22): {err}"
+        ));
+    }
+
     let (tx, mut rx) = mpsc::unbounded_channel::<()>();
     let watch_roots: Vec<PathBuf> = {
         let mut roots: Vec<PathBuf> = sites.iter().map(|s| s.document_root.clone()).collect();
@@ -80,7 +92,30 @@ pub fn spawn_watcher(
         }
     });
 
-    recompile_all(&sites, &publisher);
+    Ok(())
+}
+
+/// Compile and publish every site, stopping at the first failure.
+///
+/// Startup uses this strict form: serving a site whose overlay did not compile
+/// would publish it without the ACLs its `.htaccess` declares.
+fn compile_all_strict(
+    sites: &[HtaccessSite],
+    publisher: &Arc<OverlayPublisher>,
+) -> Result<(), String> {
+    for site in sites {
+        match compile_and_publish(site, publisher) {
+            Ok(gen) => info!(
+                site = %site.site_id,
+                generation = gen,
+                "htaccess overlay published"
+            ),
+            Err(err) => {
+                publisher.record_compile_failure();
+                return Err(format!("site `{}`: {err}", site.site_id));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -121,9 +156,14 @@ pub fn compile_and_publish(
         .map_err(|_| CompileError::Message("publish rejected".into()))
 }
 
-pub fn initial_compile(site: &HtaccessSite, publisher: &Arc<OverlayPublisher>) {
-    if let Err(err) = compile_and_publish(site, publisher) {
+/// Strict single-site compile used by startup paths that publish one site.
+pub fn initial_compile(
+    site: &HtaccessSite,
+    publisher: &Arc<OverlayPublisher>,
+) -> Result<u64, CompileError> {
+    compile_and_publish(site, publisher).map_err(|err| {
         publisher.record_compile_failure();
         tracing::error!(site = %site.site_id, error = %err, "initial htaccess compile failed");
-    }
+        err
+    })
 }

@@ -317,7 +317,11 @@ fn feature_gates(cfg: &LoggingConfig) -> anyhow::Result<()> {
         && !cfg.journald.enabled
         && !cfg.otel.enabled
     {
-        bail!("no logging sinks enabled");
+        bail!(
+            "EXY-CONFIG-0017: no logging sinks enabled — enable at least one of \
+             [logging.console], [logging.file], [logging.syslog], [logging.journald] \
+             or [logging.otel]"
+        );
     }
     Ok(())
 }

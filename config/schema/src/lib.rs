@@ -61,8 +61,21 @@ pub fn ir_json_schema() -> serde_json::Value {
             },
             "modules": { "$ref": "#/definitions/modules" },
             "static": { "$ref": "#/definitions/static" },
-            "http3": { "$ref": "#/definitions/http3" }
+            "http3": { "$ref": "#/definitions/http3" },
+            // EXQ-09: documented top-level sections the hand-written schema
+            // did not describe, so editors/CI flagged valid configuration as
+            // unknown keys. They are permissive objects until the schema is
+            // generated from the IR type itself (`x-exyonq-schema-scope`).
+            "logging": { "type": "object" },
+            "waf": { "type": "object" },
+            "full_page_cache": { "type": "object" },
+            "fcgi_pool": { "type": "array", "items": { "type": "object" } },
+            "tuning": { "type": "object" },
+            "map": { "type": "array", "items": { "type": "object" } },
+            "cache_policy": { "type": "array", "items": { "type": "object" } },
+            "geoip": { "$ref": "#/definitions/geoip" }
         },
+        "x-exyonq-schema-scope": "partial: top-level sections are listed; nested coverage tracks the hand-written mirror, not the full IR",
         "definitions": {
             "http3": {
                 "type": "object",

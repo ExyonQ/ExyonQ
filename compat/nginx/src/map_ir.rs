@@ -1507,6 +1507,29 @@ fn map_proxy(
 
     let proxy_set_headers = map_location_proxy_set_headers(location, report);
     let location_rewrite = map_location_proxy_redirects(location, target, route_match, report);
+    // EXQ-24: keep the nginx `proxy_pass` URI part by rewriting the location
+    // prefix to it before forwarding. `break` keeps this route (no rematch).
+    let prefix_rewrite = proxy_pass_prefix_rewrite(location, target);
+    let rewrite = prefix_rewrite.as_ref().map(|spec| {
+        let (pattern, replacement) = spec
+            .split_once(" => ")
+            .expect("proxy_pass_prefix_rewrite builds `pattern => replacement`");
+        report.push(
+            &d.loc,
+            "proxy_pass",
+            CompatStatus::Supported,
+            format!(
+                "proxy_pass URI part `{replacement}` strips the location prefix via rewrite `{pattern}`"
+            ),
+            Some("route.rewrite = { pattern, replacement, flag = \"break\" }".to_string()),
+        );
+        exyonq_config_ir::RewriteConfig::Rule(exyonq_config_ir::RewriteRuleConfig {
+            pattern: pattern.to_string(),
+            replacement: replacement.to_string(),
+            flag: exyonq_config_ir::RewriteFlagConfig::Break,
+            when: Vec::new(),
+        })
+    });
     Some(RouteConfig {
         script_extensions: None,
         respond: None,
@@ -1523,7 +1546,7 @@ fn map_proxy(
         root: None,
         index: None,
         redirect: None,
-        rewrite: None,
+        rewrite,
         fastcgi: None,
         fastcgi_script_root: None,
         htaccess: Default::default(),
@@ -1564,6 +1587,41 @@ fn has_unsupported_redirect_var(value: &str, allow_captures: bool) -> bool {
         }
     }
     false
+}
+
+/// EXQ-24: `proxy_pass` with a URI part replaces the matched location prefix.
+///
+/// nginx: `location /api/ { proxy_pass http://backend/v1/; }` sends
+/// `/api/x?q` to the upstream as `/v1/x?q`. The migrator used to drop that URI
+/// part, so the backend received `/api/x` and every prefix-mounted API broke.
+/// Mirrored faithfully, including the mixed trailing-slash forms (which nginx
+/// itself turns into a double slash).
+fn proxy_pass_prefix_rewrite(location: &ParsedLocation, target: &str) -> Option<String> {
+    let after_scheme = target.split_once("://")?.1;
+    let slash = after_scheme.find('/')?;
+    let uri = &after_scheme[slash..];
+    if uri.is_empty() || !uri.starts_with('/') || uri.contains('$') {
+        return None;
+    }
+    let mut prefix = location.normalized_literal_path.clone()?;
+    if !prefix.starts_with('/') || prefix.contains('$') {
+        return None;
+    }
+    // Treat the URI part as a directory prefix: normalize both sides to one
+    // trailing slash so `/api/` + `/v1/` and `/api` + `/v1` cannot produce the
+    // mixed-form `//` footgun.
+    if !prefix.ends_with('/') {
+        prefix.push('/');
+    }
+    let mut uri = uri.to_string();
+    if !uri.ends_with('/') {
+        uri.push('/');
+    }
+    if prefix == "/" && uri == "/" {
+        // Identity: no rewrite needed.
+        return None;
+    }
+    Some(format!("^{}(.*)$ => {uri}$1", regex::escape(&prefix)))
 }
 
 /// F3-R20: `proxy_redirect` → `route.location_rewrite` (`Location`,

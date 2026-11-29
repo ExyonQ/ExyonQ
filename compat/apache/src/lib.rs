@@ -81,6 +81,9 @@ struct AliasDraft {
 struct ProxyDraft {
     path_prefix: String,
     target: String,
+    /// EXQ-24: `ProxyPass /api http://backend/v1/` replaces the matched prefix
+    /// with this URI part; `None` forwards the original request URI.
+    uri_part: Option<String>,
 }
 
 /// ProxyPassReverse <local-path> <remote-url> draft.
@@ -1510,10 +1513,11 @@ fn parse_proxy_pass(args: &str) -> Result<ProxyDraft, String> {
     if !path.starts_with('/') {
         return Err("ProxyPass path must start with /".into());
     }
-    let target = normalize_proxy_target(target)?;
+    let (target, uri_part) = split_proxy_uri(target)?;
     Ok(ProxyDraft {
         path_prefix: path.trim_end_matches('/').to_string(),
         target,
+        uri_part,
     })
 }
 
@@ -1540,6 +1544,43 @@ fn parse_proxy_pass_reverse(args: &str) -> Result<ProxyReverseDraft, String> {
         local_path: path.trim_end_matches('/').to_string(),
         remote_url: remote,
     })
+}
+
+/// Escape a literal path for the ExyonQ rewrite regex (the Apache importer does
+/// not link the `regex` crate; routes are literal prefixes anyway).
+fn escape_regex_literal(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if "\\.+*?()|[]{}^$".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Split `http://host:port[/uri]` into the normalized authority target and the
+/// optional URI part Apache replaces the matched prefix with (EXQ-24).
+fn split_proxy_uri(target: &str) -> Result<(String, Option<String>), String> {
+    let (scheme, rest) = target
+        .split_once("://")
+        .ok_or("ProxyPass target must be http:// or https:// authority")?;
+    let (authority, uri) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], Some(&rest[idx..])),
+        None => (rest, None),
+    };
+    if authority.is_empty() {
+        return Err("ProxyPass target must be http:// or https:// authority".into());
+    }
+    if let Some(uri) = uri {
+        if !uri.starts_with('/') || uri.contains('$') || uri.contains('{') {
+            return Err(format!(
+                "ProxyPass URI part `{uri}` is not a literal absolute path"
+            ));
+        }
+    }
+    let normalized = normalize_proxy_target(&format!("{scheme}://{authority}"))?;
+    Ok((normalized, uri.map(str::to_string)))
 }
 
 /// Authority-only http://host:port (optional trailing slash).
@@ -2084,6 +2125,26 @@ fn render_toml(state: &ParseState) -> Result<String> {
                 escape_toml(&path)
             ));
             route_blocks.push_str(&format!("upstream = \"{uname}\"\n"));
+            // EXQ-24: Apache replaces the matched prefix with the ProxyPass URI
+            // part (`ProxyPass /api http://b/v1/`: `/api/x` → `/v1/x`).
+            if let Some(uri) = &p.uri_part {
+                // Treat both sides as directory prefixes (one trailing slash)
+                // so mixed trailing-slash forms cannot emit `//`.
+                let mut prefix = path.trim_end_matches('/').to_string();
+                prefix.push('/');
+                let mut uri = uri.clone();
+                if !uri.ends_with('/') {
+                    uri.push('/');
+                }
+                if prefix != "/" || uri != "/" {
+                    let pattern = format!("^{}(.*)$", escape_regex_literal(&prefix));
+                    route_blocks.push_str(&format!(
+                        "rewrite = {{ pattern = \"{}\", replacement = \"{}$1\", flag = \"break\" }}\n",
+                        escape_toml(&pattern),
+                        escape_toml(&uri)
+                    ));
+                }
+            }
             // F3-R20: ProxyPassReverse rows whose local path binds this route.
             for r in vh
                 .proxy_reverses
@@ -2783,7 +2844,9 @@ Listen 80
     }
 
     #[test]
-    fn rejects_proxypass_with_upstream_path() {
+    /// EXQ-24: a `ProxyPass` URI part is representable now — the importer emits
+    /// the `break` rewrite Apache applies (`/api/x` → `/v1/x`).
+    fn migrates_proxypass_with_upstream_path() {
         let src = r#"
 <VirtualHost *:80>
     ServerName a.test
@@ -2792,8 +2855,16 @@ Listen 80
 </VirtualHost>
 "#;
         let (res, report) = migrate_with_report("x.conf", src);
-        assert!(res.is_err());
-        assert!(report.unsupported.iter().any(|u| u.contains("ProxyPass")));
+        let toml = res.expect("ProxyPass with URI part must migrate");
+        assert!(
+            toml.contains("^/api/(.*)$") && toml.contains("/v1/$1"),
+            "URI part must become a prefix rewrite:\n{toml}"
+        );
+        assert!(toml.contains("flag = \"break\""), "{toml}");
+        assert!(
+            !report.unsupported.iter().any(|u| u.contains("ProxyPass")),
+            "ProxyPass with URI part must not be reported unsupported: {report:?}"
+        );
     }
 
     #[test]

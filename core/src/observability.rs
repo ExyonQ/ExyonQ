@@ -140,6 +140,22 @@ pub struct RequestIdentity {
     pub internal_request_id: String,
 }
 
+tokio::task_local! {
+    /// Internal request id of the request being served on this task.
+    ///
+    /// The access log creates the identity once per request; the WAF log lines
+    /// deep in the module/dispatch stack must correlate with it. Scoping it on
+    /// the request future keeps the request loop signature unchanged instead of
+    /// threading `Option<&str>` through every dispatcher in between.
+    pub static REQUEST_ID: String;
+}
+
+/// Internal request id of the current request, when the serving path scoped one.
+#[inline]
+pub fn current_request_id() -> Option<String> {
+    REQUEST_ID.try_with(|id| id.clone()).ok()
+}
+
 pub fn generate_internal_request_id() -> String {
     let mut buf = [0u8; 16];
     // Prefer OS entropy; fall back to time+counter if unavailable.

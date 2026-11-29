@@ -33,7 +33,7 @@ The `releases/latest` link is the authoritative current public release.
 - OpenLiteSpeed parity: private-cookie cache denial and nonce-safe FPC hard-deny prefixes
 - ACME HTTP-01 across processes with a filesystem-shared challenge store
 - NGINX `root`/`alias` semantics, directory-redirect flags, and `alias` + `fastcgi_pass` dispatch
-- WordPress image on PHP **8.5.12** FPM (Wolfi `php-8.5-fpm`)
+- WordPress image on PHP **8.5.13** FPM (Wolfi `php-8.5-fpm`)
 - Supply chain: cargo-auditable embedded SBOM and `cargo audit`
 
 Full release notes live under [`docs/release/`](docs/release/), with the running history in [`CHANGELOG.md`](CHANGELOG.md).

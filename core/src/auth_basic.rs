@@ -108,12 +108,47 @@ fn parse_htpasswd(raw: &str) -> Option<Arc<[HtpasswdEntry]>> {
         if entries.len() >= MAX_HTPASSWD_ENTRIES {
             return None;
         }
+        // EXQ-06: an unsupported hash stays fail-closed, but the operator gets
+        // a diagnostic naming the user and the scheme instead of a bare 401.
+        // `htpasswd -m` writes `$apr1$` by default on many distributions, so a
+        // nginx/Apache migration can lock every user out without a clue.
+        if let Some(scheme) = unsupported_hash_scheme(hash) {
+            tracing::warn!(
+                target: "exyonq::auth_basic",
+                user = %user,
+                scheme = %scheme,
+                "htpasswd hash format is not supported; this user cannot authenticate \
+                 (supported: bcrypt, {{SHA}}, {{PLAIN}}, plain)"
+            );
+        }
         entries.push(HtpasswdEntry {
             user: user.to_string(),
             hash: hash.to_string(),
         });
     }
     Some(Arc::from(entries.into_boxed_slice()))
+}
+
+/// Hash scheme of an `htpasswd` entry ExyonQ cannot verify, or `None` when it
+/// is supported (bcrypt, `{SHA}`, `{PLAIN}`) or plain text.
+fn unsupported_hash_scheme(hash: &str) -> Option<String> {
+    if hash.starts_with("$2a$")
+        || hash.starts_with("$2b$")
+        || hash.starts_with("$2y$")
+        || hash.starts_with("{SHA}")
+        || hash.starts_with("{PLAIN}")
+    {
+        return None;
+    }
+    if !hash.starts_with('$') && !hash.starts_with('{') {
+        // Plain text: the documented passthrough form.
+        return None;
+    }
+    // Never log the hash body: only the scheme prefix (`$apr1`, `{MD5}`, …).
+    if let Some(rest) = hash.strip_prefix('$') {
+        return Some(format!("${}", rest.split('$').next().unwrap_or("")));
+    }
+    Some(hash.chars().take_while(|c| *c != '}').collect::<String>() + "}")
 }
 
 static HTPASSWD_CACHE: OnceLock<Mutex<HtpasswdCache>> = OnceLock::new();
@@ -333,5 +368,34 @@ mod tests {
         assert!(cache
             .entries(Path::new("/definitely/not/a/htpasswd"))
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod unsupported_hash_tests {
+    use super::*;
+
+    #[test]
+    fn supported_schemes_are_not_flagged() {
+        assert!(unsupported_hash_scheme("$2b$12$abcdefghijklmnopqrstuv").is_none());
+        assert!(unsupported_hash_scheme("{SHA}abc=").is_none());
+        assert!(unsupported_hash_scheme("{PLAIN}secret").is_none());
+        assert!(unsupported_hash_scheme("plaintext").is_none());
+    }
+
+    #[test]
+    fn apr1_and_md5_schemes_are_named_without_the_hash_body() {
+        assert_eq!(
+            unsupported_hash_scheme("$apr1$salt$hash").as_deref(),
+            Some("$apr1")
+        );
+        assert_eq!(
+            unsupported_hash_scheme("$6$salt$hash").as_deref(),
+            Some("$6")
+        );
+        assert_eq!(
+            unsupported_hash_scheme("{MD5}abcdef").as_deref(),
+            Some("{MD5}")
+        );
     }
 }

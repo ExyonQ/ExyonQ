@@ -286,6 +286,17 @@ run_release_status() {
     echo "RELEASE_STATUS_GATE=FAIL version=$RS_VERSION public=$expected_public failures=$failures"
     return 1
   fi
+  # EXQ-17: the generated block is the authority, so a prose section that says
+  # the published version is not published is a contradictory claim the gate
+  # must reject instead of passing. Scope: PROJECT_STATUS.md "Current state".
+  if [[ "$RS_PUBLICATION_STATUS" == "PUBLISHED" ]] && grep -q "is \*\*not published\*\*" "$tree/PROJECT_STATUS.md"; then
+    echo "FAIL: PROJECT_STATUS.md prose says the published version is not published" >&2
+    return 1
+  fi
+  if [[ "$RS_PUBLICATION_STATUS" == "NOT_PUBLISHED" ]] && grep -q "is \*\*published\*\*" "$tree/PROJECT_STATUS.md"; then
+    echo "FAIL: PROJECT_STATUS.md prose claims a publication the status block denies" >&2
+    return 1
+  fi
   echo "RELEASE_STATUS_GATE=PASS version=$RS_VERSION public=$expected_public status=$RS_PUBLICATION_STATUS"
   return 0
 }

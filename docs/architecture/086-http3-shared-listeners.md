@@ -77,6 +77,18 @@ Both hosts answer HTTP/3 on UDP/443 from the same socket; `a.example` and
 A non-TLS listener (plain HTTP on :80) keeps running without HTTP/3: the global
 value only applies to listener groups where every server has TLS.
 
+## Discovery (`Alt-Svc`) — deliberate manual step (EXQ-20)
+
+ExyonQ does **not** emit `Alt-Svc: h3=":port"` on TCP/TLS responses. The
+listener answers HTTP/3 when the client already knows the port (HTTP/3 clients
+probe it, or the deployment advertises it at the TLS/CDN/proxy layer). This was
+originally a safety choice for the rollback QUIC provider, which served the
+first certificate of a listener; with per-`[[server]]` SNI on s2n the reason no
+longer applies, so enabling an automatic advertisement is a product decision
+(needs a response-header hook that cannot be bypassed by the wire fast paths),
+not a missing primitive. Deployments that need browsers to upgrade should send
+the header from the TLS terminator in front of ExyonQ.
+
 ## Evidence
 
 `scripts/e2e/http3-shared-listener-e2e.sh` (Linux + Docker curl with HTTP/3)

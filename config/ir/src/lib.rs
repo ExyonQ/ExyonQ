@@ -1536,7 +1536,18 @@ impl AppConfig {
         for server in &raw.server {
             validate_listen(&server.listen)?;
             validate_error_pages(&server.error_pages)?;
+            let mut listed_routes: std::collections::HashSet<&String> =
+                std::collections::HashSet::new();
             for route_name in &server.routes {
+                // EXQ-18: a repeated name in one server's route list resolves
+                // the same route twice; the block-level duplicate check already
+                // rejects duplicates, so this list must not accept them either.
+                if !listed_routes.insert(route_name) {
+                    return Err(ConfigError::Parse(format!(
+                        "server `{}`: route `{route_name}` is listed more than once",
+                        server.listen
+                    )));
+                }
                 if !route_names.contains(route_name) {
                     return Err(ConfigError::UnknownRoute {
                         route: route_name.clone(),
@@ -4296,6 +4307,29 @@ root = "/var/www"
                 "expected reject for {bad}"
             );
         }
+    }
+
+    /// EXQ-18: the same route listed twice in one `[[server]]` resolves that
+    /// route twice. Block-level duplicates are rejected; the list must be too.
+    #[test]
+    fn rejects_duplicate_names_in_a_server_route_list() {
+        let input = r#"
+config_version = 2
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["h", "h"]
+[[route]]
+name = "h"
+match = { path = "/" }
+respond = { body = "ok" }
+"#;
+        let err = input
+            .parse::<AppConfig>()
+            .expect_err("duplicate route name");
+        assert!(
+            err.to_string().contains("listed more than once"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

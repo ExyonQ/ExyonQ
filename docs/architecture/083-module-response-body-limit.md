@@ -29,9 +29,21 @@ response_body_limit_bytes = 16777216
   hint) exceeds the ceiling, the body is **not** collected or truncated. Modules
   observe metadata only and the original bytes stream to the client.
 - **Unknown-size bodies:** a body that grows past the ceiling without a declared
-  size is aborted with `413 Payload Too Large`; the response names the configured
-  limit and the `[modules] response_body_limit_bytes` knob, instead of the
-  historical generic `500 module error`.
+  size is aborted with `413 Payload Too Large` as soon as it crosses the limit
+  (the collection is bounded, not a full `collect()` followed by a size check);
+  the response names the configured limit and the `[modules]
+  response_body_limit_bytes` knob, instead of the historical generic `500 module
+  error`.
+- **Scope — what this ceiling does not cover (EXQ-05).** The limit applies to
+  bodies the *module chain* collects before `on_response`. Core streaming
+  transforms (`sub_filter`, `gunzip`) and streamed proxy responses never collect
+  the body, so they are not subject to it and are not reported as `413`: their
+  memory cost is a fixed tail/window, not the body size. A route that only has
+  `[modules.sub_filter.routes.*]` therefore has no collecting module and the
+  ceiling is inert there; adding a collecting module (compression, metrics,
+  ratelimit, auth, …) activates it. This is the reason the 0.9.3 external audit
+  saw a `200` for a 100 KiB close-delimited body with a 1 KiB ceiling on a
+  `sub_filter`-only route.
 - **Observability:** the rejection logs `limit`, `observed`, `route` and
   `upstream` under `target = "exyonq::modules"`.
 - **SSE:** `text/event-stream` responses never enter body collection (Cap032),

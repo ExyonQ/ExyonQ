@@ -28,33 +28,6 @@
       ]
     },
     {
-      "case": "CRS-920290-t1: ",
-      "rule": 920290,
-      "crs_expectation": {
-        "status": 400,
-        "hits": 0
-      },
-      "exyonq": {
-        "status": 403,
-        "hits": 0
-      },
-      "modsecurity": {
-        "status": 400,
-        "hits": 0
-      },
-      "reference_behavior": "ModSecurity v3 + CRS v4.25.0 returned 400/hits=0; CRS fixture expects 400/0.",
-      "reason": "Both engines deny the request and the origin is not reached; Exy's HTTP parser and ModSecurity's request parser assign different 4xx statuses.",
-      "classification": "both_deny_parser_status_difference",
-      "evidence": [
-        "corpus[164] name='CRS-920290-t1: ' rule=920290 test=1",
-        "fixture=REQUEST-920-PROTOCOL-ENFORCEMENT/920290.yaml#1 expectation=400/0",
-        "reference=ModSecurity v3 + CRS v4.25.0 observed=400/0",
-        "exyonq=observed=403/0",
-        "gate=ol05-gate-final3.log:165",
-        "command=EXYONQ_CRS_DIR=<crs-v4.25.0> bash scripts/gates/crs-diff-gate.sh"
-      ]
-    },
-    {
       "case": "CRS-920470-t17: Status Page Test - Illegal Content-Type header: 'text/xml; blah' where blah isn't a valid parameter for this header field",
       "rule": 920470,
       "crs_expectation": {

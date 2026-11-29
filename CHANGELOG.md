@@ -24,6 +24,60 @@ GitHub immutable release history for the name `ExyonQ/ExyonQ` blocks recreating 
 
 ---
 
+## [Unreleased] — external 0.9.3 audit remediation
+
+Fixes for the externally reported audit of 0.9.3. Per-finding status, evidence
+and the items that stay open are in
+[`docs/security/remediation-0.9.3-external-audit.md`](docs/security/remediation-0.9.3-external-audit.md).
+
+### Fixed
+- **WAF abuse on full-dispatch routes (EXQ-02):** `respond`/`redirect`/`rewrite`
+  routes forced full dispatch past the only gate that charged the abuse quota,
+  so `[waf.abuse]` never applied to them. The dispatcher now charges exactly
+  one judgement per request on every path.
+- **`.htaccess` fail-open (EXQ-22):** standard bracket flags (`[L]`,
+  `[R=301,L]`) and the `<IfModule>` wrapper are accepted, and startup refuses
+  to serve a site whose overlay cannot compile instead of publishing it without
+  its ACLs.
+- **nginx `try_files` at runtime (EXQ-23):** `fallback_rewrite`, `try_uri` and
+  `try_uri_dir` were emitted by the migrator and never read; a static miss now
+  rematches once to the fallback target with the query preserved.
+- **WAF logging (EXQ-07):** identical violations from one decision are logged
+  once, and header/body-phase lines carry the access event's `request_id`.
+- **HTTP/1 head contract (EXQ-11, EXQ-12):** HTTP/1.1 without exactly one
+  non-empty `Host` returns `400`; an over-cap single header returns `431` on
+  Hyper and on the wire path instead of a silent connection reset. The Host
+  rule also removed the now-stale `CRS-920290-t1` parser exclusion: the CRS
+  differential keeps `failures=0/4628` with 32 evidence-backed exclusions.
+- **CLI and validation (EXQ-14, EXQ-18, EXQ-19):** `exyonqctl config geoip
+  check` accepts `-c`; a route listed twice in one `[[server]]` is rejected;
+  a configuration with no logging sinks reports `EXY-CONFIG-0017` with the
+  enabled sinks to choose from.
+- **`export-schema` (EXQ-09, partial):** the JSON Schema lists every documented
+  top-level section and marks its nested coverage as partial.
+
+- **Module response ceiling (EXQ-05):** the body that crosses
+  `[modules].response_body_limit_bytes` is aborted at the limit instead of being
+  fully collected and then rejected, and the dispatcher now routes
+  `sub_filter`/`mirror`/`slice` routes through the module pipeline exactly as the
+  connection layer already declared. ADR-083 records that the ceiling applies to
+  bodies the module chain collects, not to streaming transforms.
+- **Unsupported `htpasswd` hashes (EXQ-06):** `$apr1$`, `$6$`, `{MD5}`, … log the
+  user and scheme on file load (never the hash) instead of only failing the
+  login.
+- **`proxy_pass`/`ProxyPass` URI part (EXQ-24):** the nginx and Apache
+  importers emit a `break` rewrite that replaces the location prefix, so
+  `/api/x` with `proxy_pass http://b/v1/` reaches the backend as `/v1/x`
+  (trailing slashes normalized, no `//`); the reverse-proxy profile accepts a
+  URI-bearing `proxy_pass`.
+
+### Changed
+- `README.md` WordPress image PHP 8.5.13 (was 8.5.12) (EXQ-21).
+- `PROJECT_STATUS.md` current-state prose matches the published `0.9.3` status,
+  and `readme-release-version-gate.sh` rejects prose that contradicts the
+  generated `PUBLICATION_STATUS` block (EXQ-17).
+- `docs/compat/COMPAT_NGINX.md` records that `try_files` executes at runtime.
+
 ## [0.9.3] — FastCGI diagnostics, ACME/H3 SNI, GeoIP and the F-13 gate
 
 ```text
