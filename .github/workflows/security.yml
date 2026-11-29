@@ -157,6 +157,10 @@ jobs:
         run: |
           bash scripts/gates/wit-contract-gate.sh --selftest
           bash scripts/gates/wit-contract-gate.sh
+      - name: F8a residual rows + parity declaration (0.9.4)
+        run: |
+          bash scripts/gates/f8a-residual-gate.sh --selftest
+          bash scripts/gates/f8a-residual-gate.sh
       - name: waiver register
         run: bash scripts/gates/waiver-expiry-gate.sh --check
 

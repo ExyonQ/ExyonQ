@@ -27,6 +27,18 @@ GitHub immutable release history for the name `ExyonQ/ExyonQ` blocks recreating 
 ## [Unreleased] — 0.9.4 (F8a residuales estrictos)
 
 ### Added
+- **Docs example gate (Q-13):** the config-example audit now merges a docs
+  fragment into a base that omits the `[[route]]`/`[[upstream]]` blocks the
+  fragment itself defines, so the stricter duplicate-route-name validation
+  (EXQ-14) no longer turns a valid example into a false failure; a
+  `plugin.toml` manifest is allowlisted as a non-config example.
+- **0.9.4 parity sign-off record:** `docs/releases/0.9.4-parity-declaration.md`
+  is the owner sign-off record for the F8a rows (`PARITY_DECLARED = NO`,
+  `OWNER_SIGNOFF = PENDING`). `scripts/gates/f8a-residual-gate.sh` (CI,
+  integrity gates) fails when a residual row has an unknown status, when the
+  declaration says YES without an accepted sign-off, when the owner signs with
+  PROPOSED/IN PROGRESS rows, or when a tracked document claims declared parity
+  before the sign-off exists.
 - **NG-23 artifact identity:** plugins load through a `plugin.toml` manifest
   that pins the `.wasm` SHA-256 and ABI; `exyonq_wasm_host::verify_artifact` /
   `WasmPlugin::load_artifact` refuse a digest mismatch, path traversal, missing
