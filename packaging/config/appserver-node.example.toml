@@ -1,0 +1,27 @@
+# ExyonQ example — Node.js http behind the reverse proxy (0.9.4 OL-06).
+# The app server owns the HTTP contract; ExyonQ only proxies it and emits the
+# X-Forwarded-* headers. Copy the listen/upstream ports to match your runtime:
+#   Node.js http
+config_version = 2
+
+[logging.console]
+enabled = true
+stream = "stdout"
+
+[[server]]
+listen = "127.0.0.1:8083"
+routes = ["app"]
+
+[[route]]
+name = "app"
+match = { path = "/" }
+upstream = "app"
+# Apps that upgrade to WebSocket (Puma ActionCable, Node ws, Jetty) keep their
+# tunnel alive with this idle budget; lowercase upgrade headers are handled by
+# the proxy contract.
+websocket_idle_timeout_ms = 60000
+
+[[upstream]]
+name = "app"
+target = "http://127.0.0.1:3000"
+timeout_ms = 30000

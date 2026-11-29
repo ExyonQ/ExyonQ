@@ -24,6 +24,23 @@ GitHub immutable release history for the name `ExyonQ/ExyonQ` blocks recreating 
 
 ---
 
+## [Unreleased] — 0.9.4 (F8a residuales estrictos)
+
+### Added
+- **NG-23 WASM plugin contract:** mandatory per-plugin limits in
+  `exyonq-wasm-host` (`PluginLimits`: fuel, epoch deadline, linear-memory
+  ceiling). A plugin is never loaded with host defaults; zero/incomplete limits
+  are a load error and the memory ceiling is enforced by the engine's pooling
+  allocator (a guest that grows past it traps). The WIT package is now a pinned
+  contract: `scripts/gates/wit-contract-gate.sh` fails when
+  `wasm/wit/exyonq-plugin.wit` changes without a SemVer bump (wired into the
+  security workflow with its own selftest).
+- **OL-06 app-server proxy patterns:** validated examples for Puma (Rack),
+  gunicorn/uWSGI, Node.js and Tomcat/Jetty under `packaging/config/`.
+- **ADR-091** records the F8a residual decisions: AP-06 (CGI) and NG-22 (SSI)
+  are PROPOSED design-decided refusals with documented alternatives; NG-23 and
+  OL-07 carry their implementation contracts.
+
 ## [Unreleased] — external 0.9.3 audit remediation
 
 Fixes for the externally reported audit of 0.9.3. Per-finding status, evidence

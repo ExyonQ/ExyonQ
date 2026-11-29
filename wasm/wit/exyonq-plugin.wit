@@ -7,6 +7,11 @@
 // toda comunicación ocurre a través de este ABI tipado y auditado.
 // ─────────────────────────────────────────────────────────────────────────────
 
+// Compatibilidad (NG-23): el paquete sigue SemVer. Un cambio incompatible en
+// este fichero exige MAJOR y una actualización deliberada del contrato fijado
+// en scripts/gates/fixtures/wit-contract.json; el host rechaza un guest cuyo
+// MAJOR no coincide. Los límites por plugin (fuel/epoch/memoria) son
+// obligatorios y los valida wasm/exyonq-wasm-host antes de instanciar.
 package exyonq:plugin@0.1.0;
 
 // ── Tipos compartidos ─────────────────────────────────────────────────────────
