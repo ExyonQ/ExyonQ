@@ -18,6 +18,11 @@ FILES=(
   packaging/docker/default.toml
   packaging/release/conf/wordpress.toml
   packaging/config/ratelimit-waf.toml.example
+  # 0.9.4 OL-06: app-server proxy patterns (Puma/gunicorn/Node/Tomcat).
+  packaging/config/appserver-rack.example.toml
+  packaging/config/appserver-wsgi.example.toml
+  packaging/config/appserver-node.example.toml
+  packaging/config/appserver-java.example.toml
 )
 
 for rel in "${FILES[@]}"; do

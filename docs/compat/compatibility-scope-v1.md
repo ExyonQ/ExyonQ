@@ -46,6 +46,23 @@ Still **REJECTED_UNSUPPORTED** (blocks clean migration until product grows):
 
 Product communication until Gate A closes: never claim “full Apache substitution”. See [APACHE_DIRECTIVE_CATALOG_V1.md](APACHE_DIRECTIVE_CATALOG_V1.md) and [compat/apache/APACHE_STATIC_VHOST_MVP.md](../../compat/apache/APACHE_STATIC_VHOST_MVP.md).
 
+## Residual rows (F8a / 0.9.4)
+
+Decision record: [`docs/architecture/091-f8a-residual-decisions.md`](../architecture/091-f8a-residual-decisions.md).
+Statuses: `PROPOSED` decisions need the owner's acceptance before the roadmap
+row closes; `✅ DOCUMENTED` rows are done.
+
+| Row | Residual | Status | Alternative / evidence |
+| --- | --- | --- | --- |
+| AP-06 | CGI / `suexec` | **PROPOSED ❌ by design** | CGI runs behind a FastCGI adapter (`fcgiwrap`) reached with `[[fcgi_pool]]`; no per-request fork or setuid in ExyonQ |
+| OL-06 | App servers (Rack/WSGI/Node/Java) | **✅ DOCUMENTED** | Reverse-proxy pattern + `X-Forwarded-*`; validated examples `packaging/config/appserver-{rack,wsgi,node,java}.example.toml` |
+| NG-22 | SSI (`mod_include`) / ESI | **PROPOSED ❌ by design** | Build-time includes, or `sub_filter`/`mirror`; ADR-063 already replaced ESI in the page cache |
+| NG-23 | Stable WASM plugin API | **IN PROGRESS** | Versioned WIT (`exyonq:plugin`), artifact signatures, mandatory per-plugin limits (ADR-091) |
+| OL-07 | Hot restart with live WebSockets | **IN PROGRESS** | Socket handover + drain; acceptance test keeps a live WebSocket across the upgrade (ADR-091) |
+
+`TOTAL_COMPAT_PROMISE` stays forbidden for Apache/NGINX until the parity
+declaration is signed by the owner, even when every row above is closed.
+
 ## TOTAL_COMPAT_PROMISE
 
 **FORBIDDEN** for Apache and NGINX until the corresponding gate corpus passes on Netcup AMD64 and Oracle ARM64.
