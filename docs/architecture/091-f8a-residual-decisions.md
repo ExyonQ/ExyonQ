@@ -44,12 +44,25 @@ match = { path = "/cgi-bin" }
 fastcgi = "cgi"
 ```
 
+For a **TCP** FastCGI listener (for example `php-cgi -b 127.0.0.1:9000`) the
+pool must declare `transport = "tcp"`; the IR default is `unix` and a TCP
+address under the default transport is dropped, which surfaces as `501 not
+implemented`. This was found and pinned by the E2E below.
+
 `fcgiwrap`/`php-cgi` keep the CGI semantics (environment, `SCRIPT_FILENAME`,
 status headers) and ExyonQ keeps its own process model. The shim is documented
 in the migration guide; no CGI directive is imported by `exyonq-compat`.
 
+**Real verification:** `scripts/e2e/ap06-cgi-via-fastcgi-e2e.py` starts
+`php-cgi -b` (PHP 8.5 CGI/FastCGI), serves a real `.php` script through
+`[[fcgi_pool]]` with `transport = "tcp"` and asserts `200` with
+`method=GET uri=/hello.php?x=1` from the CGI meta-variables; a `.txt` file in
+the same document root is refused with `403`. Result in this increment:
+`AP06_CGI_FASTCGI_E2E=PASS`.
+
 **Acceptance.** Owner accepts the ❌; then the COMPAT row becomes
-`❌ decided — CGI via FastCGI shim` and the roadmap row closes.
+`❌ decided — CGI via FastCGI shim` and the roadmap row closes. The E2E above
+proves the alternative, not the refusal itself.
 
 ## OL-06 — App servers (Rack/WSGI/Node/Java) via proxy — **✅ by documentation**
 
@@ -94,6 +107,12 @@ substitution. The validated OL-06 proxy examples live in
 `packaging/config/appserver-{rack,wsgi,node,java}.example.toml` and are checked by
 `scripts/gates/config-examples-validate.sh`. `exyonq-compat` never imports `ssi` directives today and reports
 them as unsupported, which is the fail-closed behaviour we want to keep.
+
+**Real verification:** `scripts/e2e/ng22-sub-filter-e2e.py` proxies a real
+HTML origin and replaces a build marker at the edge
+(`200`, `BUILT_AT_THE_EDGE`, marker gone) while `text/plain` from the same
+origin is untouched (MIME-scoped). Result in this increment:
+`NG22_SUB_FILTER_E2E=PASS`.
 
 **Acceptance.** Owner accepts the ❌; COMPAT row becomes
 `❌ decided — build-time includes or sub_filter/mirror`.
