@@ -1,7 +1,8 @@
 # 092 — WASM plugin API v1: versioning, signatures and per-plugin limits
 
-Status: **in progress (0.9.4 / NG-23)** — versioned contract and limits are
-implemented; artifact signatures are the remaining piece.
+Status: **in progress (0.9.4 / NG-23)** — versioned contract, limits and
+artifact identity (manifest + wasm digest + ABI) are implemented; Ed25519
+artifact signatures are the remaining piece.
 Owner of the contract: `wasm/wit/exyonq-plugin.wit` (ABI) and
 `wasm/exyonq-wasm-host` (host side).
 
@@ -10,6 +11,7 @@ PACKAGE = exyonq:plugin
 VERSIONING = SemVer on the WIT package version
 CONTRACT_GATE = scripts/gates/wit-contract-gate.sh (CI: security / integrity-gates)
 LIMITS = MANDATORY (fuel, epoch ticks, linear-memory ceiling)
+ARTIFACT_IDENTITY = IMPLEMENTED (manifest + sha256 + ABI)
 SIGNATURES = NOT IMPLEMENTED YET
 ```
 
@@ -66,7 +68,32 @@ Which limits belong in configuration (per plugin name) and their production
 defaults is part of the 0.9.4 loader work; the host contract above does not
 depend on it.
 
-## 3. Artifact signatures (pending)
+## 3. Artifact identity (implemented)
+
+A plugin directory carries `plugin.toml` next to its `.wasm`:
+
+```toml
+[plugin]
+name = "example"
+wasm = "example.wasm"          # relative, no `..`, no absolute paths
+sha256 = "<64 hex chars>"
+abi = "exyonq:plugin@0.1.0"    # optional, must equal the host ABI
+```
+
+`exyonq_wasm_host::verify_artifact(dir)` reads the manifest, resolves the wasm
+path **inside** the artifact directory, hashes the bytes with SHA-256 and
+compares it with the manifest, then checks the optional ABI against
+[`HOST_PLUGIN_ABI`]. `WasmPlugin::load_artifact` is the only loader entry point
+for artifacts: a missing manifest, a traversal/absolute path, a digest mismatch
+or a foreign ABI is refused before Wasmtime compiles anything. The WIT contract
+gate also fails when `HOST_PLUGIN_ABI` drifts from the WIT package version, so
+the loader cannot advertise an ABI it does not implement.
+
+Tests: `wasm/exyonq-wasm-host/tests/artifact_verify.rs` (verified artifact
+loads and invokes; tampered wasm rejected by digest; foreign ABI rejected;
+traversal and missing manifest rejected).
+
+## 4. Artifact signatures (pending)
 
 The remaining NG-23 item is artifact identity: a plugin directory/manifest
 carries the SHA-256 of the `.wasm` and an Ed25519 signature over the manifest.
@@ -75,11 +102,12 @@ refuses unknown keys — never warn-and-run. This reuses the release signing
 material (`exyonq-release` SSH/Ed25519 identity) and adds `exyonqctl plugin
 verify` for offline checks.
 
-## 4. Tests that pin the contract
+## 5. Tests that pin the contract
 
 | Test | Contract |
 | --- | --- |
 | `wasm/exyonq-wasm-host/tests/plugin_load.rs::incomplete_limits_are_rejected_at_load` | zero fuel / sub-page memory are load errors |
 | `wasm/exyonq-wasm-host/tests/plugin_load.rs::memory_ceiling_is_enforced_per_plugin` | 1 MiB ceiling traps a 4 MiB grow; 8 MiB allows the same guest |
 | `wasm/exyonq-wasm-host` unit tests | fuel exhaustion, epoch deadline and pooling stay enabled |
-| `scripts/gates/wit-contract-gate.sh --selftest` | hash drift and version change both fail closed; `--update` is the only way to re-pin |
+| `wasm/exyonq-wasm-host/tests/artifact_verify.rs` | identity: digest, ABI, traversal and missing manifest all fail closed |
+| `scripts/gates/wit-contract-gate.sh --selftest` | hash drift, version change and host-ABI drift fail closed; `--update` is the only way to re-pin |

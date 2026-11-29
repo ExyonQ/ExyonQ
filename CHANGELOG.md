@@ -27,6 +27,12 @@ GitHub immutable release history for the name `ExyonQ/ExyonQ` blocks recreating 
 ## [Unreleased] — 0.9.4 (F8a residuales estrictos)
 
 ### Added
+- **NG-23 artifact identity:** plugins load through a `plugin.toml` manifest
+  that pins the `.wasm` SHA-256 and ABI; `exyonq_wasm_host::verify_artifact` /
+  `WasmPlugin::load_artifact` refuse a digest mismatch, path traversal, missing
+  manifest or foreign ABI before Wasmtime compiles the module. The WIT contract
+  gate also fails when the host ABI constant drifts from the WIT package
+  version. Ed25519 artifact signatures remain pending.
 - **OL-07 hot restart (blue-green binary upgrade):** `SIGUSR2` drains admitted
   work, closes the listening sockets (SO_REUSEPORT gives new connections to the
   successor), keeps live HTTP requests and WebSocket tunnels alive until they

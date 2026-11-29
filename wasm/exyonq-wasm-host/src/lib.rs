@@ -43,6 +43,8 @@ pub enum WasmHostError {
     FuelExhausted,
     #[error("Invalid plugin limits: {0}")]
     InvalidLimits(String),
+    #[error("Plugin artifact rejected: {0}")]
+    ArtifactRejected(String),
     #[error("Plugin execution timeout: {0}ms")]
     Timeout(u64),
     #[error("Memory limit exceeded: {0} bytes")]
@@ -236,6 +238,105 @@ impl Default for PluginLimits {
     }
 }
 
+/// ABI version this host implements. Kept in sync with the WIT package and the
+/// pinned contract fixture by `scripts/gates/wit-contract-gate.sh`.
+pub const HOST_PLUGIN_ABI: &str = "exyonq:plugin@0.1.0";
+/// Artifact manifest file expected next to the plugin's `.wasm`.
+pub const MANIFEST_FILE: &str = "plugin.toml";
+
+/// Verified identity of a plugin artifact on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactInfo {
+    pub name: String,
+    pub abi: String,
+    pub sha256: String,
+    pub wasm_path: std::path::PathBuf,
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestFile {
+    plugin: ManifestTable,
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestTable {
+    name: String,
+    wasm: String,
+    sha256: String,
+    #[serde(default)]
+    abi: Option<String>,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Verify a plugin artifact directory: manifest, wasm digest and ABI.
+///
+/// Identity half of NG-23: the loader refuses a `.wasm` whose bytes do not
+/// match the digest in its `plugin.toml`, an absolute or `..`-escaping wasm
+/// path, a missing manifest and an ABI that does not match
+/// [`HOST_PLUGIN_ABI`]. Cryptographic signatures (Ed25519) are the remaining
+/// half and are not implemented yet.
+pub fn verify_artifact(dir: &Path) -> Result<ArtifactInfo> {
+    let manifest_path = dir.join(MANIFEST_FILE);
+    let raw = std::fs::read_to_string(&manifest_path).map_err(|err| {
+        WasmHostError::ArtifactRejected(format!("cannot read {}: {err}", manifest_path.display()))
+    })?;
+    let manifest: ManifestFile = toml::from_str(&raw).map_err(|err| {
+        WasmHostError::ArtifactRejected(format!("invalid {}: {err}", manifest_path.display()))
+    })?;
+    let table = manifest.plugin;
+    if table.name.trim().is_empty() {
+        return Err(WasmHostError::ArtifactRejected(
+            "manifest name must not be empty".into(),
+        ));
+    }
+    let relative = Path::new(&table.wasm);
+    if relative.as_os_str().is_empty() || relative.is_absolute() {
+        return Err(WasmHostError::ArtifactRejected(
+            "manifest wasm must be a relative path inside the artifact directory".into(),
+        ));
+    }
+    if relative
+        .components()
+        .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(WasmHostError::ArtifactRejected(
+            "manifest wasm must not contain path traversal components".into(),
+        ));
+    }
+    let wasm_path = dir.join(relative);
+    let bytes = std::fs::read(&wasm_path).map_err(|err| {
+        WasmHostError::ArtifactRejected(format!("cannot read {}: {err}", wasm_path.display()))
+    })?;
+    let observed = sha256_hex(&bytes);
+    if observed != table.sha256.trim().to_ascii_lowercase() {
+        return Err(WasmHostError::ArtifactRejected(format!(
+            "sha256 mismatch for {}: manifest={} observed={observed}",
+            wasm_path.display(),
+            table.sha256
+        )));
+    }
+    if let Some(abi) = table.abi.as_deref() {
+        if abi != HOST_PLUGIN_ABI {
+            return Err(WasmHostError::ArtifactRejected(format!(
+                "ABI mismatch: manifest={abi} host={HOST_PLUGIN_ABI}"
+            )));
+        }
+    }
+    Ok(ArtifactInfo {
+        name: table.name,
+        abi: table.abi.unwrap_or_else(|| HOST_PLUGIN_ABI.to_string()),
+        sha256: observed,
+        wasm_path,
+    })
+}
+
 pub struct WasmPlugin {
     name: String,
     module: Module,
@@ -262,6 +363,12 @@ impl WasmPlugin {
             engine,
             limits,
         })
+    }
+
+    /// Load a plugin only after its artifact manifest and wasm digest verify.
+    pub fn load_artifact(dir: &Path, config_json: &str, limits: PluginLimits) -> Result<Self> {
+        let artifact = verify_artifact(dir)?;
+        Self::load(&artifact.name, &artifact.wasm_path, config_json, limits)
     }
 
     pub fn name(&self) -> &str {
