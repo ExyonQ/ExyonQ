@@ -153,6 +153,10 @@ jobs:
         run: |
           bash scripts/verify-release-audit.sh --dry-run-infra
           bash scripts/verify-release-audit.sh --selftest
+      - name: WIT plugin contract selftest + pin (NG-23)
+        run: |
+          bash scripts/gates/wit-contract-gate.sh --selftest
+          bash scripts/gates/wit-contract-gate.sh
       - name: waiver register
         run: bash scripts/gates/waiver-expiry-gate.sh --check
 

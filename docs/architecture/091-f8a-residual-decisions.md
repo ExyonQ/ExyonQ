@@ -95,6 +95,11 @@ them as unsupported, which is the fail-closed behaviour we want to keep.
 
 ## NG-23 — WASM plugin API: stable and versioned — **IN PROGRESS (implementation)**
 
+Progress in 0.9.4: items 1 and 3 are implemented and gated — versioned WIT with
+`scripts/gates/wit-contract-gate.sh` in CI, and mandatory `PluginLimits`
+(fuel/epoch/memory) enforced by the engine. Item 2 (artifact signatures) is
+pending. Details: [`092-wasm-plugin-api-v1.md`](092-wasm-plugin-api-v1.md).
+
 Contract to reach (the row closes only when all four exist):
 
 1. **Versioned interface.** `wasm/wit/exyonq-plugin.wit` is the source of truth;

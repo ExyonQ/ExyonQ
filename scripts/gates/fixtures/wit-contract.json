@@ -1,0 +1,6 @@
+{
+  "package": "exyonq:plugin",
+  "version": "0.1.0",
+  "sha256": "3256fbc5584f01be85308df1236815a89533e0447619b64bd7df141e699e955f",
+  "policy": "SemVer on the WIT package; breaking ABI requires a major bump and a deliberate fixture update"
+}

@@ -41,6 +41,8 @@ pub enum WasmHostError {
     PluginNotFound(String),
     #[error("Plugin execution exceeded fuel budget")]
     FuelExhausted,
+    #[error("Invalid plugin limits: {0}")]
+    InvalidLimits(String),
     #[error("Plugin execution timeout: {0}ms")]
     Timeout(u64),
     #[error("Memory limit exceeded: {0} bytes")]
@@ -166,23 +168,99 @@ impl SharedKvStore {
     }
 }
 
+/// Per-plugin resource limits (NG-23).
+///
+/// The plugin contract makes these **mandatory**: a plugin is never loaded with
+/// host defaults, and every field is validated before the engine exists. The
+/// memory ceiling is enforced by the engine's pooling allocator
+/// (`max_memory_size`), the fuel budget and epoch deadline by the store of every
+/// invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginLimits {
+    /// Instructions (fuel) available to one invocation.
+    pub fuel: u64,
+    /// Epoch-interruption deadline in ticks; the host increments the engine
+    /// epoch to cancel a runaway invocation.
+    pub epoch_ticks: u64,
+    /// Maximum linear memory a plugin may grow to, in bytes.
+    pub max_memory_bytes: usize,
+}
+
+impl PluginLimits {
+    pub const DEFAULT_FUEL: u64 = 10_000_000;
+    pub const DEFAULT_EPOCH_TICKS: u64 = 5;
+    pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+
+    pub fn new(fuel: u64, epoch_ticks: u64, max_memory_bytes: usize) -> Self {
+        Self {
+            fuel,
+            epoch_ticks,
+            max_memory_bytes,
+        }
+    }
+
+    /// Reject incomplete or absurd limits instead of clamping silently.
+    pub fn validate(&self) -> Result<()> {
+        if self.fuel == 0 {
+            return Err(WasmHostError::InvalidLimits(
+                "fuel must be > 0 (no plugin runs on host defaults)".into(),
+            ));
+        }
+        if self.epoch_ticks == 0 {
+            return Err(WasmHostError::InvalidLimits(
+                "epoch_ticks must be > 0".into(),
+            ));
+        }
+        const WASM_PAGE: usize = 64 * 1024;
+        if self.max_memory_bytes < WASM_PAGE {
+            return Err(WasmHostError::InvalidLimits(format!(
+                "max_memory_bytes must be >= one wasm page ({WASM_PAGE})"
+            )));
+        }
+        if self.max_memory_bytes > 1024 * 1024 * 1024 {
+            return Err(WasmHostError::InvalidLimits(
+                "max_memory_bytes must be <= 1 GiB".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for PluginLimits {
+    fn default() -> Self {
+        Self {
+            fuel: Self::DEFAULT_FUEL,
+            epoch_ticks: Self::DEFAULT_EPOCH_TICKS,
+            max_memory_bytes: Self::DEFAULT_MAX_MEMORY_BYTES,
+        }
+    }
+}
+
 pub struct WasmPlugin {
     name: String,
     module: Module,
     #[allow(dead_code)]
     config_json: String,
     engine: Engine,
+    limits: PluginLimits,
 }
 
 impl WasmPlugin {
-    pub fn load(name: &str, wasm_path: &Path, config_json: &str) -> Result<Self> {
-        let engine = create_engine()?;
+    pub fn load(
+        name: &str,
+        wasm_path: &Path,
+        config_json: &str,
+        limits: PluginLimits,
+    ) -> Result<Self> {
+        limits.validate()?;
+        let engine = create_engine_with_memory_limit(limits.max_memory_bytes)?;
         let module = Module::from_file(&engine, wasm_path)?;
         Ok(Self {
             name: name.to_string(),
             module,
             config_json: config_json.to_string(),
             engine,
+            limits,
         })
     }
 
@@ -205,8 +283,8 @@ impl WasmPlugin {
         };
 
         let mut store = Store::new(&self.engine, host_state);
-        store.set_fuel(10_000_000)?;
-        store.set_epoch_deadline(5);
+        store.set_fuel(self.limits.fuel)?;
+        store.set_epoch_deadline(self.limits.epoch_ticks);
 
         let instance = create_instance_with_host_functions(&mut store, &self.module)?;
 
@@ -337,6 +415,12 @@ pub fn invoke_with_epoch_deadline(
 }
 
 fn create_engine() -> Result<Engine> {
+    create_engine_with_memory_limit(PluginLimits::DEFAULT_MAX_MEMORY_BYTES)
+}
+
+/// Engine whose pooling allocator refuses to grow any plugin memory beyond
+/// `max_memory_bytes` (NG-23 per-plugin ceiling, enforced by Wasmtime).
+fn create_engine_with_memory_limit(max_memory_bytes: usize) -> Result<Engine> {
     let mut config = Config::new();
     config.cranelift_opt_level(wasmtime::OptLevel::Speed);
     config.consume_fuel(true);
@@ -345,7 +429,7 @@ fn create_engine() -> Result<Engine> {
     let mut pool_config = PoolingAllocationConfig::default();
     pool_config.total_memories(256);
     pool_config.total_tables(256);
-    pool_config.max_memory_size(4 * 1024 * 1024);
+    pool_config.max_memory_size(max_memory_bytes);
     config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool_config));
 
     Ok(Engine::new(&config)?)
@@ -595,8 +679,14 @@ impl WasmPluginManager {
         }
     }
 
-    pub fn load_plugin(&mut self, name: &str, wasm_path: &Path, config_json: &str) -> Result<()> {
-        let plugin = WasmPlugin::load(name, wasm_path, config_json)?;
+    pub fn load_plugin(
+        &mut self,
+        name: &str,
+        wasm_path: &Path,
+        config_json: &str,
+        limits: PluginLimits,
+    ) -> Result<()> {
+        let plugin = WasmPlugin::load(name, wasm_path, config_json, limits)?;
         self.plugins.insert(name.to_string(), plugin);
         Ok(())
     }
