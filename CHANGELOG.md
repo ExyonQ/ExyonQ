@@ -27,6 +27,12 @@ GitHub immutable release history for the name `ExyonQ/ExyonQ` blocks recreating 
 ## [Unreleased] — 0.9.4 (F8a residuales estrictos)
 
 ### Added
+- **F8a alternative evidence:** real E2E for the AP-06 CGI alternative
+  (`php-cgi -b` FastCGI through `[[fcgi_pool]]`, `transport = "tcp"`, CGI
+  meta-variables observed, non-script file refused) and for the NG-22 SSI
+  alternative (`sub_filter` replaces a build marker in `text/html` and leaves
+  `text/plain` untouched). Scripts: `scripts/e2e/ap06-cgi-via-fastcgi-e2e.py`,
+  `scripts/e2e/ng22-sub-filter-e2e.py`.
 - **Docs example gate (Q-13):** the config-example audit now merges a docs
   fragment into a base that omits the `[[route]]`/`[[upstream]]` blocks the
   fragment itself defines, so the stricter duplicate-route-name validation
