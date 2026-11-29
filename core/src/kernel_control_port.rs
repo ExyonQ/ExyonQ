@@ -161,6 +161,17 @@ impl KernelControlPort for CoreKernelControlPort {
         self.outcome(true, OpsCommand::Drain, None, true)
     }
 
+    fn request_drain_and_exit(&self) -> OpsCommandOutcome {
+        self.lifecycle.request_drain_and_exit();
+        crate::observability::emit_audit(crate::observability::AuditEvent {
+            action: "drain_exit",
+            result: "success",
+            detail: Some("drain_without_deadline"),
+            request_id: None,
+        });
+        self.outcome(true, OpsCommand::Drain, None, true)
+    }
+
     fn request_shutdown(&self) -> OpsCommandOutcome {
         self.lifecycle.request_shutdown();
         crate::observability::emit_audit(crate::observability::AuditEvent {

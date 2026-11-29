@@ -41,6 +41,19 @@ pub fn spawn_shutdown_listener(
                     return;
                 }
             };
+            // OL-07: SIGUSR2 = drain then exit when idle (blue-green binary
+            // upgrade). Kept separate from SIGTERM, which keeps the bounded
+            // 30 s grace window.
+            let mut sigusr2 = match signal(SignalKind::user_defined2()) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "SIGUSR2 listener failed to install; drain-and-exit unavailable on signal"
+                    );
+                    None
+                }
+            };
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
@@ -59,6 +72,20 @@ pub fn spawn_shutdown_listener(
                     _ = sigterm.recv() => {
                         info!(signal = "SIGTERM", "shutdown signal received, requesting kernel shutdown");
                         let _ = port.request_shutdown();
+                    }
+                    _ = async {
+                        match sigusr2.as_mut() {
+                            Some(signal) => {
+                                signal.recv().await;
+                            }
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        info!(
+                            signal = "SIGUSR2",
+                            "hot-restart signal received: draining and exiting when idle"
+                        );
+                        let _ = port.request_drain_and_exit();
                     }
                 }
             }

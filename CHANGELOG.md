@@ -27,6 +27,13 @@ GitHub immutable release history for the name `ExyonQ/ExyonQ` blocks recreating 
 ## [Unreleased] — 0.9.4 (F8a residuales estrictos)
 
 ### Added
+- **OL-07 hot restart (blue-green binary upgrade):** `SIGUSR2` drains admitted
+  work, closes the listening sockets (SO_REUSEPORT gives new connections to the
+  successor), keeps live HTTP requests and WebSocket tunnels alive until they
+  finish, then exits `0`. `SIGTERM`/`SIGINT` keep the bounded 30 s shutdown.
+  New real E2E journeys: `scripts/e2e/ol07-hot-restart-e2e.py` and
+  `scripts/e2e/ol07-websocket-drain-e2e.py`; ADR-093 documents the supervisor
+  procedure and its limits.
 - **NG-23 WASM plugin contract:** mandatory per-plugin limits in
   `exyonq-wasm-host` (`PluginLimits`: fuel, epoch deadline, linear-memory
   ceiling). A plugin is never loaded with host defaults; zero/incomplete limits

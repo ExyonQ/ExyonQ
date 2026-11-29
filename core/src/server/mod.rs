@@ -345,6 +345,9 @@ async fn accept_loop(
         // (and 503 other paths) until shutdown is requested. Listener teardown
         // belongs to shutdown only — not to drain admission.
         let accept_result = tokio::select! {
+            // OL-07 drain-and-exit: close the listener so a SO_REUSEPORT
+            // successor takes new connections; in-flight work keeps running.
+            _ = ops.wait_accepting_stopped() => break,
             result = listener.accept() => result,
             changed = shutdown_rx.changed() => {
                 if changed.is_err() {

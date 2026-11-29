@@ -116,9 +116,14 @@ Contract to reach (the row closes only when all four exist):
 4. **Published docs.** `docs/architecture/092-wasm-plugin-api-v1.md` plus the
    SDK (`addon-sdk`) examples; the WIT comment names the compatibility policy.
 
-## OL-07 — Hot restart / binary upgrade — **IN PROGRESS (implementation)**
+## OL-07 — Hot restart / binary upgrade — **IMPLEMENTED (0.9.4)**
 
-Contract: `exyonqctl upgrade` (or supervisor `SIGUSR2`) starts the new binary,
+Implemented as a supervisor-driven blue-green upgrade: `SIGUSR2` closes the old
+listeners (SO_REUSEPORT hands new connections to the successor), drains admitted
+HTTP requests and live WebSocket tunnels without a fixed deadline, then exits
+`0`. Details and the two real E2E journeys: [`093-hot-restart.md`](093-hot-restart.md).
+
+Original contract: `exyonqctl upgrade` (or supervisor `SIGUSR2`) starts the new binary,
 hands over the listening sockets (inherited descriptors or `SO_REUSEPORT` with
 the same address set), drains the old generation (stop accepting, let in-flight
 HTTP and live WebSocket tunnels finish within their deadline), then exits the
