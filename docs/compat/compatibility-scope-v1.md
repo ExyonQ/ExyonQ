@@ -49,16 +49,18 @@ Product communication until Gate A closes: never claim “full Apache substituti
 ## Residual rows (F8a / 0.9.4)
 
 Decision record: [`docs/architecture/091-f8a-residual-decisions.md`](../architecture/091-f8a-residual-decisions.md).
-Statuses: `PROPOSED` decisions need the owner's acceptance before the roadmap
-row closes; `✅ DOCUMENTED` rows are done.
+Statuses: `❌ PROPOSED` needs the owner's acceptance before the row closes;
+`❌ ACCEPTED`, `✅ DOCUMENTED` and `✅ IMPLEMENTED` are terminal; `IN PROGRESS`
+has open work. Enforced by `scripts/gates/f8a-residual-gate.sh`, and the sign-off
+record is [`docs/releases/0.9.4-parity-declaration.md`](../releases/0.9.4-parity-declaration.md).
 
 | Row | Residual | Status | Alternative / evidence |
 | --- | --- | --- | --- |
-| AP-06 | CGI / `suexec` | **PROPOSED ❌ by design** | CGI runs behind a FastCGI adapter (`fcgiwrap`) reached with `[[fcgi_pool]]`; no per-request fork or setuid in ExyonQ |
+| AP-06 | CGI / `suexec` | **❌ PROPOSED** | CGI runs behind a FastCGI adapter (`fcgiwrap`) reached with `[[fcgi_pool]]`; no per-request fork or setuid in ExyonQ |
 | OL-06 | App servers (Rack/WSGI/Node/Java) | **✅ DOCUMENTED** | Reverse-proxy pattern + `X-Forwarded-*`; validated examples `packaging/config/appserver-{rack,wsgi,node,java}.example.toml` |
-| NG-22 | SSI (`mod_include`) / ESI | **PROPOSED ❌ by design** | Build-time includes, or `sub_filter`/`mirror`; ADR-063 already replaced ESI in the page cache |
-| NG-23 | Stable WASM plugin API | **IN PROGRESS** | Versioned WIT (`exyonq:plugin`), artifact signatures, mandatory per-plugin limits (ADR-091) |
-| OL-07 | Hot restart with live WebSockets | **IN PROGRESS** | Socket handover + drain; acceptance test keeps a live WebSocket across the upgrade (ADR-091) |
+| NG-22 | SSI (`mod_include`) / ESI | **❌ PROPOSED** | Build-time includes, or `sub_filter`/`mirror`; ADR-063 already replaced ESI in the page cache |
+| NG-23 | Stable WASM plugin API | **IN PROGRESS** | Versioned WIT (`exyonq:plugin`) + contract gate, mandatory per-plugin limits, artifact digest/ABI identity (ADR-092); Ed25519 signatures pending |
+| OL-07 | Hot restart with live WebSockets | **✅ IMPLEMENTED** | `SIGUSR2` drain-and-exit with SO_REUSEPORT handover; real E2E keeps an HTTP request and a live WebSocket across the upgrade (ADR-093) |
 
 `TOTAL_COMPAT_PROMISE` stays forbidden for Apache/NGINX until the parity
 declaration is signed by the owner, even when every row above is closed.

@@ -1,6 +1,11 @@
 # 091 — 0.9.4 (F8a) residual decisions: CGI, app servers, SSI, WASM plugins, hot restart
 
 Status: **DRAFT — decisions marked PROPOSED need owner acceptance**
+
+Sign-off record: [`docs/releases/0.9.4-parity-declaration.md`](../releases/0.9.4-parity-declaration.md).
+`scripts/gates/f8a-residual-gate.sh` (wired into CI) refuses a "declared
+parity" claim until that record carries an accepted owner sign-off, and refuses
+a sign-off while any residual row is still PROPOSED or IN PROGRESS.
 Scope: `Roadmap 0.9.4.md` (F8a) — the strict-parity residuals that must end either
 **implemented ✅** or **❌ decided by design, documented, accepted, with an
 alternative**.

@@ -59,6 +59,62 @@ name = "tcp-backend"
 target = "http://127.0.0.1:18095"
 """
 
+HEADER_RE = re.compile(r"^\[\[([A-Za-z0-9_.-]+)\]\]\s*$")
+
+
+def _split_base():
+    """Split BASE into preamble plus `[[table]]` blocks."""
+    preamble, blocks, current = [], [], None
+    for line in BASE.splitlines():
+        if HEADER_RE.match(line):
+            if current is not None:
+                blocks.append(current)
+            current = [line]
+        elif current is None:
+            preamble.append(line)
+        else:
+            current.append(line)
+    if current is not None:
+        blocks.append(current)
+    return preamble, blocks
+
+
+def _block_key(block):
+    """(table, name) of a `[[table]]` block; name may be absent."""
+    table = HEADER_RE.match(block[0]).group(1)
+    name = None
+    for line in block[1:]:
+        match = re.match(r'\s*name\s*=\s*"([^"]+)"\s*$', line)
+        if match:
+            name = match.group(1)
+            break
+    return table, name
+
+
+def base_for(fragment):
+    """BASE without the `[[route]]`/`[[upstream]]` blocks the fragment redefines.
+
+    Complete docs fragments are merged into BASE to resolve the names their
+    prose uses. Since a route name may appear only once per server list
+    (EXY-CONFIG-0005), a fragment that defines `[[route]] name = "site"` must
+    replace the base's placeholder instead of colliding with it.
+    """
+    fragment_keys = set()
+    for match in re.finditer(
+        r"(?ms)^\[\[([A-Za-z0-9_.-]+)\]\]\s*$(.*?)(?=^\[\[|\Z)", fragment
+    ):
+        table, body = match.group(1), match.group(2)
+        name_match = re.search(r'(?m)^\s*name\s*=\s*"([^"]+)"', body)
+        if name_match:
+            fragment_keys.add((table, name_match.group(1)))
+    preamble, blocks = _split_base()
+    kept = [block for block in blocks if _block_key(block) not in fragment_keys]
+    lines = list(preamble)
+    for block in kept:
+        lines.extend(block)
+    return "\n".join(lines) + "\n"
+
+
 EXTRA_ROUTE = '\n[[route]]\nname = "extra"\nmatch = { path = "/extra" }\nroot = "/var/www/extra"\n'
 EXTRA_SERVER = (
     '\n[[server]]\nlisten = "127.0.0.1:18098"\nroutes = ["extra"]\n'
@@ -94,11 +150,13 @@ def docs_files():
 # A fragment of bare keys (`match = ...`) only makes sense inside a table the
 # surrounding prose names; this gate cannot guess it, so those are reported as
 # SKIP instead of pretending they were verified or that they failed.
-BARE_KEY_CONTEXTS = [
-    ("route-scope", lambda frag: BASE + '\n[[route]]\nname = "extra"\nmatch = { path = "/extra" }\nroot = "/var/www/extra"\n' + frag),
-    ("server-scope", lambda frag: BASE + EXTRA_SERVER + EXTRA_ROUTE + frag),
-    ("server-tls", lambda frag: BASE + TLS_SCOPE + frag),
-]
+def bare_key_contexts(fragment):
+    base = base_for(fragment)
+    return [
+        ("route-scope", base + '\n[[route]]\nname = "extra"\nmatch = { path = "/extra" }\nroot = "/var/www/extra"\n' + fragment),
+        ("server-scope", base + EXTRA_SERVER + EXTRA_ROUTE + fragment),
+        ("server-tls", base + TLS_SCOPE + fragment),
+    ]
 
 # The TLS example must be the first [[server]] (the engine only honors
 # strict_sni there), so that context puts the fragment before the base tables.
@@ -110,15 +168,20 @@ TLS_FIRST = (
     "[server.tls]\ncert = \"/tmp/q13-cert.pem\"\nkey = \"/tmp/q13-key.pem\"\n"
 )
 
-CONTEXTS = [
-    # `tls.acme` and `tls.strict_sni` only apply to the first [[server]].
-    ("tls-first-server", lambda frag: TLS_FIRST + frag + "\n" + ROUTES_ONLY),
-    ("server-first", lambda frag: "config_version = 2\n\n" + frag + "\n" + ROUTES_ONLY),
-    ("top-level", lambda frag: BASE + "\n" + frag),
-    ("route-scope", lambda frag: BASE + EXTRA_ROUTE + frag),
-    ("server-scope", lambda frag: BASE + EXTRA_SERVER + EXTRA_ROUTE + frag),
-    ("server-tls", lambda frag: BASE + TLS_SCOPE + frag),
-]
+def contexts_for(fragment):
+    """Merge contexts for a fragment, replacing any BASE tables it redefines."""
+    base = base_for(fragment)
+    routes_only = base.split("[[server]]", 1)[1]
+    routes_only = "[[route]]" + routes_only.split("[[route]]", 1)[1]
+    return [
+        # `tls.acme` and `tls.strict_sni` only apply to the first [[server]].
+        ("tls-first-server", TLS_FIRST + fragment + "\n" + routes_only),
+        ("server-first", "config_version = 2\n\n" + fragment + "\n" + routes_only),
+        ("top-level", base + "\n" + fragment),
+        ("route-scope", base + EXTRA_ROUTE + fragment),
+        ("server-scope", base + EXTRA_SERVER + EXTRA_ROUTE + fragment),
+        ("server-tls", base + TLS_SCOPE + fragment),
+    ]
 
 
 def validate(text, tmp):
@@ -150,12 +213,15 @@ def main():
                 total += 1
                 label = f"{rel}#{i}"
                 if "config_version" in block:
-                    candidates = [("as-is", block), ("merged", BASE + "\n" + strip_header(block))]
+                    candidates = [
+                        ("as-is", block),
+                        ("merged", base_for(block) + "\n" + strip_header(block)),
+                    ]
                 else:
-                    candidates = [(name, build(block)) for name, build in CONTEXTS]
+                    candidates = contexts_for(block)
                 bare = not re.search(r"^\s*\[", block, re.M)
                 if bare:
-                    candidates += [(name, build(block)) for name, build in BARE_KEY_CONTEXTS]
+                    candidates += bare_key_contexts(block)
                 accepted = None
                 first = None
                 for name, candidate in candidates:
