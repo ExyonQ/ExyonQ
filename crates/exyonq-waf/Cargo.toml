@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-fancy-regex = "0.17"
+fancy-regex = "0.20"
 base64 = "0.22"
 arc-swap.workspace = true
 exyonq-waf-api.workspace = true
