@@ -114,8 +114,11 @@ INSECURE_MODE="$(code GET /api/v1/stats "$ROTATED")"
 chmod 0600 "$TMP/token"
 
 CONFIG_CODE="$(api GET /api/v1/config "$ROTATED")"
+REVISION_CODE="$(api GET /api/v1/config/revision "$ROTATED")"
 BASE_ETAG="$(etag_of)"
 CREATE_CODE="$(api POST /api/v1/config/vhosts "$WRITE" "{\"domain\":\"f10.example.test\",\"root\":\"$DOCROOT\"}" "$BASE_ETAG")"
+CREATE_RESPONSE_ETAG="$(etag_of)"
+CREATE_REVISION_CODE="$(api GET /api/v1/config/revision "$ROTATED")"
 CREATE_ETAG="$(etag_of)"
 STATE_FILE="$(find "$STATE_DIR" -maxdepth 1 -name 'control-api-*.json' -print -quit 2>/dev/null)"
 EFFECTIVE_FILE="$(find "$STATE_DIR" -maxdepth 1 -name 'control-api-*.effective.toml' -print -quit 2>/dev/null)"
@@ -127,7 +130,7 @@ if grep -q 'f10.example.test' "$EFFECTIVE_FILE" 2>/dev/null; then EFFECTIVE_HAS_
 STALE_DELETE="$(api DELETE /api/v1/config/vhosts/f10.example.test "$WRITE" "" "W/\"rev-0\"")"
 BAD_CREATE="$(api POST /api/v1/config/vhosts "$WRITE" '{"domain":""}' "$CREATE_ETAG")"
 BAD_ETAG="$(etag_of)"
-AFTER_BAD="$(api GET /api/v1/config "$ROTATED")"
+AFTER_BAD="$(api GET /api/v1/config/revision "$ROTATED")"
 BAD_STATE_ETAG="$(etag_of)"
 ACTIVE_HOST="$("$(command -v curl)" -sS -o "$TMP/host.out" -w '%{http_code}' -H 'Host: f10.example.test' "http://127.0.0.1:${PORT}/")"
 DELETE_CODE="$(api DELETE /api/v1/config/vhosts/f10.example.test "$WRITE" "" "$CREATE_ETAG")"
@@ -162,16 +165,20 @@ OK=1
 [[ "$NEW_AFTER" == "200" ]] || { echo "FAIL new_after=$NEW_AFTER"; OK=0; }
 [[ "$INSECURE_MODE" == "401" ]] || { echo "FAIL insecure_mode=$INSECURE_MODE"; OK=0; }
 [[ "$CONFIG_CODE" == "200" ]] || { echo "FAIL config_get=$CONFIG_CODE"; OK=0; }
+[[ "$REVISION_CODE" == "200" ]] || { echo "FAIL revision_get=$REVISION_CODE"; OK=0; }
 [[ "$STATE_DIR_MODE" == "750" ]] || { echo "FAIL state_dir_mode=$STATE_DIR_MODE"; OK=0; }
 [[ "$STATE_MODE" == "600" ]] || { echo "FAIL state_file_mode=$STATE_MODE"; OK=0; }
 [[ "$EFFECTIVE_MODE" == "600" ]] || { echo "FAIL effective_mode=$EFFECTIVE_MODE"; OK=0; }
 [[ "$CANONICAL_MUTATED" == "no" ]] || { echo "FAIL canonical_config_mutated"; OK=0; }
 [[ "$EFFECTIVE_HAS_VHOST" == "yes" ]] || { echo "FAIL effective_missing_vhost"; OK=0; }
-[[ -n "$BASE_ETAG" ]] || { echo "FAIL config_etag_missing"; OK=0; }
+[[ "$BASE_ETAG" =~ ^\"rev-[0-9]+\"$ ]] || { echo "FAIL revision_etag_missing=$BASE_ETAG"; OK=0; }
 [[ "$CREATE_CODE" == "201" ]] || { echo "FAIL create_vhost=$CREATE_CODE"; OK=0; }
-[[ -n "$CREATE_ETAG" ]] || { echo "FAIL create_etag_missing"; OK=0; }
+[[ "$CREATE_REVISION_CODE" == "200" ]] || { echo "FAIL create_revision_get=$CREATE_REVISION_CODE"; OK=0; }
+[[ "$CREATE_RESPONSE_ETAG" == "$CREATE_ETAG" ]] || { echo "FAIL create_etag_mismatch=$CREATE_RESPONSE_ETAG != $CREATE_ETAG"; OK=0; }
+[[ "$CREATE_ETAG" =~ ^\"rev-[0-9]+\"$ ]] || { echo "FAIL create_etag_missing=$CREATE_ETAG"; OK=0; }
 [[ "$STALE_DELETE" == "412" ]] || { echo "FAIL stale_if_match=$STALE_DELETE"; OK=0; }
 [[ "$BAD_CREATE" == "400" ]] || { echo "FAIL bad_create=$BAD_CREATE"; OK=0; }
+[[ "$AFTER_BAD" == "200" ]] || { echo "FAIL revision_after_bad=$AFTER_BAD"; OK=0; }
 [[ "$BAD_STATE_ETAG" == "$CREATE_ETAG" ]] || { echo "FAIL rollback_etag=$BAD_STATE_ETAG != $CREATE_ETAG"; OK=0; }
 [[ "$ACTIVE_HOST" == "200" ]] || { echo "FAIL active_vhost=$ACTIVE_HOST"; OK=0; }
 [[ "$DELETE_CODE" == "200" ]] || { echo "FAIL delete_vhost=$DELETE_CODE"; OK=0; }
@@ -194,14 +201,19 @@ echo "F10_WRITE_POST=$WRITE_POST"
 echo "F10_OLD_AFTER_ROTATE=$OLD_AFTER"
 echo "F10_NEW_AFTER_ROTATE=$NEW_AFTER"
 echo "F10_CONFIG_GET=$CONFIG_CODE"
+echo "F10_REVISION_GET=$REVISION_CODE"
 echo "F10_STATE_DIR_MODE=$STATE_DIR_MODE"
 echo "F10_STATE_FILE_MODE=$STATE_MODE"
 echo "F10_EFFECTIVE_MODE=$EFFECTIVE_MODE"
 echo "F10_CANONICAL_MUTATED=$CANONICAL_MUTATED"
 echo "F10_EFFECTIVE_HAS_VHOST=$EFFECTIVE_HAS_VHOST"
 echo "F10_CREATE_VHOST=$CREATE_CODE"
+echo "F10_CREATE_RESPONSE_ETAG=$CREATE_RESPONSE_ETAG"
+echo "F10_CREATE_REVISION=$CREATE_REVISION_CODE"
+echo "F10_CREATE_ETAG=$CREATE_ETAG"
 echo "F10_STALE_IF_MATCH=$STALE_DELETE"
 echo "F10_BAD_CREATE=$BAD_CREATE"
+echo "F10_REVISION_AFTER_BAD=$AFTER_BAD"
 echo "F10_ROLLBACK_DISK_ETAG=$BAD_STATE_ETAG"
 echo "F10_ACTIVE_VHOST=$ACTIVE_HOST"
 echo "F10_DELETE_VHOST=$DELETE_CODE"

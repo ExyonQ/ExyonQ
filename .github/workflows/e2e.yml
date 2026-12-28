@@ -132,7 +132,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq php-cgi
-          python3 -m pip install --user h2==4.4.1
+          python3 -m pip install --user h2==4.4.1 aioquic==1.9.2
       - name: Build exyonq and exyonqctl
         run: |
           cargo build -p exyonq --bin exyonq --locked
@@ -141,6 +141,7 @@ jobs:
         env:
           EXYONQ_BIN: ${{ github.workspace }}/target/debug/exyonq
           EXYONQCTL_BIN: ${{ github.workspace }}/target/debug/exyonqctl
+          WAF_ROUTE_REQUIRE_H3: "1"
         run: |
           set -euo pipefail
           python3 scripts/e2e/fix02-waf-allow-exemption-e2e.py

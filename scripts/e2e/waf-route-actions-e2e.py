@@ -39,6 +39,9 @@ ROOT = Path(__file__).resolve().parents[2]
 BIN = os.environ.get("EXYONQ_BIN", str(ROOT / "target/debug/exyonq"))
 CTL = os.environ.get("EXYONQCTL_BIN", str(Path(BIN).with_name("exyonqctl")))
 OPENSSL = os.environ.get("EXYONQ_OPENSSL_BIN", "openssl")
+# Local runs may skip H3 when aioquic is absent; CI sets this to 1 so a missing
+# aioquic is a failure instead of silently dropping the H3 route-action checks.
+REQUIRE_H3 = os.environ.get("WAF_ROUTE_REQUIRE_H3") == "1"
 CHECKS: list[tuple[str, bool]] = []
 SKIPPED: list[tuple[str, str]] = []
 UPSTREAM = None
@@ -560,7 +563,10 @@ def make_h3_helpers():
 
 def h3_checks(cert: Path, key: Path) -> None:
     if not h3_available():
-        skip("h3_route_actions", "aioquic_not_installed")
+        if REQUIRE_H3:
+            check("h3_route_actions", False, "required_but_missing:aioquic_not_installed")
+        else:
+            skip("h3_route_actions", "aioquic_not_installed")
         return
     open_h3 = make_h3_helpers()
     tcp, udp = free_port(), free_port(socket.SOCK_DGRAM)

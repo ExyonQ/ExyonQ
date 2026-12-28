@@ -6,6 +6,9 @@
 # for the 2026-11-15 run, made reproducible), then runs `cargo check` per target
 # with a dedicated CARGO_TARGET_DIR so a warm cache cannot hide a missing
 # sysroot.
+# The sysroot also carries pinned OpenSSL headers and libraries for the
+# default tls-openssl feature, so openssl-sys cross-compiles against the target
+# package rather than the host installation.
 #
 # Every .deb is pinned by SHA-256, the value published in the Ubuntu
 # noble-updates/main Packages index. A cached or downloaded file whose hash
@@ -24,10 +27,16 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-# The sysroot is assembled from these two packages: "<name> <version> <pool>".
-# Bump a version here and its SHA-256 in deb_sha256() together.
-PINNED_PACKAGES='libc6-dev 2.39-0ubuntu8.12 g/glibc
-linux-libc-dev 6.8.0-151.151 l/linux'
+# The sysroot is assembled from these packages: "<name> <version> <pool>".
+# Bump a version here and its SHA-256 in deb_sha256() together. Ubuntu removes
+# superseded noble-updates versions from the mirrors, so refresh both from the
+# current noble-updates/main Packages index when that happens.
+# libssl-dev/libssl3t64 provide target OpenSSL headers and libraries for
+# openssl-sys, pulled in by exyonq-core's default tls-openssl feature.
+PINNED_PACKAGES='libc6-dev 2.39-0ubuntu8.14 g/glibc
+linux-libc-dev 6.8.0-163.163 l/linux
+libssl-dev 3.0.13-0ubuntu3.18 o/openssl
+libssl3t64 3.0.13-0ubuntu3.18 o/openssl'
 
 PACKAGE=exyonq-core
 TARGETS=""
@@ -132,15 +141,19 @@ debs_host() {
 }
 
 # SHA-256 of each pinned .deb, copied from the `SHA256:` field of the Ubuntu
-# noble-updates/main Packages index and cross-checked on 2026-11-21 against
+# noble-updates/main Packages index and cross-checked on 2026-12-28 against
 #   archive.ubuntu.com/ubuntu/dists/noble-updates/main/binary-amd64/Packages.xz
 #   ports.ubuntu.com/ubuntu-ports/dists/noble-updates/main/binary-arm64/Packages.xz
 deb_sha256() {
   case "$1/$2" in
-    libc6-dev/amd64) echo d81dd6dc9d515762cc93f338efa6219252acf3e2e87b5b89dd7dc517741e6eed ;;
-    libc6-dev/arm64) echo b8411b504a468c19a2acf4ff38a2015997853d078138afac76ff89c9599794b2 ;;
-    linux-libc-dev/amd64) echo badd744a9dc7e43c53975ac08d88e23dd13223f2334637c25fd9b9e9bb5d236d ;;
-    linux-libc-dev/arm64) echo e9fe154b8357bfdba61fe4f95690be4aaccdc8fe14e08571dc396633185a170f ;;
+    libc6-dev/amd64) echo 1ee6a7cef6d2ee9afb84dad70f68723ec749110503d0ea70485beec2d1487d54 ;;
+    libc6-dev/arm64) echo eea9ddd3a14d97656893ff2c34116e7f9e0931b272eb92147f7d805b7d9b15da ;;
+    linux-libc-dev/amd64) echo 6d0ad16587ae547de7a777b27e41ad0f90e981c36e6cf9b5b99da8714d032834 ;;
+    linux-libc-dev/arm64) echo f9fcfa6fb2aad3197ddd741f58e0103abd2927433633e8016ad1548f0a1e6242 ;;
+    libssl-dev/amd64) echo a45c99ce55d665a421ad64762bd9d764c6036e0c88fe8355108522497989e74e ;;
+    libssl-dev/arm64) echo 41afe6daff79a70fc920829f5eff00e8e116c43905c7511d8649138a41c5433b ;;
+    libssl3t64/amd64) echo c2c941886904b537c1ce781eb0f6a4ff212c57daa699a1c721863693422049b9 ;;
+    libssl3t64/arm64) echo c32cf1b23fd72bce119ddd73f742cbc988fab9cb72d183b6838f53e022eb0e61 ;;
     *) return 1 ;;
   esac
 }
@@ -157,8 +170,8 @@ $PINNED_PACKAGES
 EOF
 }
 
-# Sysroots built here carry the stamp; the 2026-11-15 recipe predates it and
-# those stay reusable as they are.
+# Sysroots built here carry the stamp; a different stamp forces a rebuild.
+# Older incomplete layouts are rejected by sysroot_ready() and rebuilt.
 pins_match() {
   local dir="$1" arch="$2"
   [ -s "$dir/.pinned-debs" ] || return 0
@@ -190,9 +203,13 @@ verify_deb() {
   return 0
 }
 
-# A complete sysroot needs both packages: a glibc header and the linux UAPI tree.
+# A complete sysroot needs the glibc headers, the linux UAPI tree and the
+# target OpenSSL headers/library required by openssl-sys.
 sysroot_ready() {
-  [ -f "$1/usr/include/sys/sendfile.h" ] && [ -f "$1/usr/include/linux/socket.h" ]
+  [ -f "$1/usr/include/sys/sendfile.h" ] &&
+    [ -f "$1/usr/include/linux/socket.h" ] &&
+    [ -f "$1/usr/include/openssl/ssl.h" ] &&
+    [ -f "$1/usr/lib/$2/libssl.so.3" ]
 }
 
 unpack_deb() {
@@ -230,7 +247,7 @@ link_multiarch_headers() {
 sysroot_dir_for() {
   local multi="$1" legacy="$SYSROOT/${1%-gnu}" candidate
   for candidate in "$legacy" "$SYSROOT/$multi"; do
-    if sysroot_ready "$candidate"; then
+    if sysroot_ready "$candidate" "$multi"; then
       echo "$candidate"
       return 0
     fi
@@ -267,7 +284,7 @@ prepare_sysroot() {
   arch="$(triple_arch "$triple")" || return 1
   multi="$(triple_multiarch "$triple")" || return 1
   dir="$(sysroot_dir_for "$multi")"
-  if sysroot_ready "$dir"; then
+  if sysroot_ready "$dir" "$multi"; then
     if pins_match "$dir" "$arch"; then
       echo "linux-cross-check: sysroot for $triple already present ($dir)"
       SYSROOT_DIR="$dir"
@@ -283,6 +300,9 @@ prepare_sysroot() {
     echo "linux-cross-check: sysroot for $triple is missing at $dir and --no-download was given" >&2
     return 1
   fi
+  # Start from a clean extraction directory so stale files from an older
+  # package set cannot survive a rebuild.
+  rm -rf "$dir"
   mkdir -p "$dir" "$SYSROOT/debs" || return 1
   while read -r name version pool; do
     [ -n "$name" ] || continue
@@ -294,7 +314,7 @@ prepare_sysroot() {
 $PINNED_PACKAGES
 EOF
   link_multiarch_headers "$dir" "$multi" || return 1
-  sysroot_ready "$dir" || return 1
+  sysroot_ready "$dir" "$multi" || return 1
   pin_stamp "$arch" >"$dir/.pinned-debs"
   SYSROOT_DIR="$dir"
 }
@@ -323,6 +343,8 @@ for triple in $TARGETS; do
   echo "linux-cross-check: cargo check -p $PACKAGE --target $triple"
   env "CC_$triple_env=clang" \
     "CFLAGS_$triple_env=--sysroot=$dir -isystem $dir/usr/include/$multi" \
+    "OPENSSL_INCLUDE_DIR=$dir/usr/include" \
+    "OPENSSL_LIB_DIR=$dir/usr/lib/$multi" \
     CARGO_TARGET_DIR="$TARGET_DIR" \
     cargo check -p "$PACKAGE" --target "$triple" --locked
   rc=$?
