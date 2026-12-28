@@ -230,6 +230,9 @@ mod tests {
             cluster_id: 0,
             upstream_name: "backend".into(),
             target: format!("http://{addr}"),
+            retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+                std::time::Duration::ZERO,
+            ),
             timeout: std::time::Duration::from_millis(500),
             max_connect_retries: 1,
             host: Some(addr.ip().to_string()),

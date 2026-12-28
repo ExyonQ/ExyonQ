@@ -457,7 +457,8 @@ async fn purge_url_zero_entries_is_not_found() {
     let port = CoreCachePurgePort {
         shared: SharedServerState::clone(&shared),
     };
-    // Wrong host → key miss → must fail closed (LA-CAP057-003), not ok+0.
+    // Wrong host → key absent → idempotent success with zero entries (current
+    // contract); it must not be reported as a failure.
     let miss = port.purge(CachePurgeOp::Url {
         site_id: site_a,
         scheme: "http".into(),
@@ -465,9 +466,9 @@ async fn purge_url_zero_entries_is_not_found() {
         path: "/a/x".into(),
         query: String::new(),
     });
-    assert!(!miss.ok);
-    assert_eq!(miss.error, Some("not_found"));
+    assert!(miss.ok, "absent key must be an idempotent success");
+    assert!(miss.not_found);
+    assert_eq!(miss.error, None);
     assert_eq!(miss.purged_entries, 0);
     assert_eq!(cache.snapshot().entries, 1);
-    assert!(fpc_purge_rejected_total("not_found") >= 1);
 }

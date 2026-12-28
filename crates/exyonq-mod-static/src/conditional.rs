@@ -193,6 +193,55 @@ pub enum ConditionalDecision {
     NotModified,
 }
 
+/// RFC 9110 §13.1.5 `If-Range` gate for a request that carries `Range`.
+///
+/// Evaluated only after `If-None-Match` / `If-Modified-Since` (a `304` wins
+/// over any range), and only when a `Range` header is present. A matching
+/// validator lets the caller process `Range`; a mismatch — or a malformed
+/// value — makes the caller ignore `Range` and serve the full `200`.
+///
+/// ExyonQ emits weak static ETags (`W/"exq-…"`). RFC 9110 requires a *strong*
+/// comparison for `If-Range`, under which a weak tag can never match, so a
+/// client resuming the download with the validator ExyonQ itself sent would
+/// always get a full response. To keep resumable downloads working this uses
+/// the same weak entity-tag comparison as `If-None-Match` (the nginx/Apache
+/// interoperability behaviour): `W/"x"` and `"x"` both match `W/"x"`.
+/// HTTP-date values are compared exactly against `Last-Modified`.
+pub fn if_range_matches(raw: Option<&str>, validators: &StaticValidators) -> bool {
+    let Some(raw) = raw else {
+        return true;
+    };
+    let value = raw.trim();
+    if value.is_empty() {
+        return false;
+    }
+    if value.starts_with('"') || value.starts_with("W/") || value.starts_with("w/") {
+        return normalize_etag_for_weak_compare(value)
+            == normalize_etag_for_weak_compare(&validators.etag);
+    }
+    match (
+        parse_http_date(value),
+        validators
+            .last_modified
+            .as_deref()
+            .and_then(parse_http_date),
+    ) {
+        (Some(requested), Some(current)) => requested == current,
+        _ => false,
+    }
+}
+
+/// Whether the `Range` header should be processed given an optional `If-Range`.
+///
+/// An `If-Range` without a `Range` is inert (RFC 9110 §13.1.5).
+pub fn if_range_permits_range(
+    range_raw: Option<&str>,
+    if_range_raw: Option<&str>,
+    validators: &StaticValidators,
+) -> bool {
+    range_raw.is_none() || if_range_matches(if_range_raw, validators)
+}
+
 /// Cap020 decision. INM present (evaluable) takes precedence over IMS.
 pub fn decide_conditional(
     if_none_match: Option<&str>,
@@ -649,5 +698,63 @@ mod tests {
             decide_conditional(None, Some("Thu, 31 Feb 2020 00:00:00 GMT"), &v),
             ConditionalDecision::Continue
         );
+    }
+
+    #[test]
+    fn if_range_etag_match_and_mismatch() {
+        let v = StaticValidators {
+            etag: "W/\"exq-1-2-3-4-5\"".into(),
+            last_modified: Some("Thu, 01 Jan 1970 00:00:01 GMT".into()),
+            mtime_secs: Some(1),
+        };
+        // The validator ExyonQ emits must match, with or without the weak prefix.
+        assert!(if_range_matches(Some("W/\"exq-1-2-3-4-5\""), &v));
+        assert!(if_range_matches(Some("\"exq-1-2-3-4-5\""), &v));
+        assert!(!if_range_matches(Some("\"exq-other\""), &v));
+        assert!(!if_range_matches(Some("W/\"exq-other\""), &v));
+        assert!(!if_range_matches(Some("not-a-tag"), &v));
+    }
+
+    #[test]
+    fn if_range_date_match_and_mismatch() {
+        let v = StaticValidators {
+            etag: "W/\"exq-0-0-0-0-1\"".into(),
+            last_modified: Some("Sun, 06 Nov 1994 08:49:37 GMT".into()),
+            mtime_secs: Some(784_111_777),
+        };
+        assert!(if_range_matches(Some("Sun, 06 Nov 1994 08:49:37 GMT"), &v));
+        assert!(!if_range_matches(Some("Sun, 06 Nov 1994 08:49:38 GMT"), &v));
+        // Unparseable / missing Last-Modified → mismatch (Range ignored).
+        assert!(!if_range_matches(Some("not-a-date"), &v));
+        let no_lm = StaticValidators {
+            etag: "W/\"x\"".into(),
+            last_modified: None,
+            mtime_secs: None,
+        };
+        assert!(!if_range_matches(
+            Some("Sun, 06 Nov 1994 08:49:37 GMT"),
+            &no_lm
+        ));
+    }
+
+    #[test]
+    fn if_range_without_range_is_inert() {
+        let v = StaticValidators {
+            etag: "W/\"exq-1\"".into(),
+            last_modified: None,
+            mtime_secs: None,
+        };
+        assert!(if_range_permits_range(None, Some("\"does-not-match\""), &v));
+        assert!(!if_range_permits_range(
+            Some("bytes=0-1"),
+            Some("\"does-not-match\""),
+            &v
+        ));
+        assert!(if_range_permits_range(Some("bytes=0-1"), None, &v));
+        assert!(if_range_permits_range(
+            Some("bytes=0-1"),
+            Some("W/\"exq-1\""),
+            &v
+        ));
     }
 }

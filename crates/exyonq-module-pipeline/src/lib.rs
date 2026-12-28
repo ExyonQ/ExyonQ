@@ -357,6 +357,7 @@ mod tests {
             mirror: Default::default(),
             slice: Default::default(),
             auth: AuthConfig::default(),
+            ssi: Default::default(),
         };
         let pipeline = CrossCuttingPipeline::from_config(&config, "0.4.4").expect("pipeline");
         let names: Vec<_> = pipeline
@@ -401,6 +402,7 @@ mod tests {
             mirror: Default::default(),
             slice: Default::default(),
             auth: AuthConfig::default(),
+            ssi: Default::default(),
         };
         let pipeline = CrossCuttingPipeline::from_config(&config, "0.4.4").expect("pipeline");
         assert_eq!(pipeline.module_count(), 2);
@@ -672,6 +674,7 @@ mod tests {
             mirror: Default::default(),
             slice: Default::default(),
             auth: AuthConfig::default(),
+            ssi: Default::default(),
         };
         let mut pipeline = CrossCuttingPipeline::from_config(&config, "0.4.4").expect("pipeline");
         pipeline.registry.register(Arc::new(Hostile));
@@ -766,6 +769,7 @@ mod tests {
             mirror: Default::default(),
             slice: Default::default(),
             auth: AuthConfig::default(),
+            ssi: Default::default(),
         };
         let mut pipeline = CrossCuttingPipeline::from_config(&config, "0.4.4").expect("pipeline");
         pipeline.registry.register(probe.clone());

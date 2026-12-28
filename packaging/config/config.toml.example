@@ -1,4 +1,9 @@
 # ExyonQ example configuration — /etc/exyonq/config.toml
+#
+# This is a reference file: every active directive below is parsed and validated
+# by the configuration IR (`exyonq validate` / `exyonqctl config test`). Replace
+# the placeholder addresses (192.0.2.0/24 is TEST-NET-1) and ports with real
+# backends and trusted proxies before serving traffic.
 config_version = 2
 
 # Cap061 — production observability (RD-005: IR implemented; not env-only).
@@ -53,13 +58,264 @@ index = "index.html"
 [[route]]
 name = "api"
 match = { path = "/api" }
-upstream = "backend"
+upstream = "api-pool"
+# Proxy-cache policy from [[cache_policy]] below (a route cache needs a
+# root/upstream/fastcgi action).
+cache = "api"
 
+# ---------------------------------------------------------------------------
+# TLS termination and ACME (RFC 8555)
+# ---------------------------------------------------------------------------
+# A `[[server]]` with `[server.tls]` terminates TLS on its `listen` address and
+# reads `cert`/`key`. With ACME enabled those files may not exist yet: the first
+# order writes them at startup and the renewal loop replaces them about 30 days
+# before expiry (or on the CA's ARI hint). This listener is a separate
+# `[[server]]` from the plaintext :8080 block above, which is also what answers
+# the HTTP-01 challenge: `/.well-known/acme-challenge/<token>` is served before
+# route dispatch. Port 8443 keeps the sample unprivileged; production usually
+# listens on 443.
+[[server]]
+listen = "0.0.0.0:8443"
+server_name = ["example.com", "www.example.com"]
+routes = ["site"]
+
+[server.tls]
+cert = "/etc/exyonq/tls/example.com.pem"
+key  = "/etc/exyonq/tls/example.com.key"
+
+# HTTP-01 is the default challenge, so every domain must resolve to this host
+# and port 80 must reach an ExyonQ listener. Each ACME block owns its cert/key
+# pair: two blocks may not share a path (`exyonq validate` rejects it), and one
+# certificate with several SANs is one block and one order.
+#
+# This file is a template, not a working deployment: `example.com` is reserved,
+# so the CA rejects the ACME contact email as a `forbidden domain` and no order
+# can complete. Startup then logs `ACME bootstrap failed`, :8443 stays cleartext
+# until a real order succeeds, and the renewal loop retries once a day. Replace
+# `email`/`domains`, then drop `staging = true` for production issuance
+# (`enabled` defaults to true and `staging` to false = Let's Encrypt production).
+[server.tls.acme]
+enabled = true
+email = "ops@example.com"
+domains = ["example.com", "www.example.com"]
+staging = true
+# account_path = "/etc/exyonq/tls/example.com.acme-account.json"
+# directory_url = "https://acme-staging-v02.api.letsencrypt.org/directory"
+# ca_cert = "/etc/exyonq/tls/private-acme-ca.pem"
+
+# DNS-01 instead of HTTP-01; required for wildcard names. The hook publishes
+# the TXT record at `_acme-challenge.<domain>` through `sh -c` and receives
+# EXYONQ_ACME_ACTION (present|cleanup), EXYONQ_ACME_DOMAIN (bare domain),
+# EXYONQ_ACME_TOKEN and EXYONQ_ACME_TXT_VALUE. `present` must ADD the value (a
+# wildcard and its apex share one name); `dns_propagation_secs` defaults to 15.
+#
+# [server.tls.acme]
+# email = "ops@example.com"
+# domains = ["example.com", "*.example.com"]
+# challenge = "dns-01"
+# dns_hook = "/usr/local/bin/exyonq-acme-dns"
+# dns_propagation_secs = 30
+
+# TLS-ALPN-01 (RFC 8737) validates on this TLS listener, so port 80 is not
+# needed. It cannot be combined with `tls.pqc = "require"`: the CA validates
+# with a classic TLS client.
+#
+# [server.tls.acme]
+# email = "ops@example.com"
+# domains = ["example.com"]
+# challenge = "tls-alpn-01"
+#
+# Full reference: docs/security/tls-hardening.md and
+# docs/architecture/066-acme-http01-cross-process-share.md (the shared
+# EXYONQ_ACME_CHALLENGE_DIR layout for split :80/:443 processes).
+
+# ---------------------------------------------------------------------------
+# Load balancing / upstreams
+# ---------------------------------------------------------------------------
+# A multi-endpoint [[upstream]] is one logical backend: selection_policy picks
+# a live endpoint and failover_policy decides whether a lower priority band is
+# tried. Other selection_policy values: weighted_round_robin (default),
+# power_of_two, consistent_hash, cookie_affinity, source_affinity and
+# header_affinity (the two affinity modes require sticky_cookie/sticky_header).
 [[upstream]]
-name = "backend"
-target = "http://127.0.0.1:9000"
+name = "api-pool"
 timeout_ms = 30000
+max_connect_retries = 1          # connect-only retry budget (v1 max = 1)
+selection_policy = "least_conn"
+failover_policy = "priority_bands"
+dns_refresh_ms = 0               # NG-09 periodic re-resolve; 0 = off (set for hostnames)
 
+[[upstream.endpoints]]
+id = "api-a"
+address = "127.0.0.1"
+port = 9000
+weight = 3
+priority = 0
+# NG-08 passive health: after max_fails within fail_timeout_ms the peer is
+# banned for that window, then its weight ramps back over slow_start_ms.
+max_fails = 2
+fail_timeout_ms = 10000
+slow_start_ms = 5000
+
+[[upstream.endpoints]]
+id = "api-b"
+address = "127.0.0.1"
+port = 9001
+weight = 1
+priority = 0
+
+# ---------------------------------------------------------------------------
+# Active health checks (Cap024 / NG-10)
+# ---------------------------------------------------------------------------
+# [upstream.health_check] applies to the most recently declared [[upstream]]
+# (api-pool). interval/timeout are bounded and timeout_ms must be <= interval_ms.
+[upstream.health_check]
+enabled = true
+interval_ms = 5000
+timeout_ms = 2000
+path = "/health"
+healthy_threshold = 2
+unhealthy_threshold = 3
+expect_status = [200]            # empty = any 2xx
+# expect_body = "READY"          # substring in the first 64 KiB
+# expect_header = "X-Health: pass"
+
+# ---------------------------------------------------------------------------
+# Cache
+# ---------------------------------------------------------------------------
+# Proxy response cache; attach it to a route with `cache = "<name>"`.
+# ttl_seconds and max_object_bytes are the per-policy bounds.
+[[cache_policy]]
+name = "api"
+ttl_seconds = 30
+max_object_bytes = 1048576
+
+# Full-page cache (L1), disabled by default. Enabling it caches whole responses
+# in front of the routes: review [full_page_cache.key]/[full_page_cache.bypass]
+# (and the auth route below) before turning it on for authenticated traffic.
+# See docs/architecture/065-proxy-cache-key-equivalence-ng15.md.
+[full_page_cache]
+enabled = false
+namespace = 4
+default_ttl_seconds = 300
+max_ttl_seconds = 3600
+max_entries = 10000
+max_total_bytes = 67108864
+max_object_bytes = 4194304
+# NG-16: serve an expired entry when the backend errors, for this long (0 = off).
+stale_if_error_secs = 600
+
+[full_page_cache.key]
+query = ["page"]
+headers = ["accept-language"]
+
+[full_page_cache.bypass]
+cookies = ["nocache"]
+headers = ["x-no-cache"]
+
+# ---------------------------------------------------------------------------
+# Compression
+# ---------------------------------------------------------------------------
+# gzip / brotli / deflate for compressible responses. `level` is flate2 1-9
+# (default 1 = fastest; 6 is a balanced starting point) and `min_bytes` keeps
+# tiny bodies uncompressed.
+[modules.compression]
+enabled = true
+min_bytes = 256
+level = 6
+
+# ---------------------------------------------------------------------------
+# Admin API (ADM-01): off by default.
+# ---------------------------------------------------------------------------
+# Enable only with a Unix socket (panel backend on the same host) or a literal
+# loopback TCP address. Public binds are rejected. The server bootstraps a
+# one-time admin token under state_dir/control-api-bootstrap-token (0600).
+# [control_api]
+# enabled = true
+# unix_socket = "/run/exyonq/api.sock"
+# state_dir = "/var/lib/exyonq"
+# max_connections = 64
+# request_timeout_ms = 10000
+
+# ---------------------------------------------------------------------------
+# WAF (fail-closed defaults shown explicitly)
+# ---------------------------------------------------------------------------
+# An absent [waf] table already means enabled=true, mode="block" and
+# on_inspection_limit="block". Monitor is diagnostic only; do not use it in
+# production. See docs/waf/configuration.md for exclusions and abuse.
+[waf]
+enabled = true
+mode = "block"
+on_inspection_limit = "block"
+
+# ---------------------------------------------------------------------------
+# Per-route rate limiting (nginx limit_req_zone equivalent)
+# ---------------------------------------------------------------------------
+# `[waf.abuse]` is one global IP bucket. Use this table for a quota scoped to a
+# named route (for example a login endpoint) so asset requests on other routes
+# never consume the same bucket. Key sources: ip, host, route, user,
+# header:<name>, cookie:<name>, expr:<nginx expression>.
+[modules.ratelimit]
+enabled = true
+zones = { api = { key = "ip", requests_per_second = 20, burst = 40 } }
+routes = { api = "api" }
+
+# ---------------------------------------------------------------------------
+# Trusted client IP (NG-11, nginx set_real_ip_from / real_ip_header)
+# ---------------------------------------------------------------------------
+# Only a peer inside `trusted` may supply the forwarding header; every other
+# peer's socket address stays the client IP, so a client cannot spoof it by
+# sending the header itself. 192.0.2.0/24 is TEST-NET-1: list your real proxies
+# and never a range that contains untrusted hosts.
+[modules.real_ip]
+enabled = true
+trusted = ["192.0.2.0/24"]
+header = "x-forwarded-for"
+
+# ---------------------------------------------------------------------------
+# Route authentication
+# ---------------------------------------------------------------------------
+# Two mutually exclusive forms. Basic auth uses a realm plus an htpasswd file
+# that must exist and be readable at runtime (an unreadable file fails closed):
+#
+# [modules.auth.routes.api]
+# realm = "ExyonQ API"
+# user_file = "/etc/exyonq/htpasswd"
+#
+# External authorization sends a bounded GET subrequest instead; it must be an
+# absolute http:// URI and cannot be combined with realm/user_file.
+[modules.auth.routes.api]
+auth_request = { endpoint = "http://127.0.0.1:9002/auth", timeout_ms = 2000 }
+
+# ---------------------------------------------------------------------------
+# L4 stream proxy (NG-20)
+# ---------------------------------------------------------------------------
+# Raw TCP/UDP relay to a non-HTTP backend. A [[stream]] needs its own upstream,
+# and changing a stream or its upstream requires a process restart (reload
+# returns EXY-RELOAD-0005).
+[[upstream]]
+name = "mysql-pool"
+timeout_ms = 5000
+
+[[upstream.endpoints]]
+id = "mysql-a"
+address = "127.0.0.1"
+port = 3306
+
+[[stream]]
+name = "mysql"
+listen = "127.0.0.1:13306"
+protocol = "tcp"                 # tcp (default) | udp
+upstream = "mysql-pool"
+idle_timeout_ms = 60000
+max_connections_per_ip = 32      # absent = unlimited; 0 is rejected
+
+[stream.access]
+allow = ["127.0.0.1/32"]         # AP-05 ACL reused; deny wins, rules allowed
+
+# ---------------------------------------------------------------------------
+# Metrics
+# ---------------------------------------------------------------------------
 [modules.metrics]
 enabled = true
 path = "/metrics"

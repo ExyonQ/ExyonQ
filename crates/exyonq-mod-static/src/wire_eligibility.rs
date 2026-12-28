@@ -123,7 +123,28 @@ pub fn epoll_sendfile_eligible(head: &[u8]) -> bool {
     if path == b"/health" || path == b"/live" || path == b"/ready" || path == b"/metrics" {
         return false;
     }
+    // FIX-12: the sendfile FSM serves one contiguous file interval per
+    // response. Multi-range requests need `multipart/byteranges`, which is
+    // materialized (bounded) on the Hyper/static dispatch path; declining here
+    // avoids a begin-reject 503 in the epoll worker.
+    if head_has_multipart_range(head) {
+        return false;
+    }
     true
+}
+
+/// True when the `Range` header carries a comma-separated range set.
+///
+/// Multiple `Range` header fields are ignored by the parser (full 200), so they
+/// stay eligible; only a syntactically multi-range value needs Hyper.
+#[cfg(target_os = "linux")]
+fn head_has_multipart_range(head: &[u8]) -> bool {
+    match crate::byte_range::range_header_from_raw_head(head) {
+        Some(value) => value
+            .split_once('=')
+            .is_some_and(|(_, set)| set.contains(',')),
+        None => false,
+    }
 }
 
 /// Route-aware static ownership used by the accept/planner path.

@@ -27,7 +27,7 @@ use exyonq_cfd_control::{
     CfdLaunchConfig, CompositeProjection,
 };
 use exyonq_cfd_gen::{GenDir, Generation};
-use exyonq_waf::{MatchTarget, RuleInput};
+use exyonq_waf::{MatchOperator, MatchTarget, RuleInput};
 use exyonq_waf_api::{WafAction, WafMode, WafPhase};
 use tempfile::tempdir;
 
@@ -229,11 +229,14 @@ fn same_socket_waf_generation_g1_g2() {
 
     let mut waf_on = representative_phase3_waf_input();
     waf_on.rulesets[0].rules.push(RuleInput {
+        scope: Default::default(),
+        response_override: None,
         id: "CFD-RELOAD-DENY".into(),
         enabled: true,
         phases: vec![WafPhase::RequestHeaders],
         target: MatchTarget::Path,
         pattern: "reload-deny-marker".into(),
+        operator: MatchOperator::Contains,
         action: WafAction::Block,
     });
     publish_waf(&child, 3, &table, &waf_on);

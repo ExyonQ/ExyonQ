@@ -57,6 +57,11 @@ pub fn take_streaming_response(handle: ProxyStreamHandle) -> Option<LiveResponse
     stream_map().as_mut().expect("stream map").remove(&handle.0)
 }
 
+/// FIX-11: drop a retried streaming response instead of leaking its registry row.
+pub fn discard_streaming_response(handle: ProxyStreamHandle) {
+    let _ = take_streaming_response(handle);
+}
+
 pub fn store_websocket_response(response: LiveResponse) -> ProxyWebSocketHandle {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     ws_map().as_mut().expect("ws map").insert(id, response);

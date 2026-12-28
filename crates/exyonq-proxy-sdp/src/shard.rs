@@ -755,6 +755,7 @@ mod sdp001_waf_theater_tests {
             WafDecision {
                 action: WafAction::Block,
                 violations: vec![WafViolation {
+                    response_override: None,
                     rule_id: WafRuleId::new("SDP-001-STUB"),
                     phase: WafPhase::RequestHeaders,
                     message: "stub block".into(),

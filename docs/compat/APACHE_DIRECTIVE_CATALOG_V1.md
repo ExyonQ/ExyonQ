@@ -25,8 +25,8 @@
 | `ProxyPass` with upstream path / balancers / variables | REJECTED_UNSUPPORTED | reject+line | Same fail-closed policy as NGINX proxy MVP |
 | `AuthType Basic` / `AuthUserFile` / `AuthName` / `Require valid-user` | MIGRATED_TO_EXYONQ_CONSTRUCT | yes | → `modules.auth.routes.<route>` |
 | `Require ip` / `Require method` / `Require all granted\|denied` / `Require not ip`; common `Order`/`Allow`/`Deny` | MIGRATED_TO_EXYONQ_CONSTRUCT | yes | → `[[route]] access` (deny-wins); `Satisfy any` and unrepresentable order reject |
-| `ErrorDocument` | REJECTED_UNSUPPORTED | reject+line | No custom error-page IR |
-| `Include` / `IncludeOptional` | REJECTED_UNSUPPORTED | reject+line | Expand in later cut |
+| `ErrorDocument` | MIGRATED_TO_EXYONQ_CONSTRUCT | yes | → `route.error_pages` (ADR-050) |
+| `Include` / `IncludeOptional` | MIGRATED_TO_EXYONQ_CONSTRUCT | yes | → `include` expansion (AP-07/ADR-053) |
 | Unknown directive | REJECTED_UNSUPPORTED | reject+line | Never silent |
 
 ## Corpus A (PHP site) — planned, not closed

@@ -22,12 +22,13 @@ use crate::headers::{
 use crate::health::{peer_key_from_http_uri, HealthSupervisor};
 use crate::hyper_client::{build_incoming_client, post_body_client, ProxyClient};
 use crate::hyper_forward::{
-    attempt_forward_empty_body_with_headers, classify_hyper_response, forward_get_streaming,
-    forward_request, note_connect_retry, response_for_attempt_class_ctx, ProxyHyperMetrics,
+    attempt_forward_empty_body_with_headers, attempt_get_streaming_with_proto,
+    classify_hyper_response, forward_request, note_connect_retry, response_for_attempt_class_ctx,
+    ProxyHyperMetrics,
 };
 use crate::retry::{
-    classify_hyper_error, may_retry_connect, remaining_budget, shared_deadline,
-    UpstreamAttemptClass,
+    attempt_budget, classify_hyper_error, may_retry, remaining_budget, retry_backoff,
+    shared_deadline, RetryClass, UpstreamAttemptClass,
 };
 use crate::runtime_diag::{emit_no_eligible, emit_upstream_class, RtFailCtx};
 use crate::selector::{
@@ -1231,6 +1232,7 @@ fn build_cluster_binding(
                 let mut reused = existing.clone();
                 reused.timeout = slot.timeout;
                 reused.max_connect_retries = slot.max_connect_retries;
+                reused.retry = slot.retry;
                 reused.passive = peer;
                 reused.admin = Arc::clone(&admin);
                 return ClusterBinding::Single {
@@ -1252,6 +1254,7 @@ fn build_cluster_binding(
             timeout: slot.timeout,
             host,
             max_connect_retries: slot.max_connect_retries,
+            retry: slot.retry,
         };
         return match UpstreamTarget::from_descriptor(&desc) {
             Ok(mut target) => {
@@ -1336,6 +1339,7 @@ fn build_cluster_binding(
                 let mut reused = existing.clone();
                 reused.timeout = slot.timeout;
                 reused.max_connect_retries = slot.max_connect_retries;
+                reused.retry = slot.retry;
                 reused
             } else {
                 let host = ep
@@ -1350,6 +1354,7 @@ fn build_cluster_binding(
                     timeout: slot.timeout,
                     host,
                     max_connect_retries: slot.max_connect_retries,
+                    retry: slot.retry,
                 };
                 match UpstreamTarget::from_descriptor(&desc) {
                     Ok(t) => t,
@@ -1424,9 +1429,16 @@ impl ProxyDispatchService for ProxyRuntime {
                 return ProxyDispatchOutcome::ServiceUnavailable;
             }
         };
+        let policy = first.target.retry;
         let total_timeout = first.target.timeout;
-        let deadline = shared_deadline(total_timeout);
-        let max_retries = first.target.max_connect_retries;
+        // FIX-11: the retry budget can be tighter than the upstream wall
+        // timeout; never let a retry outlive the configured total budget.
+        let wall = if policy.budget.is_zero() {
+            total_timeout
+        } else {
+            total_timeout.min(policy.budget)
+        };
+        let deadline = shared_deadline(wall);
         let mut retries_used: u8 = 0;
         let mut target = first.target;
         // NG-07: cookie_affinity mints once per resolved selection; refresh on retry.
@@ -1436,7 +1448,7 @@ impl ProxyDispatchService for ProxyRuntime {
         let mut _lease = first.lease;
 
         loop {
-            let budget = remaining_budget(deadline);
+            let budget = attempt_budget(&policy, remaining_budget(deadline));
             // timeout_ms = 0 is already elapsed. Do not poll the upstream:
             // a zero tokio timeout can still observe a ready localhost future.
             if budget.is_zero() {
@@ -1466,50 +1478,86 @@ impl ProxyDispatchService for ProxyRuntime {
                 | ProxyMethod::Get
                 | ProxyMethod::Head => self.attempt_post_like(&target, &request, budget).await,
             };
-            match attempt {
-                Ok(mut outcome) => {
-                    append_route_cookie(&mut outcome, route_cookie.as_deref());
-                    return outcome;
-                }
-                Err(class) => {
-                    let remain = remaining_budget(deadline);
-                    if may_retry_connect(max_retries, retries_used, class, remain) {
-                        let failed_peer = target.peer_key.clone();
-                        let next = match self.resolve_excluding(
-                            request.cluster_id,
-                            Some(failed_peer.as_str()),
-                            &ctx,
-                        ) {
-                            Resolve::Selected(s) => s,
-                            Resolve::NoEligible | Resolve::Missing => {
-                                return self.outcome_for_class(
-                                    class,
-                                    &request,
-                                    Some(failed_peer.as_str()),
-                                    None,
-                                );
-                            }
-                        };
-                        target = next.target;
-                        route_cookie = next.route_cookie;
-                        _lease = next.lease;
-                        note_connect_retry(&self.metrics);
-                        retries_used = retries_used.saturating_add(1);
-                        warn!(
-                            retries_used,
-                            peer = %failed_peer,
-                            "cap021 connect-only retry"
-                        );
-                        continue;
+            // FIX-11: decide whether the attempt may be replayed. A transport
+            // class keeps its existing outcome mapping; an upstream 502/503/504
+            // is retried only for idempotent methods and before any byte
+            // reaches the client (the outcome is still module-owned).
+            let retry_class = match &attempt {
+                Ok(outcome) => outcome_retry_class(outcome),
+                Err(class) => match class {
+                    UpstreamAttemptClass::ConnectFailed => Some(RetryClass::Connect),
+                    UpstreamAttemptClass::TimedOut => Some(RetryClass::Timeout),
+                    UpstreamAttemptClass::UnretryableError => None,
+                },
+            };
+            let retryable = retry_class.is_some_and(|class| {
+                may_retry(
+                    &policy,
+                    request.method,
+                    class,
+                    retries_used,
+                    remaining_budget(deadline),
+                )
+            });
+            if !retryable {
+                return match attempt {
+                    Ok(mut outcome) => {
+                        append_route_cookie(&mut outcome, route_cookie.as_deref());
+                        outcome
                     }
-                    return self.outcome_for_class(
+                    Err(class) => self.outcome_for_class(
                         class,
                         &request,
                         Some(target.peer_key.as_str()),
                         None,
-                    );
-                }
+                    ),
+                };
             }
+            // A retried streaming outcome must be taken out of the pending map
+            // and dropped, otherwise the upstream exchange leaks.
+            if let Ok(ProxyDispatchOutcome::Streaming { stream, .. }) = &attempt {
+                crate::attach::discard_streaming_response(*stream);
+            }
+            let failed_peer = target.peer_key.clone();
+            let next = match self.resolve_excluding(
+                request.cluster_id,
+                Some(failed_peer.as_str()),
+                &ctx,
+            ) {
+                Resolve::Selected(s) => s,
+                Resolve::NoEligible | Resolve::Missing => {
+                    return match attempt {
+                        Ok(mut outcome) => {
+                            append_route_cookie(&mut outcome, route_cookie.as_deref());
+                            outcome
+                        }
+                        Err(class) => self.outcome_for_class(
+                            class,
+                            &request,
+                            Some(failed_peer.as_str()),
+                            None,
+                        ),
+                    };
+                }
+            };
+            let class = retry_class.expect("retryable class");
+            let delay = retry_backoff(&policy, retries_used, remaining_budget(deadline));
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            target = next.target;
+            route_cookie = next.route_cookie;
+            _lease = next.lease;
+            if class == RetryClass::Connect {
+                note_connect_retry(&self.metrics);
+            }
+            retries_used = retries_used.saturating_add(1);
+            warn!(
+                retries_used,
+                class = class.label(),
+                peer = %failed_peer,
+                "fix11 upstream retry"
+            );
         }
     }
 
@@ -1529,12 +1577,56 @@ impl ProxyDispatchService for ProxyRuntime {
     }
 }
 
+/// FIX-11: map a fully-received (not yet client-committed) attempt to the
+/// retryable gateway class. `BadGateway`/`GatewayTimeout` here come from an
+/// upstream response (transport failures are `Err` and keep their own class),
+/// and 503 keeps its upstream status in `Streaming`.
+fn outcome_retry_class(outcome: &ProxyDispatchOutcome) -> Option<RetryClass> {
+    match outcome {
+        ProxyDispatchOutcome::BadGateway => Some(RetryClass::Status(502)),
+        ProxyDispatchOutcome::GatewayTimeout => Some(RetryClass::Status(504)),
+        ProxyDispatchOutcome::Materialized(response) => match response.status {
+            502..=504 => Some(RetryClass::Status(response.status)),
+            _ => None,
+        },
+        ProxyDispatchOutcome::Streaming { status, .. } => match status {
+            502..=504 => Some(RetryClass::Status(*status)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 impl ProxyRuntime {
+    /// FIX-11: final cache GET transport failure (metrics + RT diagnostics).
+    fn cache_get_failure_response(
+        &self,
+        cluster_id: u32,
+        path_and_query: &str,
+        peer: &str,
+        class: UpstreamAttemptClass,
+    ) -> hyper::Response<BoxBody<bytes::Bytes, hyper::Error>> {
+        let fail_ctx = RtFailCtx {
+            cluster_id,
+            path: path_and_query,
+            peer: Some(peer),
+            host: None,
+            detail: None,
+        };
+        response_for_attempt_class_ctx(class, &self.metrics, Some(&fail_ctx))
+    }
+
     /// Streaming GET for Plan 12 proxy cache load (returns live Hyper response).
     ///
     /// NG-07: resolves with affinity; returns the route cookie separately so it
     /// can reach the client response without ever entering cached headers.
     /// The least_conn/P2C lease lives inside the response body until drained.
+    ///
+    /// FIX-11: applies the same bounded retry/failover policy as `dispatch` and
+    /// the wire GET path. A retry only happens for a connect failure, a timeout
+    /// or a retryable 502/503/504, because the upstream body has not reached the
+    /// client yet; the final response (and its Location rewrite/lease) is
+    /// returned once the policy says stop.
     pub async fn forward_get_streaming_for_cache(
         &self,
         cluster_id: u32,
@@ -1550,26 +1642,141 @@ impl ProxyRuntime {
             headers: request_headers,
             path_key: path_and_query,
         };
-        let sel = self.upstream_for_cluster_ctx(cluster_id, &ctx)?;
-        let mut resp = forward_get_streaming(
-            &sel.target,
-            path_and_query,
-            x_forwarded_for,
-            &self.metrics,
-            request_headers,
-        )
-        .await;
-        if let Some(rules) = self.location_rewrite_rules(cluster_id) {
-            rewrite_location_header_map(
-                resp.headers_mut(),
-                &rules,
-                &redirect_vars(request_headers),
+        let first = self.upstream_for_cluster_ctx(cluster_id, &ctx)?;
+        let policy = first.target.retry;
+        let total = first.target.timeout;
+        // FIX-11: the retry budget can be tighter than the upstream wall
+        // timeout; never let an attempt outlive the configured total budget.
+        let wall = if policy.budget.is_zero() {
+            total
+        } else {
+            total.min(policy.budget)
+        };
+        let deadline = shared_deadline(wall);
+        let location_rewrites = self.location_rewrite_rules(cluster_id);
+        let mut retries_used: u8 = 0;
+        let mut target = first.target;
+        let mut route_cookie = first.route_cookie;
+        let mut lease = first.lease;
+
+        loop {
+            let budget = attempt_budget(&policy, remaining_budget(deadline));
+            if budget.is_zero() {
+                let resp = self.cache_get_failure_response(
+                    cluster_id,
+                    path_and_query,
+                    &target.peer_key,
+                    UpstreamAttemptClass::TimedOut,
+                );
+                return Some((resp, route_cookie));
+            }
+            let attempt = attempt_get_streaming_with_proto(
+                &target,
+                path_and_query,
+                x_forwarded_for,
+                None,
+                &self.metrics,
+                request_headers,
+                budget,
+            )
+            .await;
+            let retry_class = match attempt {
+                Ok(mut resp) => {
+                    let status = resp.status().as_u16();
+                    let class = RetryClass::Status(status);
+                    let retryable = matches!(status, 502..=504)
+                        && may_retry(
+                            &policy,
+                            ProxyMethod::Get,
+                            class,
+                            retries_used,
+                            remaining_budget(deadline),
+                        );
+                    if !retryable {
+                        // Final response: rewrite Location only here, never on
+                        // a discarded retry attempt.
+                        if let Some(rules) = &location_rewrites {
+                            rewrite_location_header_map(
+                                resp.headers_mut(),
+                                rules,
+                                &redirect_vars(request_headers),
+                            );
+                        }
+                        if let Some(lease) = lease {
+                            resp = resp.map(|b| GuardedBody::new(b, lease).boxed());
+                        }
+                        return Some((resp, route_cookie));
+                    }
+                    class
+                }
+                Err(UpstreamAttemptClass::ConnectFailed) => RetryClass::Connect,
+                Err(UpstreamAttemptClass::TimedOut) => RetryClass::Timeout,
+                Err(UpstreamAttemptClass::UnretryableError) => {
+                    let resp = self.cache_get_failure_response(
+                        cluster_id,
+                        path_and_query,
+                        &target.peer_key,
+                        UpstreamAttemptClass::UnretryableError,
+                    );
+                    return Some((resp, route_cookie));
+                }
+            };
+            if !may_retry(
+                &policy,
+                ProxyMethod::Get,
+                retry_class,
+                retries_used,
+                remaining_budget(deadline),
+            ) {
+                let transport = match retry_class {
+                    RetryClass::Connect => UpstreamAttemptClass::ConnectFailed,
+                    RetryClass::Timeout => UpstreamAttemptClass::TimedOut,
+                    RetryClass::Status(_) => UpstreamAttemptClass::UnretryableError,
+                };
+                let resp = self.cache_get_failure_response(
+                    cluster_id,
+                    path_and_query,
+                    &target.peer_key,
+                    transport,
+                );
+                return Some((resp, route_cookie));
+            }
+            let failed_peer = target.peer_key.clone();
+            let next = match self.resolve_excluding(cluster_id, Some(failed_peer.as_str()), &ctx) {
+                Resolve::Selected(s) => s,
+                Resolve::NoEligible | Resolve::Missing => {
+                    let transport = match retry_class {
+                        RetryClass::Connect => UpstreamAttemptClass::ConnectFailed,
+                        RetryClass::Timeout => UpstreamAttemptClass::TimedOut,
+                        RetryClass::Status(_) => UpstreamAttemptClass::UnretryableError,
+                    };
+                    let resp = self.cache_get_failure_response(
+                        cluster_id,
+                        path_and_query,
+                        &failed_peer,
+                        transport,
+                    );
+                    return Some((resp, route_cookie));
+                }
+            };
+            let delay = retry_backoff(&policy, retries_used, remaining_budget(deadline));
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            target = next.target;
+            route_cookie = next.route_cookie;
+            lease = next.lease;
+            if retry_class == RetryClass::Connect {
+                note_connect_retry(&self.metrics);
+            }
+            retries_used = retries_used.saturating_add(1);
+            warn!(
+                retries_used,
+                class = retry_class.label(),
+                peer = %failed_peer,
+                "fix11 cache GET retry"
             );
         }
-        if let Some(lease) = sel.lease {
-            resp = resp.map(|b| GuardedBody::new(b, lease).boxed());
-        }
-        Some((resp, sel.route_cookie))
     }
 }
 
@@ -1697,161 +1904,152 @@ impl ProxyRuntime {
         request_headers: &[(String, String)],
         ctx: &AffinityCtx<'_>,
     ) -> hyper::Response<http_body_util::combinators::BoxBody<bytes::Bytes, hyper::Error>> {
-        // Cap021: wire GET shares connect-only retry + peer exclusion + deadline with dispatch.
+        // FIX-11: same bounded retry/failover policy as the dispatch path.
+        let policy = target.retry;
         let total = target.timeout;
-        let deadline = shared_deadline(total);
-        let max_retries = target.max_connect_retries;
-        let mut retries_used = 0u8;
+        let wall = if policy.budget.is_zero() {
+            total
+        } else {
+            total.min(policy.budget)
+        };
+        let deadline = shared_deadline(wall);
         let location_rewrites = self.location_rewrite_rules(cluster_id);
+        let mut retries_used = 0u8;
+        let mut current = target.clone();
+        let mut route_cookie: Option<String> = None;
 
-        // Happy path: borrow `target` — no UpstreamTarget/HeaderValue clone until a connect retry.
-        let budget = remaining_budget(deadline);
-        match attempt_forward_empty_body_with_headers(
-            target,
-            path_and_query,
-            Method::GET,
-            x_forwarded_for,
-            None,
-            request_headers,
-            &self.metrics,
-            budget,
-        )
-        .await
-        {
-            Ok(mut resp) => {
-                if let Some(rules) = &location_rewrites {
-                    rewrite_location_header_map(
-                        resp.headers_mut(),
-                        rules,
-                        &redirect_vars(ctx.headers),
-                    );
-                }
-                resp
+        loop {
+            let budget = attempt_budget(&policy, remaining_budget(deadline));
+            if budget.is_zero() {
+                let ctx = RtFailCtx {
+                    cluster_id,
+                    path: path_and_query,
+                    peer: Some(current.peer_key.as_str()),
+                    host: None,
+                    detail: None,
+                };
+                return response_for_attempt_class_ctx(
+                    UpstreamAttemptClass::TimedOut,
+                    &self.metrics,
+                    Some(&ctx),
+                );
             }
-            Err(class) => {
-                let remain = remaining_budget(deadline);
-                if !may_retry_connect(max_retries, retries_used, class, remain) {
+            let attempt = attempt_forward_empty_body_with_headers(
+                &current,
+                path_and_query,
+                Method::GET,
+                x_forwarded_for,
+                None,
+                request_headers,
+                &self.metrics,
+                budget,
+            )
+            .await;
+            let class = match attempt {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if !(matches!(status, 502..=504)
+                        && may_retry(
+                            &policy,
+                            ProxyMethod::Get,
+                            RetryClass::Status(status),
+                            retries_used,
+                            remaining_budget(deadline),
+                        ))
+                    {
+                        let mut resp = resp;
+                        if status < 500 {
+                            if let Some(cookie) = route_cookie.take() {
+                                if let Ok(v) = HeaderValue::from_str(&cookie) {
+                                    resp.headers_mut().append(hyper::header::SET_COOKIE, v);
+                                }
+                            }
+                        }
+                        if let Some(rules) = &location_rewrites {
+                            rewrite_location_header_map(
+                                resp.headers_mut(),
+                                rules,
+                                &redirect_vars(ctx.headers),
+                            );
+                        }
+                        return resp;
+                    }
+                    RetryClass::Status(status)
+                }
+                Err(UpstreamAttemptClass::ConnectFailed) => RetryClass::Connect,
+                Err(UpstreamAttemptClass::TimedOut) => RetryClass::Timeout,
+                Err(UpstreamAttemptClass::UnretryableError) => {
                     let ctx = RtFailCtx {
                         cluster_id,
                         path: path_and_query,
-                        peer: Some(target.peer_key.as_str()),
+                        peer: Some(current.peer_key.as_str()),
                         host: None,
                         detail: None,
                     };
-                    return response_for_attempt_class_ctx(class, &self.metrics, Some(&ctx));
-                }
-                let failed_peer = target.peer_key.clone();
-                let sel = match self.resolve_excluding(cluster_id, Some(failed_peer.as_str()), ctx)
-                {
-                    Resolve::Selected(s) => s,
-                    Resolve::NoEligible | Resolve::Missing => {
-                        let ctx = RtFailCtx {
-                            cluster_id,
-                            path: path_and_query,
-                            peer: Some(failed_peer.as_str()),
-                            host: None,
-                            detail: None,
-                        };
-                        return response_for_attempt_class_ctx(class, &self.metrics, Some(&ctx));
-                    }
-                };
-                let mut current = sel.target;
-                let mut route_cookie = sel.route_cookie;
-                let mut _retry_lease = sel.lease;
-                note_connect_retry(&self.metrics);
-                retries_used = retries_used.saturating_add(1);
-                warn!(
-                    retries_used,
-                    peer = %failed_peer,
-                    "cap021 connect-only retry"
-                );
-
-                loop {
-                    let budget = remaining_budget(deadline);
-                    match attempt_forward_empty_body_with_headers(
-                        &current,
-                        path_and_query,
-                        Method::GET,
-                        x_forwarded_for,
-                        None,
-                        request_headers,
+                    return response_for_attempt_class_ctx(
+                        UpstreamAttemptClass::UnretryableError,
                         &self.metrics,
-                        budget,
-                    )
-                    .await
-                    {
-                        Ok(mut resp) => {
-                            // NG-07: retry mints the new endpoint's token only
-                            // on a successful upstream response.
-                            if resp.status().as_u16() < 500 {
-                                if let Some(cookie) = route_cookie.take() {
-                                    if let Ok(v) = HeaderValue::from_str(&cookie) {
-                                        resp.headers_mut().append(hyper::header::SET_COOKIE, v);
-                                    }
-                                }
-                            }
-                            if let Some(rules) = &location_rewrites {
-                                rewrite_location_header_map(
-                                    resp.headers_mut(),
-                                    rules,
-                                    &redirect_vars(ctx.headers),
-                                );
-                            }
-                            return resp;
-                        }
-                        Err(class) => {
-                            let remain = remaining_budget(deadline);
-                            if may_retry_connect(max_retries, retries_used, class, remain) {
-                                let failed_peer = current.peer_key.clone();
-                                let sel = match self.resolve_excluding(
-                                    cluster_id,
-                                    Some(failed_peer.as_str()),
-                                    ctx,
-                                ) {
-                                    Resolve::Selected(s) => s,
-                                    Resolve::NoEligible | Resolve::Missing => {
-                                        let ctx = RtFailCtx {
-                                            cluster_id,
-                                            path: path_and_query,
-                                            peer: Some(failed_peer.as_str()),
-                                            host: None,
-                                            detail: None,
-                                        };
-                                        return response_for_attempt_class_ctx(
-                                            class,
-                                            &self.metrics,
-                                            Some(&ctx),
-                                        );
-                                    }
-                                };
-                                current = sel.target;
-                                route_cookie = sel.route_cookie;
-                                _retry_lease = sel.lease;
-                                note_connect_retry(&self.metrics);
-                                retries_used = retries_used.saturating_add(1);
-                                warn!(
-                                    retries_used,
-                                    peer = %failed_peer,
-                                    "cap021 connect-only retry"
-                                );
-                                continue;
-                            }
-                            let ctx = RtFailCtx {
-                                cluster_id,
-                                path: path_and_query,
-                                peer: Some(current.peer_key.as_str()),
-                                host: None,
-                                detail: None,
-                            };
-                            return response_for_attempt_class_ctx(
-                                class,
-                                &self.metrics,
-                                Some(&ctx),
-                            );
-                        }
-                    }
+                        Some(&ctx),
+                    );
                 }
+            };
+            if !may_retry(
+                &policy,
+                ProxyMethod::Get,
+                class,
+                retries_used,
+                remaining_budget(deadline),
+            ) {
+                let transport = match class {
+                    RetryClass::Connect => UpstreamAttemptClass::ConnectFailed,
+                    RetryClass::Timeout => UpstreamAttemptClass::TimedOut,
+                    RetryClass::Status(_) => UpstreamAttemptClass::UnretryableError,
+                };
+                let ctx = RtFailCtx {
+                    cluster_id,
+                    path: path_and_query,
+                    peer: Some(current.peer_key.as_str()),
+                    host: None,
+                    detail: None,
+                };
+                return response_for_attempt_class_ctx(transport, &self.metrics, Some(&ctx));
             }
+            let failed_peer = current.peer_key.clone();
+            let sel = match self.resolve_excluding(cluster_id, Some(failed_peer.as_str()), ctx) {
+                Resolve::Selected(s) => s,
+                Resolve::NoEligible | Resolve::Missing => {
+                    let transport = match class {
+                        RetryClass::Connect => UpstreamAttemptClass::ConnectFailed,
+                        RetryClass::Timeout => UpstreamAttemptClass::TimedOut,
+                        RetryClass::Status(_) => UpstreamAttemptClass::UnretryableError,
+                    };
+                    let ctx = RtFailCtx {
+                        cluster_id,
+                        path: path_and_query,
+                        peer: Some(failed_peer.as_str()),
+                        host: None,
+                        detail: None,
+                    };
+                    return response_for_attempt_class_ctx(transport, &self.metrics, Some(&ctx));
+                }
+            };
+            let delay = retry_backoff(&policy, retries_used, remaining_budget(deadline));
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            current = sel.target;
+            route_cookie = sel.route_cookie;
+            let _retry_lease = sel.lease;
+            if class == RetryClass::Connect {
+                note_connect_retry(&self.metrics);
+            }
+            retries_used = retries_used.saturating_add(1);
+            warn!(
+                retries_used,
+                class = class.label(),
+                peer = %failed_peer,
+                "fix11 wire GET retry"
+            );
         }
     }
 }

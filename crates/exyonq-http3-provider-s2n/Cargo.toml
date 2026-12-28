@@ -12,8 +12,24 @@ exyonq-http3-provider-api = { path = "../exyonq-http3-provider-api" }
 exyonq-module-api = { path = "../../module-api" }
 h3 = "0.0.8"
 http.workspace = true
-s2n-quic = { version = "1.89.0", features = ["provider-tls-s2n"] }
+s2n-quic = { version = "1.93.0", features = ["provider-tls-s2n", "provider-tls-rustls"] }
+# #132: rustls TLS provider for s2n-quic when tls.groups is set (s2n-tls has no
+# ordered group API). Versions match the lock's s2n-quic 1.93 line.
+s2n-quic-rustls = "=0.93.0"
+s2n-quic-core = "=0.93.0"
+s2n-codec = "=0.93.0"
+arc-swap = "1"
+rustls.workspace = true
+rustls-openssl = { workspace = true, optional = true }
+# #132: direct pin (same version as the lock) to set the TLS security policy and
+# a ClientHello callback. Feature unification keeps a single s2n-tls instance;
+# no new crate or lock change.
+s2n-tls = "=0.3.45"
 # crates.io `s2n-quic-h3` is fully yanked; tachyon-quic is the maintained h3↔s2n-quic binding.
 tachyon-quic = "0.3"
 tokio.workspace = true
 tracing.workspace = true
+
+[features]
+default = []
+tls-openssl = ["dep:rustls-openssl"]

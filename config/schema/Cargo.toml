@@ -8,3 +8,15 @@ license.workspace = true
 [dependencies]
 exyonq-config-ir = { path = "../ir" }
 serde_json.workspace = true
+
+[dev-dependencies]
+# FIX-08: the schema/IR alignment tests need a real JSON Schema validator for
+# the draft the exported schema declares (2020-12). `jsonschema` is MIT,
+# actively maintained (Stranger6667/jsonschema, MSRV 1.85 < pinned 1.99.1) and
+# is a dev-dependency only, so it adds nothing to shipped artifacts. Default
+# features stay off: the tests never resolve external or network references,
+# which keeps reqwest/rustls out of the test graph.
+jsonschema = { version = "0.49.9", default-features = false }
+# The same TOML document is converted to JSON for the schema validator and fed
+# unchanged to `AppConfig::parse_str`, so both see one source document.
+toml.workspace = true

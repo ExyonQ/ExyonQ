@@ -848,6 +848,7 @@ fn compile_proxy_compiled_slots(
             target: target_uri,
             timeout: Duration::from_millis(upstream.timeout_ms),
             max_connect_retries: upstream.max_connect_retries,
+            retry: compile_proxy_retry_policy(upstream),
             single_endpoint_executable: matches!(
                 endpoint_execution,
                 EndpointExecutionStatus::SingleEndpointReady
@@ -887,6 +888,45 @@ fn compile_proxy_compiled_slots(
         });
     }
     Ok(slots.into_boxed_slice())
+}
+
+/// FIX-11: validate/compile the IR retry table into the neutral slot policy.
+///
+/// The IR already rejected out-of-range values at load; this only materializes
+/// the effective policy (Cap021 default when the table is absent) and clamps the
+/// retry budget to the upstream wall timeout.
+fn compile_proxy_retry_policy(
+    upstream: &exyonq_config_ir::UpstreamConfig,
+) -> exyonq_module_api::proxy_dispatch::ProxyRetryPolicy {
+    use exyonq_module_api::proxy_dispatch::ProxyRetryPolicy;
+    use std::time::Duration;
+    let timeout = Duration::from_millis(upstream.timeout_ms);
+    let retry = &upstream.retry;
+    if retry.is_default() {
+        let mut policy = ProxyRetryPolicy::cap021_default(timeout);
+        policy.max_attempts = retry.effective_max_attempts(upstream.max_connect_retries);
+        return policy;
+    }
+    let budget_ms = retry
+        .budget_ms
+        .unwrap_or(upstream.timeout_ms)
+        .min(upstream.timeout_ms);
+    ProxyRetryPolicy {
+        max_attempts: retry.effective_max_attempts(upstream.max_connect_retries),
+        retry_connect: retry.on_connect.unwrap_or(true),
+        retry_timeout: retry.on_timeout.unwrap_or(false),
+        retry_status_502: retry.on_status.contains(&502),
+        retry_status_503: retry.on_status.contains(&503),
+        retry_status_504: retry.on_status.contains(&504),
+        backoff: Duration::from_millis(retry.backoff_ms.unwrap_or(0)),
+        budget: Duration::from_millis(budget_ms),
+        attempt_timeout: Duration::from_millis(
+            retry
+                .attempt_timeout_ms
+                .unwrap_or(upstream.timeout_ms)
+                .min(upstream.timeout_ms),
+        ),
+    }
 }
 
 /// NG-07: config-IR policy → module-api policy (crates cannot share the enum).
@@ -1025,6 +1065,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -1069,6 +1110,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,

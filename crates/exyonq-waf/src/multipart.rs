@@ -76,9 +76,201 @@ pub(crate) fn file_parts(content_type: &str, body: &[u8]) -> Option<Vec<FilePart
     Some(parts)
 }
 
-/// Every raw header line of every multipart part, in order. CRS exposes these
-/// as `MULTIPART_PART_HEADERS` (922140/922150/922110).
-pub(crate) fn part_header_lines(content_type: &str, body: &[u8]) -> Vec<String> {
+/// Text view of a multipart body for signature rules: part headers
+/// (`Content-Disposition` names/filenames, content types) plus the payload of
+/// non-file fields. Payload bytes of file parts are deliberately omitted:
+/// compressed PNG/JPEG data is not a command line, and scanning it produced
+/// false positives (EXY-CMD-1001 on a real WordPress media upload).
+///
+/// Returns `None` when the content type is not multipart or the boundary is
+/// missing/malformed. The returned view is bounded by the caller's body limit.
+pub(crate) fn text_fields(content_type: &str, body: &[u8]) -> Option<Vec<u8>> {
+    let lower = content_type.to_ascii_lowercase();
+    if !lower.starts_with("multipart/form-data") {
+        return None;
+    }
+    let boundary = boundary_of(content_type)?;
+    let delimiter = format!("--{boundary}").into_bytes();
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(pos) = find(rest, &delimiter) {
+        rest = &rest[pos + delimiter.len()..];
+        if rest.starts_with(b"--") {
+            break;
+        }
+        rest = rest.strip_prefix(b"\r\n").unwrap_or(rest);
+        let Some(head_end) = find(rest, b"\r\n\r\n") else {
+            break;
+        };
+        if head_end > MAX_PART_HEADER_BYTES {
+            break;
+        }
+        let head = &rest[..head_end];
+        let header_text = String::from_utf8_lossy(head);
+        let lower_header = header_text.to_ascii_lowercase();
+        let is_file = lower_header.split(';').any(|param| {
+            param
+                .trim()
+                .strip_prefix("filename")
+                .map(|rest| {
+                    let rest = rest.trim_start();
+                    rest.starts_with('=') || rest.starts_with("*=")
+                })
+                .unwrap_or(false)
+        });
+        out.extend_from_slice(header_text.as_bytes());
+        out.push(b'\n');
+        let payload = &rest[head_end + 4..];
+        let next = find(payload, &delimiter).unwrap_or(payload.len());
+        let size = next.saturating_sub(2);
+        if !is_file {
+            out.extend_from_slice(&payload[..size.min(payload.len())]);
+            out.push(b'\n');
+        }
+        rest = &payload[next..];
+    }
+    Some(out)
+}
+
+/// One raw multipart part header line and the field name (`name=` in its
+/// `Content-Disposition`) it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartHeader {
+    pub field: String,
+    pub line: String,
+}
+
+/// Split a Content-Disposition value on semicolons outside quoted strings.
+/// A quoted `filename` may legitimately contain `;` (e.g. `evil;cat ...`);
+/// splitting it naively truncates the FILES value and hides CRS 920120.
+fn split_header_params(value: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, ch) in value.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ';' if !quoted => {
+                out.push(&value[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&value[start..]);
+    out
+}
+
+fn unquote_param(raw: &str) -> String {
+    let raw = raw.trim();
+    let Some(inner) = raw
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return raw.to_string();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn part_field_name(head: &str) -> String {
+    for line in head.split("\r\n") {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("content-disposition") {
+            continue;
+        }
+        for param in split_header_params(value).into_iter().skip(1) {
+            let Some((key, raw)) = param.split_once('=') else {
+                continue;
+            };
+            if key.trim().eq_ignore_ascii_case("name") {
+                return unquote_param(raw);
+            }
+        }
+    }
+    String::new()
+}
+
+/// Non-file multipart fields as `(name, value)` pairs, the way ModSecurity
+/// exposes them in `ARGS` / `ARGS_NAMES`. File payloads are never included.
+pub(crate) fn text_field_parts(content_type: &str, body: &[u8]) -> Vec<(String, String)> {
+    let lower = content_type.to_ascii_lowercase();
+    if !lower.starts_with("multipart/form-data") {
+        return Vec::new();
+    }
+    let Some(boundary) = boundary_of(content_type) else {
+        return Vec::new();
+    };
+    let delimiter = format!("--{boundary}").into_bytes();
+    let mut fields = Vec::new();
+    let mut rest = body;
+    while let Some(pos) = find(rest, &delimiter) {
+        rest = &rest[pos + delimiter.len()..];
+        if rest.starts_with(b"--") {
+            break;
+        }
+        rest = rest.strip_prefix(b"\r\n").unwrap_or(rest);
+        let Some(head_end) = find(rest, b"\r\n\r\n") else {
+            break;
+        };
+        if head_end > MAX_PART_HEADER_BYTES {
+            break;
+        }
+        let head = String::from_utf8_lossy(&rest[..head_end]);
+        let payload = &rest[head_end + 4..];
+        let next = find(payload, &delimiter).unwrap_or(payload.len());
+        let size = next.saturating_sub(2);
+        let is_file = head.to_ascii_lowercase().split(';').any(|param| {
+            let param = param.trim();
+            param
+                .strip_prefix("filename")
+                .map(|rest| {
+                    let rest = rest.trim_start();
+                    rest.starts_with('=') || rest.starts_with("*=")
+                })
+                .unwrap_or(false)
+        });
+        if !is_file {
+            let field = part_field_name(&head);
+            if !field.is_empty() {
+                fields.push((
+                    field,
+                    String::from_utf8_lossy(&payload[..size.min(payload.len())]).to_string(),
+                ));
+                if fields.len() >= MAX_PARTS {
+                    break;
+                }
+            }
+        }
+        rest = &payload[next..];
+    }
+    fields
+}
+
+/// Every raw header line of every multipart part, in order, tagged with the
+/// part field name. CRS exposes the lines as `MULTIPART_PART_HEADERS`
+/// (922140/922150/922110) and counts a named part's headers for
+/// `&MULTIPART_PART_HEADERS:<name>` (922100).
+pub(crate) fn part_header_entries(content_type: &str, body: &[u8]) -> Vec<PartHeader> {
     let lower = content_type.to_ascii_lowercase();
     if !lower.starts_with("multipart/form-data") {
         return Vec::new();
@@ -102,10 +294,15 @@ pub(crate) fn part_header_lines(content_type: &str, body: &[u8]) -> Vec<String> 
             break;
         }
         let head = &rest[..head_end];
-        for line in String::from_utf8_lossy(head).split("\r\n") {
+        let head_text = String::from_utf8_lossy(head);
+        let field = part_field_name(&head_text);
+        for line in head_text.split("\r\n") {
             let line = line.trim_end_matches('\r');
             if !line.is_empty() {
-                headers.push(line.to_string());
+                headers.push(PartHeader {
+                    field: field.clone(),
+                    line: line.to_string(),
+                });
                 if headers.len() >= MAX_PARTS * 8 {
                     return headers;
                 }
@@ -190,15 +387,15 @@ fn parse_part_header(head: &[u8], size: usize) -> Option<FilePart> {
         if !name.trim().eq_ignore_ascii_case("content-disposition") {
             continue;
         }
-        for param in value.split(';').skip(1) {
+        for param in split_header_params(value).into_iter().skip(1) {
             let Some((key, raw)) = param.split_once('=') else {
                 continue;
             };
             let key = key.trim().to_ascii_lowercase();
-            let raw = raw.trim().trim_matches('"');
+            let raw = unquote_param(raw);
             match key.as_str() {
-                "name" => field = Some(raw.to_string()),
-                "filename" => filename = Some(raw.to_string()),
+                "name" => field = Some(raw),
+                "filename" => filename = Some(raw),
                 _ => {}
             }
         }
@@ -255,6 +452,51 @@ mod tests {
         }
         out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
         out
+    }
+
+    #[test]
+    fn quoted_filename_with_semicolon_is_preserved_for_files_target() {
+        let raw = body(
+            "XyZ",
+            &[("upload", Some("evil;cat /etc/passwd.png"), b"\x89PNG")],
+        );
+        let parts = file_parts("multipart/form-data; boundary=XyZ", &raw).expect("multipart");
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].field, "upload");
+        assert_eq!(parts[0].filename, "evil;cat /etc/passwd.png");
+        assert_eq!(
+            part_header_entries("multipart/form-data; boundary=XyZ", &raw)[0].field,
+            "upload"
+        );
+    }
+
+    #[test]
+    fn text_fields_include_names_and_values_but_not_file_payloads() {
+        let raw = body(
+            "XyZ",
+            &[
+                ("note", None, b"hello"),
+                ("upload", Some("shell.png"), b"\x89PNG;cat /etc/passwd"),
+            ],
+        );
+        let view = text_fields("multipart/form-data; boundary=XyZ", &raw).expect("multipart");
+        let text = String::from_utf8_lossy(&view);
+        assert!(text.contains("note"), "field name missing: {text:?}");
+        assert!(text.contains("hello"), "text field value missing: {text:?}");
+        assert!(text.contains("shell.png"), "filename missing: {text:?}");
+        assert!(
+            !text.contains(";cat"),
+            "file payload leaked into the signature view: {text:?}"
+        );
+    }
+
+    #[test]
+    fn text_fields_skip_file_payload_with_rfc5987_filename() {
+        let raw = b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename*=UTF-8''x.png\r\nContent-Type: image/png\r\n\r\n;cat /etc/passwd\r\n--B--\r\n";
+        let view = text_fields("multipart/form-data; boundary=B", raw).expect("multipart");
+        let text = String::from_utf8_lossy(&view);
+        assert!(!text.contains(";cat"), "file payload leaked: {text:?}");
+        assert!(text.contains("x.png"), "filename missing: {text:?}");
     }
 
     #[test]

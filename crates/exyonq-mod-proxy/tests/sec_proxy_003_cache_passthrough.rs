@@ -155,6 +155,9 @@ async fn serve_load(
         1,
         &Method::GET,
         &pol,
+        0,
+        std::sync::Arc::from([]),
+        None,
         || async move { load },
     )
     .await
@@ -233,6 +236,9 @@ async fn body_under_max_materializes_and_inserts() {
         1,
         &Method::GET,
         &pol,
+        0,
+        std::sync::Arc::from([]),
+        None,
         || async move { load },
     )
     .await;
@@ -268,6 +274,9 @@ async fn body_exactly_max_materializes_and_inserts() {
         1,
         &Method::GET,
         &pol,
+        0,
+        std::sync::Arc::from([]),
+        None,
         || async move { load },
     )
     .await;
@@ -307,6 +316,9 @@ async fn body_max_plus_one_exact_eof_materializes_without_insert() {
         1,
         &Method::GET,
         &pol,
+        0,
+        std::sync::Arc::from([]),
+        None,
         || async move { load },
     )
     .await;
@@ -341,6 +353,9 @@ async fn body_beyond_cap_passthrough_streams_without_insert() {
         1,
         &Method::GET,
         &pol,
+        0,
+        std::sync::Arc::from([]),
+        None,
         || async move { load },
     )
     .await;
@@ -511,6 +526,9 @@ async fn sse_passthrough_streams_without_insert() {
         1,
         &Method::GET,
         &pol,
+        0,
+        std::sync::Arc::from([]),
+        None,
         || async move { load },
     )
     .await;
@@ -549,6 +567,9 @@ async fn non_cacheable_auth_materialized_no_insert() {
         1,
         &Method::GET,
         &pol,
+        0,
+        std::sync::Arc::from([]),
+        None,
         || async move { load },
     )
     .await;
@@ -607,6 +628,9 @@ async fn cache_hit_still_serves_buffered_entry() {
         1,
         &Method::GET,
         &pol,
+        0,
+        std::sync::Arc::from([]),
+        None,
         || async move { load },
     )
     .await;
@@ -620,6 +644,9 @@ async fn cache_hit_still_serves_buffered_entry() {
         1,
         &Method::GET,
         &pol,
+        0,
+        std::sync::Arc::from([]),
+        None,
         || async {
             panic!("load must not run on cache hit");
         },

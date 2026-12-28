@@ -2,8 +2,8 @@
 # Run the ExyonQ fuzz targets. Requires cargo-fuzz and a nightly toolchain.
 #
 #   bash scripts/security-fuzz.sh --ci
-#       Quick gate used by Security Nightly: the five parser targets, 10 000
-#       runs each.
+#       Quick gate used by Security Nightly: six targets (five parser targets
+#       plus waf_eval), 10 000 runs each.
 #
 #   bash scripts/security-fuzz.sh --mode main [--out DIR] [--budget SECONDS]
 #       The full matrix: every fuzz target declared as [[bin]] in
@@ -16,7 +16,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 FUZZ_DIR="$ROOT/fuzz"
-CI_TARGETS=(header_end static_request_line config_parse path_resolve fcgi_record)
+CI_TARGETS=(header_end static_request_line config_parse path_resolve fcgi_record waf_eval)
 
 MODE=ci
 OUT=""

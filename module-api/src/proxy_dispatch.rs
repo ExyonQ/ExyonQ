@@ -121,6 +121,55 @@ pub enum ProxySelectionPolicy {
     HeaderAffinity,
 }
 
+/// FIX-11: bounded upstream retry/failover policy (neutral; config IR compiles it).
+///
+/// Connect-class retries are safe for every method because a failed dial proves
+/// no request bytes were sent. Timeout/5xx retries run only for idempotent
+/// methods and only while the attempt/budget caps allow another peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProxyRetryPolicy {
+    /// Total attempts including the first (1..=4).
+    pub max_attempts: u8,
+    pub retry_connect: bool,
+    pub retry_timeout: bool,
+    pub retry_status_502: bool,
+    pub retry_status_503: bool,
+    pub retry_status_504: bool,
+    /// Fixed backoff before a retry (expanded exponentially per attempt).
+    pub backoff: Duration,
+    /// Retry wall budget; the caller also bounds it by the upstream `timeout`.
+    pub budget: Duration,
+    /// Per-attempt deadline (<= `budget`). A timeout must leave budget for a
+    /// retry, so this is normally below the total wall timeout.
+    pub attempt_timeout: Duration,
+}
+
+impl ProxyRetryPolicy {
+    /// Cap021-compatible default: one connect retry, no timeout/5xx retry.
+    pub fn cap021_default(timeout: Duration) -> Self {
+        Self {
+            max_attempts: 2,
+            retry_connect: true,
+            retry_timeout: false,
+            retry_status_502: false,
+            retry_status_503: false,
+            retry_status_504: false,
+            backoff: Duration::ZERO,
+            budget: timeout,
+            attempt_timeout: timeout,
+        }
+    }
+
+    pub fn retries_status(&self, status: u16) -> bool {
+        match status {
+            502 => self.retry_status_502,
+            503 => self.retry_status_503,
+            504 => self.retry_status_504,
+            _ => false,
+        }
+    }
+}
+
 /// Compiled proxy cluster metadata in snapshot (slot-only in core after KD3.6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProxyCompiledSlot {
@@ -132,7 +181,10 @@ pub struct ProxyCompiledSlot {
     pub target: String,
     pub timeout: Duration,
     /// Cap021: max connect-only retries (0..=1 in v1). Bound per generation.
+    /// Kept for compatibility; [`Self::retry`] is the effective policy.
     pub max_connect_retries: u8,
+    /// FIX-11: effective retry/failover policy for this cluster.
+    pub retry: ProxyRetryPolicy,
     /// True when exactly one eligible endpoint is productively executable.
     pub single_endpoint_executable: bool,
     /// True when N≥2 endpoints are retained and productive WRR selection is authorized (P2B).
@@ -175,6 +227,7 @@ impl ProxyCompiledSlot {
             target: target.clone(),
             timeout,
             max_connect_retries: 1,
+            retry: ProxyRetryPolicy::cap021_default(timeout),
             single_endpoint_executable: true,
             multi_endpoint_executable: false,
             endpoint_count: 1,

@@ -15,3 +15,5 @@
 # header), every block either validates or is a bare-key fragment the gate
 # reports as SKIP.
 docs/architecture/092-wasm-plugin-api-v1.md#1 plugin manifest (plugin.toml), not an ExyonQ config surface: it is validated by verify_artifact, not by `exyonq validate`
+docs/architecture/092-wasm-plugin-api-v1.md#2 plugin manifest (plugin.toml), validated by verify_artifact, not by `exyonq validate`
+docs/architecture/096-waf-allow-precedence.md#1 WAF ruleset fragment; country targets require a configured MMDB, which the prose states

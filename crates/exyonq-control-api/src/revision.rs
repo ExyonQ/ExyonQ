@@ -13,10 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-use crate::error::CtrlError;
 use serde::{Deserialize, Serialize};
-use std::ffi::OsString;
-use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RevisionState {
@@ -24,80 +21,164 @@ pub struct RevisionState {
 }
 
 impl RevisionState {
+    /// Strong validator for the configuration-revision resource. It is not
+    /// attached to the permission-filtered `/config` representation, whose
+    /// bytes differ per token; that representation carries its own strong
+    /// content hash.
     pub fn etag(self) -> String {
-        format!("W/\"rev-{}\"", self.revision)
+        format!("\"rev-{}\"", self.revision)
     }
 }
 
-pub fn state_path(config_path: &Path) -> PathBuf {
-    let mut name: OsString = config_path.as_os_str().to_owned();
-    name.push(".control-api-state.json");
-    PathBuf::from(name)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IfMatchOutcome {
+    /// A strong member matched the current revision.
+    StrongMatch,
+    /// The HTTP condition is true via `*` (the target representation exists),
+    /// but no explicit revision was supplied.
+    Wildcard,
+    /// No strong member matched (weak-only, stale or empty after weak members).
+    NoMatch,
+    Missing,
+    /// Invalid syntax, including `*` mixed with entity-tags.
+    Malformed,
 }
 
-pub fn load(config_path: &Path) -> Result<RevisionState, CtrlError> {
-    let path = state_path(config_path);
-    match std::fs::read(&path) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(RevisionState { revision: 0 }),
-        Err(err) => Err(err.into()),
+/// Evaluate If-Match with RFC 9110 strong comparison. Weak members are ignored
+/// for matching but do not invalidate a strong member that matches. `*` is a
+/// syntactically valid wildcard and is kept distinct from a strong match so
+/// the caller can apply its additional explicit-revision policy without
+/// pretending the HTTP comparison was false.
+pub fn evaluate_if_match(value: Option<&str>, current: RevisionState) -> IfMatchOutcome {
+    let Some(raw) = value else {
+        return IfMatchOutcome::Missing;
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return IfMatchOutcome::Malformed;
     }
+    if raw == "*" {
+        return IfMatchOutcome::Wildcard;
+    }
+    let mut strong_members = 0usize;
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() || part == "*" {
+            return IfMatchOutcome::Malformed;
+        }
+        if let Some(tag) = part.strip_prefix("W/") {
+            if strong_tag_value(tag).is_none() {
+                return IfMatchOutcome::Malformed;
+            }
+            continue;
+        }
+        let Some(rev) = strong_tag_value(part) else {
+            return IfMatchOutcome::Malformed;
+        };
+        strong_members += 1;
+        if rev == current.revision {
+            return IfMatchOutcome::StrongMatch;
+        }
+    }
+    let _ = strong_members;
+    IfMatchOutcome::NoMatch
 }
 
-pub fn persist(config_path: &Path, state: RevisionState) -> Result<(), CtrlError> {
-    let path = state_path(config_path);
-    let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec_pretty(&state)?;
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(tmp, path)?;
-    Ok(())
-}
-
-pub fn bump(config_path: &Path) -> Result<RevisionState, CtrlError> {
-    let mut state = load(config_path)?;
-    state.revision = state.revision.saturating_add(1);
-    persist(config_path, state)?;
-    Ok(state)
-}
-
-pub fn parse_etag(value: &str) -> Option<u64> {
-    let inner = value.strip_prefix("W/\"rev-")?.strip_suffix('"')?;
+fn strong_tag_value(tag: &str) -> Option<u64> {
+    let inner = tag.strip_prefix("\"rev-")?.strip_suffix('"')?;
     inner.parse::<u64>().ok()
 }
 
+/// Backwards-compatible boolean helper. It deliberately treats `*` as false
+/// because callers that use it require an explicit revision; HTTP-level
+/// callers should use [`evaluate_if_match`] to return 428 rather than 412.
 pub fn matches_current(if_match: Option<&str>, current: RevisionState, required: bool) -> bool {
-    match if_match {
-        None => !required,
-        // Present but unparsable/stale → precondition failed (never treat as absent).
-        Some(raw) => parse_etag(raw).is_some_and(|rev| rev == current.revision),
-    }
+    check_if_match(if_match, current, required).is_ok()
 }
 
+/// Map the HTTP comparison to the API error contract. A wildcard satisfies the
+/// HTTP condition but this write policy additionally requires an explicit
+/// revision, so it is 428 Precondition Required, not 412. Missing/stale/weak
+/// tags are 412; malformed syntax is 400.
+pub fn check_if_match(
+    if_match: Option<&str>,
+    current: RevisionState,
+    required: bool,
+) -> Result<(), crate::error::CtrlError> {
+    match evaluate_if_match(if_match, current) {
+        IfMatchOutcome::StrongMatch => Ok(()),
+        IfMatchOutcome::Missing if !required => Ok(()),
+        IfMatchOutcome::Wildcard => Err(crate::error::CtrlError::PreconditionRequired),
+        IfMatchOutcome::Malformed => Err(crate::error::CtrlError::BadRequest(
+            "malformed If-Match header".to_owned(),
+        )),
+        IfMatchOutcome::Missing | IfMatchOutcome::NoMatch => {
+            Err(crate::error::CtrlError::PreconditionFailed)
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn etag_parse_accepts_expected_weak_format() {
-        assert_eq!(parse_etag("W/\"rev-42\""), Some(42));
-        assert_eq!(parse_etag("\"rev-42\""), None);
-        assert_eq!(parse_etag("W/\"rev-x\""), None);
+    fn state(rev: u64) -> RevisionState {
+        RevisionState { revision: rev }
     }
 
     #[test]
-    fn required_if_match_rejects_missing_or_stale() {
-        let state = RevisionState { revision: 7 };
-        assert!(!matches_current(None, state, true));
-        assert!(!matches_current(Some("W/\"rev-6\""), state, true));
-        assert!(matches_current(Some("W/\"rev-7\""), state, true));
+    fn strong_exact_and_lists_with_a_strong_match_pass() {
+        assert_eq!(
+            evaluate_if_match(Some("\"rev-42\""), state(42)),
+            IfMatchOutcome::StrongMatch
+        );
+        assert_eq!(
+            evaluate_if_match(Some("\"rev-41\", W/\"rev-42\", \"rev-42\""), state(42)),
+            IfMatchOutcome::StrongMatch
+        );
     }
 
     #[test]
-    fn optional_if_match_rejects_malformed_present_header() {
-        let state = RevisionState { revision: 7 };
-        assert!(matches_current(None, state, false));
-        assert!(!matches_current(Some("garbage"), state, false));
-        assert!(!matches_current(Some("\"rev-7\""), state, false));
-        assert!(matches_current(Some("W/\"rev-7\""), state, false));
+    fn weak_only_and_stale_are_false() {
+        assert_eq!(
+            evaluate_if_match(Some("W/\"rev-42\""), state(42)),
+            IfMatchOutcome::NoMatch
+        );
+        assert_eq!(
+            evaluate_if_match(Some("\"rev-41\""), state(42)),
+            IfMatchOutcome::NoMatch
+        );
+        assert_eq!(evaluate_if_match(None, state(42)), IfMatchOutcome::Missing);
+    }
+
+    #[test]
+    fn wildcard_is_kept_separate_and_mixed_wildcard_is_malformed() {
+        assert_eq!(
+            evaluate_if_match(Some("*"), state(42)),
+            IfMatchOutcome::Wildcard
+        );
+        assert_eq!(
+            evaluate_if_match(Some("* , \"rev-42\""), state(42)),
+            IfMatchOutcome::Malformed
+        );
+        assert_eq!(
+            evaluate_if_match(Some(""), state(42)),
+            IfMatchOutcome::Malformed
+        );
+        assert_eq!(
+            evaluate_if_match(Some("garbage"), state(42)),
+            IfMatchOutcome::Malformed
+        );
+    }
+
+    #[test]
+    fn strong_comparison_is_not_weakened_by_a_weak_member() {
+        assert_eq!(
+            evaluate_if_match(Some("W/\"rev-42\""), state(42)),
+            IfMatchOutcome::NoMatch
+        );
+        assert_eq!(
+            evaluate_if_match(Some("W/\"rev-42\", \"rev-42\""), state(42)),
+            IfMatchOutcome::StrongMatch
+        );
     }
 }

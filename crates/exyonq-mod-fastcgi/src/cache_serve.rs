@@ -26,6 +26,7 @@ use http_body_util::BodyExt;
 use http_body_util::Full;
 use hyper::{Response, StatusCode};
 use std::pin::Pin;
+use std::sync::Arc;
 
 use crate::cache_metrics::{
     note_fcgi_hit, note_fcgi_insertion, note_fcgi_miss, note_fcgi_rejection,
@@ -116,6 +117,9 @@ pub async fn serve_fastcgi_with_cache<F, Fut>(
     runtime_generation: u64,
     client_method: &Method,
     policy: &CompiledCachePolicy,
+    site_id: u64,
+    route_tags: Arc<[String]>,
+    url_group: Option<u64>,
     load: F,
 ) -> (Response<BoxBody>, CacheServeOutcome)
 where
@@ -130,6 +134,9 @@ where
         key,
         route_idx,
         runtime_generation,
+        site_id,
+        route_tags,
+        url_group,
         head_only,
         policy,
         hooks,
@@ -149,6 +156,9 @@ pub fn serve_fastcgi_with_cache_hook<'a>(
     runtime_generation: u64,
     client_method: &'a Method,
     policy: &'a CompiledCachePolicy,
+    site_id: u64,
+    route_tags: Arc<[String]>,
+    url_group: Option<u64>,
     load: Box<
         dyn FnOnce() -> Pin<Box<dyn std::future::Future<Output = CacheLoadOutcome> + Send>>
             + Send
@@ -165,6 +175,9 @@ pub fn serve_fastcgi_with_cache_hook<'a>(
             runtime_generation,
             client_method,
             policy,
+            site_id,
+            route_tags,
+            url_group,
             load,
         )
         .await

@@ -110,6 +110,9 @@ fn multi_slot(a: ProxyCompiledEndpoint, b: ProxyCompiledEndpoint) -> ProxyCompil
         sticky_header: None,
         dns_refresh_ms: 0,
         location_rewrites: Vec::new(),
+        retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+            std::time::Duration::ZERO,
+        ),
     }
 }
 
@@ -131,6 +134,9 @@ fn single_slot(target: ProxyCompiledEndpoint) -> ProxyCompiledSlot {
         sticky_header: None,
         dns_refresh_ms: 0,
         location_rewrites: Vec::new(),
+        retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+            std::time::Duration::ZERO,
+        ),
     }
 }
 
@@ -328,6 +334,10 @@ async fn raw_dial_bounded_and_recorded() {
         timeout: Duration::from_millis(100),
         host: None,
         max_connect_retries: 0,
+
+        retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+            std::time::Duration::ZERO,
+        ),
     };
     let mut target =
         exyonq_mod_proxy::UpstreamTarget::from_descriptor(&desc).expect("blackhole target parses");

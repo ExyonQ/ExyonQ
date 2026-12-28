@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![recursion_limit = "512"]
 /*
  * Copyright 2026 Antonio Cantallops Alba
  *
@@ -16,13 +17,22 @@
  */
 //! ExyonQ HTTP Control API leaf crate.
 
+pub mod audit;
 pub mod auth;
+pub mod backup;
 pub mod error;
+pub mod events;
 pub mod http;
+pub mod logs;
 pub mod mutate;
+pub mod openapi;
 pub mod revision;
 pub mod service;
+pub mod state;
+mod tls;
+pub mod tokens;
 pub mod types;
+pub mod webhooks;
 
 use crate::auth::validate_configured_token;
 use crate::error::CtrlError;
@@ -34,10 +44,16 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use types::{
-    CapabilitySet, ControlApiError, Health, Revision, RuntimeConfig, Stats, Vhost, VhostCreate,
+    AuditRecord, BuildInfo, CachePurgeRequest, CachePurgeView, Capabilities, CapabilitySet,
+    CapabilityStatus, ControlApiError, ControlLimits, Health, Revision, RuntimeConfig, Stats,
+    TokenCreate, TokenSecret, TokenView, UpstreamMember, UpstreamMemberPatch, Vhost, VhostCreate,
+    VhostPatch,
 };
 
-#[derive(Debug, Clone)]
+/// Alias used by the core composition root.
+pub type CapabilityReport = Capabilities;
+
+#[derive(Clone)]
 pub struct ControlApiSpawnConfig {
     pub config_path: PathBuf,
     pub unix_socket: Option<PathBuf>,
@@ -46,6 +62,20 @@ pub struct ControlApiSpawnConfig {
     pub read_token: Option<String>,
     pub write_token: Option<String>,
     pub token_file: Option<PathBuf>,
+    /// FIX-07: explicit effective state directory. `None` resolves
+    /// `STATE_DIRECTORY`, then `/var/lib/exyonq` (when usable), then the
+    /// canonical config directory.
+    pub state_dir: Option<PathBuf>,
+    /// Concurrent connections per listener; `None` uses the 64 default.
+    pub max_connections: Option<usize>,
+    /// ADM-01: per-request deadline. `None` keeps the 10 s historical default.
+    pub request_timeout_ms: Option<u64>,
+    /// ADM-09: capabilities derived by the server composition root.
+    pub capabilities: CapabilityReport,
+    pub http2_max_concurrent_streams: Option<u32>,
+    pub http2_max_header_list_size: Option<u32>,
+    /// Real cache purge capability from the kernel composition.
+    pub cache_admin: Option<Arc<dyn exyonq_module_api::CacheAdminPort>>,
 }
 
 pub async fn spawn_control_api(
@@ -70,7 +100,18 @@ pub async fn spawn_control_api(
         // Fail closed at startup; per-request reads enforce rotation and mode.
         auth::read_token_file(path)?;
     }
-    let service = ControlService::new(port, config.config_path);
+    let service = ControlService::start_with_cache(
+        port,
+        config.config_path,
+        config.state_dir,
+        config.capabilities,
+        config.request_timeout_ms,
+        config.cache_admin,
+    )?;
+    // FIX-07 restart recovery: committed API state is reloaded into the live
+    // generation before the first request is served. A failure here is fatal
+    // for the control API rather than exposing a disk/active mismatch.
+    service.restore_active().await?;
     http::spawn_http(
         service,
         ControlApiBindConfig {
@@ -82,6 +123,10 @@ pub async fn spawn_control_api(
                 write_only,
                 token_file: config.token_file,
             },
+            max_connections: config.max_connections,
+            request_timeout_ms: config.request_timeout_ms,
+            http2_max_concurrent_streams: config.http2_max_concurrent_streams,
+            http2_max_header_list_size: config.http2_max_header_list_size,
         },
     )
     .await

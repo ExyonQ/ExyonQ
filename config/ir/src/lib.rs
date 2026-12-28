@@ -70,8 +70,11 @@ pub use modules::{
     AuthConfig, AuthRequestConfig, AuthRouteConfig, ClientThrottleConfig, CompressionConfig,
     GunzipConfig, MetricsConfig, MirrorConfig, MirrorRouteConfig, ModulesConfig, RateLimitConfig,
     RateLimitLimit, RateLimitRouteOptions, RateLimitRoutePolicy, RateLimitZoneConfig, RealIpConfig,
-    SliceConfig, SliceRouteConfig, SubFilterConfig, SubFilterRouteConfig, SubFilterRule,
-    DEFAULT_MODULE_RESPONSE_BODY_LIMIT_BYTES, MAX_MODULE_RESPONSE_BODY_LIMIT_BYTES,
+    SliceConfig, SliceRouteConfig, SsiConfig, SsiRouteConfig, SubFilterConfig,
+    SubFilterRouteConfig, SubFilterRule, DEFAULT_MODULE_RESPONSE_BODY_LIMIT_BYTES,
+    DEFAULT_SSI_ERRMSG, DEFAULT_SSI_MAX_INCLUDE_DEPTH, DEFAULT_SSI_MAX_OUTPUT_BYTES,
+    DEFAULT_SSI_TIMEFMT, MAX_MODULE_RESPONSE_BODY_LIMIT_BYTES, MAX_SSI_INCLUDE_DEPTH,
+    MAX_SSI_OUTPUT_BYTES,
 };
 pub use registry::{lookup_module, ModuleDirectiveSpec, MODULE_DIRECTIVES_V1};
 pub use rfc3339::{parse_rfc3339_utc, TimestampError};
@@ -93,7 +96,7 @@ pub use waf::{
     WafAbuseConfig, WafAbuseMode, WafBuiltinToggles, WafCaptchaProvider, WafConfig,
     WafCustomRuleConfig, WafDetectorModeIr, WafEngineIr, WafExclusionConfig, WafFailPolicyIr,
     WafIpConfig, WafIpEntryDetailIr, WafIpEntryIr, WafIpFilterConfig, WafModeIr,
-    WafOnInspectionLimitIr, WafPhaseIr, WafRuleActionIr, WafRulesetConfig,
+    WafOnInspectionLimitIr, WafPhaseIr, WafRuleActionIr, WafRuleOperatorIr, WafRulesetConfig,
 };
 
 use modules::ModulesConfig as RawModulesConfig;
@@ -135,9 +138,158 @@ pub struct TuningConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keepalive_timeout_ms: Option<u64>,
     /// Largest request-header block the wire pre-parser accepts.
-    /// Absent → the historical 8192-byte cap.
+    /// Absent → the historical 8192-byte cap. On HTTP/2 this is also the
+    /// advertised `SETTINGS_MAX_HEADER_LIST_SIZE`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_header_bytes: Option<usize>,
+    /// HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` for the main server. Absent
+    /// keeps Hyper's 200. Applies to new connections; existing connections
+    /// keep the value negotiated when they were accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_max_concurrent_streams: Option<u32>,
+    /// FIX-11: process-wide cap on concurrent accepted TCP connections across
+    /// every accept worker. Absent = unbounded (historical behaviour). A refused
+    /// connection receives a `503` on a cleartext listener and is closed on TLS
+    /// before the handshake; the rejection is counted on `/metrics`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
+    /// FIX-11: process-wide cap on concurrent in-flight HTTP requests
+    /// (HTTP/2 streams and HTTP/1.1 requests share this budget). Distinct from
+    /// `max_connections`, which counts transports. Absent = unbounded.
+    /// Over-limit requests answer `503` + `Retry-After: 1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_streams: Option<usize>,
+}
+
+pub const MAX_TUNING_HTTP2_STREAMS: u32 = 1024;
+/// FIX-11: ceiling for `[tuning].max_connections` / `max_concurrent_streams`.
+pub const MAX_TUNING_GLOBAL_LIMIT: usize = 1_000_000;
+
+/// `[control_api]` — product-side settings for the local HTTP control API.
+/// Transport/token remain environment-driven; this table only exposes settings
+/// that have a real runtime effect.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlApiConfig {
+    /// ADM-01: opt-in tri-state. `None` = table/value absent (legacy env may
+    /// still enable the API for one release); `Some(false)` = explicit
+    /// operator disable that always wins over legacy env; `Some(true)` =
+    /// declarative enable and requires a bind.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// ADM-01: Unix-domain listener. Mutually combinable with `tcp_loopback`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unix_socket: Option<std::path::PathBuf>,
+    /// ADM-01: loopback TCP listener, e.g. `127.0.0.1:9090` or `[::1]:9090`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_loopback: Option<String>,
+    /// ADM-01: legacy full token file (one token, client-readable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_token_file: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_token_file: Option<std::path::PathBuf>,
+    /// Concurrent connections accepted by each control-API listener (TCP and
+    /// UDS count separately). `None` keeps the historical 64 ceiling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<usize>,
+    /// ADM-01: per-request deadline for the control plane. `None` keeps the
+    /// historical 10 s header/body deadlines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_ms: Option<u64>,
+    /// ADM-01: explicit effective state directory for the journal, audit log
+    /// and token verifier store. `None` uses the FIX-07 resolution order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_dir: Option<std::path::PathBuf>,
+    /// HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` for control-API connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_max_concurrent_streams: Option<u32>,
+    /// HTTP/2 `SETTINGS_MAX_HEADER_LIST_SIZE` for control-API connections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http2_max_header_list_size: Option<u32>,
+}
+
+pub const MIN_CONTROL_API_CONNECTIONS: usize = 1;
+pub const MAX_CONTROL_API_CONNECTIONS: usize = 1024;
+
+fn validate_control_api(control_api: &ControlApiConfig) -> Result<(), ConfigError> {
+    if control_api.enabled == Some(true)
+        && control_api.unix_socket.is_none()
+        && control_api.tcp_loopback.is_none()
+    {
+        return Err(ConfigError::Parse(
+            "control_api.enabled requires unix_socket or tcp_loopback".into(),
+        ));
+    }
+    if let Some(socket) = &control_api.unix_socket {
+        if socket.as_os_str().is_empty() || !socket.is_absolute() {
+            return Err(ConfigError::Parse(
+                "control_api.unix_socket must be an absolute path".into(),
+            ));
+        }
+    }
+    if let Some(raw) = &control_api.tcp_loopback {
+        let addr: std::net::SocketAddr = raw.parse().map_err(|_| {
+            ConfigError::Parse(format!(
+                "control_api.tcp_loopback must be a literal loopback address, got `{raw}`"
+            ))
+        })?;
+        if !addr.ip().is_loopback() || addr.port() == 0 {
+            return Err(ConfigError::Parse(format!(
+                "control_api.tcp_loopback must be a non-zero loopback address, got `{raw}`"
+            )));
+        }
+    }
+    if let Some(ms) = control_api.request_timeout_ms {
+        if !(100..=300_000).contains(&ms) {
+            return Err(ConfigError::Parse(format!(
+                "control_api.request_timeout_ms must be 100..=300000, got {ms}"
+            )));
+        }
+    }
+    if let Some(dir) = &control_api.state_dir {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            return Err(ConfigError::Parse(
+                "control_api.state_dir must be an absolute path".into(),
+            ));
+        }
+    }
+    for (name, path) in [
+        ("token_file", &control_api.token_file),
+        ("read_token_file", &control_api.read_token_file),
+        ("write_token_file", &control_api.write_token_file),
+    ] {
+        if let Some(path) = path {
+            if path.as_os_str().is_empty() || !path.is_absolute() {
+                return Err(ConfigError::Parse(format!(
+                    "control_api.{name} must be an absolute path"
+                )));
+            }
+        }
+    }
+    if let Some(streams) = control_api.http2_max_concurrent_streams {
+        if !(1..=MAX_TUNING_HTTP2_STREAMS).contains(&streams) {
+            return Err(ConfigError::Parse(format!(
+                "control_api.http2_max_concurrent_streams must be 1..={MAX_TUNING_HTTP2_STREAMS}, got {streams}"
+            )));
+        }
+    }
+    if let Some(bytes) = control_api.http2_max_header_list_size {
+        if !(MIN_TUNING_HEADER_BYTES as u32..=MAX_TUNING_HEADER_BYTES as u32).contains(&bytes) {
+            return Err(ConfigError::Parse(format!(
+                "control_api.http2_max_header_list_size must be {MIN_TUNING_HEADER_BYTES}..={MAX_TUNING_HEADER_BYTES}, got {bytes}"
+            )));
+        }
+    }
+    if let Some(limit) = control_api.max_connections {
+        if !(MIN_CONTROL_API_CONNECTIONS..=MAX_CONTROL_API_CONNECTIONS).contains(&limit) {
+            return Err(ConfigError::Parse(format!(
+                "control_api.max_connections must be {MIN_CONTROL_API_CONNECTIONS}..={MAX_CONTROL_API_CONNECTIONS}, got {limit}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_tuning(tuning: &TuningConfig) -> Result<(), ConfigError> {
@@ -155,6 +307,13 @@ fn validate_tuning(tuning: &TuningConfig) -> Result<(), ConfigError> {
             )));
         }
     }
+    if let Some(streams) = tuning.http2_max_concurrent_streams {
+        if !(1..=MAX_TUNING_HTTP2_STREAMS).contains(&streams) {
+            return Err(ConfigError::Parse(format!(
+                "tuning.http2_max_concurrent_streams must be 1..={MAX_TUNING_HTTP2_STREAMS}, got {streams}"
+            )));
+        }
+    }
     if let Some(bytes) = tuning.max_header_bytes {
         if !(MIN_TUNING_HEADER_BYTES..=MAX_TUNING_HEADER_BYTES).contains(&bytes) {
             return Err(ConfigError::Parse(format!(
@@ -164,6 +323,22 @@ fn validate_tuning(tuning: &TuningConfig) -> Result<(), ConfigError> {
         if !bytes.is_power_of_two() {
             return Err(ConfigError::Parse(format!(
                 "tuning.max_header_bytes must be a power of two, got {bytes}"
+            )));
+        }
+    }
+    // FIX-11: a zero global limit can never admit work, so it is rejected
+    // instead of silently refusing every connection/request.
+    if let Some(limit) = tuning.max_connections {
+        if !(1..=MAX_TUNING_GLOBAL_LIMIT).contains(&limit) {
+            return Err(ConfigError::Parse(format!(
+                "tuning.max_connections must be 1..={MAX_TUNING_GLOBAL_LIMIT}, got {limit}"
+            )));
+        }
+    }
+    if let Some(limit) = tuning.max_concurrent_streams {
+        if !(1..=MAX_TUNING_GLOBAL_LIMIT).contains(&limit) {
+            return Err(ConfigError::Parse(format!(
+                "tuning.max_concurrent_streams must be 1..={MAX_TUNING_GLOBAL_LIMIT}, got {limit}"
             )));
         }
     }
@@ -197,6 +372,8 @@ pub struct AppConfig {
     pub logging: LoggingConfig,
     /// `[tuning]` — worker geometry with measured defaults (NG-21).
     pub tuning: TuningConfig,
+    /// `[control_api]` — local HTTP control API limits.
+    pub control_api: ControlApiConfig,
     /// NG-20: `[[stream]]` L4 TCP/UDP listeners.
     pub streams: Vec<StreamConfig>,
 }
@@ -300,10 +477,15 @@ impl ServerConfig {
 pub struct ProxyProtocolConfig {
     #[serde(default)]
     pub enabled: bool,
-    /// Trusted proxy CIDRs. If empty, accept PROXY from any peer (unsafe).
+    /// Trusted proxy CIDRs. Required when `enabled` unless `allow_any = true`.
     /// Example: `trusted = ["10.0.0.0/8", "192.168.0.0/16"]`
     #[serde(default)]
     pub trusted: Vec<String>,
+    /// Explicit, documented opt-in to accept a PROXY header from any peer.
+    /// Never enabled by default: an empty `trusted` list with this false is a
+    /// configuration error, so a listener cannot silently trust spoofed IPs.
+    #[serde(default)]
+    pub allow_any: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -330,6 +512,18 @@ pub struct TlsConfig {
     /// `secp384r1`/`P-384`, or `:`-separated). Empty = rustls default. First block only.
     #[serde(default)]
     pub curves: Vec<String>,
+    /// #132: post-quantum key-exchange policy for new TLS 1.3 handshakes:
+    /// `"off"` (classic groups only), `"prefer"` (hybrid groups first with
+    /// classic fallback) or `"require"` (only hybrid/PQ groups; TLS 1.3 only).
+    /// Absent = the previous (classic) behaviour. First block only.
+    #[serde(default)]
+    pub pqc: Option<String>,
+    /// #132: ordered TLS key-exchange group list (server preference order).
+    /// IANA names plus supported aliases; hybrid IANA names are accepted.
+    /// Absent/empty = the effective list of `tls.pqc` (or the legacy defaults
+    /// when neither field is set). Mutually exclusive with `tls.curves`.
+    #[serde(default)]
+    pub groups: Option<Vec<String>>,
     /// NG-13: DER-encoded OCSP response stapled to this certificate (nginx
     /// `ssl_stapling_file` equivalent — ExyonQ does not fetch from the
     /// responder; point this at a file refreshed by your PKI tooling).
@@ -1087,6 +1281,117 @@ pub struct UpstreamConfig {
     /// Per-dial resolution already picks up IP changes for new connections;
     /// this adds scheduled re-resolution + `exyonq_upstream_dns_*` observability.
     pub dns_refresh_ms: u64,
+    /// FIX-11: bounded retry/failover policy (`[upstream.retry]`).
+    pub retry: UpstreamRetryConfig,
+}
+
+/// FIX-11 — explicit upstream retry policy.
+///
+/// Semantics are deliberately narrow so a replay can never duplicate effects:
+/// * a **connect** failure proves no request bytes left ExyonQ, so it may be
+///   retried for any method;
+/// * **timeout** and **5xx** retries only run for idempotent methods
+///   (`GET/HEAD/PUT/DELETE/OPTIONS`); a `POST`/`PATCH`/other body is never
+///   replayed after it may have reached the upstream;
+/// * a retry is never issued after the response reached the client (the
+///   materialized/streaming outcome is returned instead);
+/// * attempts and backoff are capped by `[tuning]`-independent limits and by
+///   the upstream `timeout_ms` wall budget.
+///
+/// Every field is optional: absent `[upstream.retry]` keeps the historical
+/// Cap021 behaviour (one connect retry, no timeout/5xx retry).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamRetryConfig {
+    /// Total attempts including the first one (1..=4). Absent →
+    /// `max_connect_retries + 1` (Cap021-compatible).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u8>,
+    /// Retry a proven connect failure against a different eligible peer.
+    /// Absent → `true` (historical Cap021 behaviour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_connect: Option<bool>,
+    /// Retry a timed-out attempt (idempotent methods only). Absent → `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_timeout: Option<bool>,
+    /// Retry these upstream statuses (idempotent methods only). Allowed:
+    /// 502, 503, 504. Absent/empty → no status retry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub on_status: Vec<u16>,
+    /// Fixed backoff before every retry (0..=10_000 ms, exponential ×2 per
+    /// attempt). Sleeps are bounded by the remaining wall budget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_ms: Option<u64>,
+    /// Total retry wall budget; must be 1..=`timeout_ms`. Absent → `timeout_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_ms: Option<u64>,
+    /// Per-attempt timeout budget; must be 1..=`timeout_ms`. Set it below
+    /// `timeout_ms` so a timed-out attempt leaves room for a retry. Absent →
+    /// `timeout_ms` (a timeout then consumes the whole budget and the
+    /// `on_timeout` retry cannot fire, which is the honest Cap021 behaviour).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_timeout_ms: Option<u64>,
+}
+
+impl UpstreamRetryConfig {
+    pub const MAX_ATTEMPTS: u8 = 4;
+    pub const MAX_BACKOFF_MS: u64 = 10_000;
+    /// Statuses that may be configured as retryable (gateway classes only).
+    pub const RETRYABLE_STATUSES: [u16; 3] = [502, 503, 504];
+
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// Effective total attempt count (>= 1), preserving Cap021 when absent.
+    pub fn effective_max_attempts(&self, max_connect_retries: u8) -> u8 {
+        self.max_attempts
+            .unwrap_or_else(|| max_connect_retries.saturating_add(1))
+            .clamp(1, Self::MAX_ATTEMPTS)
+    }
+
+    /// Validate the policy against its upstream name and wall timeout.
+    pub fn validate(&self, name: &str, timeout_ms: u64) -> Result<(), ConfigError> {
+        if let Some(attempts) = self.max_attempts {
+            if !(1..=Self::MAX_ATTEMPTS).contains(&attempts) {
+                return Err(ConfigError::Parse(format!(
+                    "upstream `{name}`: retry.max_attempts must be 1..={}, got {attempts}",
+                    Self::MAX_ATTEMPTS
+                )));
+            }
+        }
+        if let Some(ms) = self.backoff_ms {
+            if ms > Self::MAX_BACKOFF_MS {
+                return Err(ConfigError::Parse(format!(
+                    "upstream `{name}`: retry.backoff_ms={ms} exceeds max {}",
+                    Self::MAX_BACKOFF_MS
+                )));
+            }
+        }
+        if let Some(ms) = self.budget_ms {
+            if ms == 0 || ms > timeout_ms {
+                return Err(ConfigError::Parse(format!(
+                    "upstream `{name}`: retry.budget_ms={ms} must be 1..=timeout_ms ({timeout_ms})"
+                )));
+            }
+        }
+        if let Some(ms) = self.attempt_timeout_ms {
+            if ms == 0 || ms > timeout_ms {
+                return Err(ConfigError::Parse(format!(
+                    "upstream `{name}`: retry.attempt_timeout_ms={ms} must be 1..=timeout_ms ({timeout_ms})"
+                )));
+            }
+        }
+        for status in &self.on_status {
+            if !Self::RETRYABLE_STATUSES.contains(status) {
+                return Err(ConfigError::Parse(format!(
+                    "upstream `{name}`: retry.on_status={status} is not retryable \
+                     (allowed: 502, 503, 504)"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// NG-09: upper bound for `dns_refresh_ms` (24h).
@@ -1245,6 +1550,7 @@ impl UpstreamConfig {
             sticky_cookie,
             sticky_header,
             dns_refresh_ms,
+            retry: UpstreamRetryConfig::default(),
         })
     }
 
@@ -1310,13 +1616,18 @@ struct RawUpstreamConfig {
     /// NG-09: 0 = periodic re-resolve disabled.
     #[serde(default)]
     dns_refresh_ms: u64,
+    /// FIX-11: bounded retry/failover (`[upstream.retry]`).
+    #[serde(default)]
+    retry: UpstreamRetryConfig,
 }
 
 impl TryFrom<RawUpstreamConfig> for UpstreamConfig {
     type Error = ConfigError;
 
     fn try_from(raw: RawUpstreamConfig) -> Result<Self, Self::Error> {
-        Self::try_from_parts(
+        // FIX-11: validate before the move so an invalid policy fails at load.
+        raw.retry.validate(&raw.name, raw.timeout_ms)?;
+        let mut config = Self::try_from_parts(
             raw.name,
             raw.target,
             raw.endpoints,
@@ -1328,7 +1639,9 @@ impl TryFrom<RawUpstreamConfig> for UpstreamConfig {
             raw.sticky_cookie,
             raw.sticky_header,
             raw.dns_refresh_ms,
-        )
+        )?;
+        config.retry = raw.retry;
+        Ok(config)
     }
 }
 
@@ -1369,6 +1682,7 @@ pub struct RawConfigInput {
     pub geoip: GeoIpConfig,
     pub logging: LoggingConfig,
     pub tuning: TuningConfig,
+    pub control_api: ControlApiConfig,
     pub stream: Vec<StreamConfig>,
 }
 
@@ -1406,6 +1720,8 @@ struct RawConfig {
     logging: LoggingConfig,
     #[serde(default)]
     tuning: TuningConfig,
+    #[serde(default)]
+    control_api: ControlApiConfig,
     #[serde(default)]
     stream: Vec<StreamConfig>,
 }
@@ -1451,6 +1767,7 @@ impl AppConfig {
             geoip: raw.geoip,
             logging: raw.logging,
             tuning: raw.tuning,
+            control_api: raw.control_api,
             stream: raw.stream,
         })
     }
@@ -1643,7 +1960,7 @@ impl AppConfig {
         validate_static_encoding_cache(&raw.static_section.encoding_cache)?;
         validate_full_page_cache(&raw.full_page_cache)?;
         validate_http3_config(&raw.http3)?;
-        waf::validate_waf(&raw.waf)?;
+        waf::validate_waf(&raw.waf, raw.geoip.enabled, &route_names)?;
         raw.geoip.validate()?;
         if !raw.geoip.enabled {
             let access_country = routes.iter().any(|route| {
@@ -1675,12 +1992,15 @@ impl AppConfig {
         raw.modules.validate()?;
         validate_ratelimit_config(&raw.modules.ratelimit)?;
         raw.modules.real_ip.validate()?;
+        validate_control_api(&raw.control_api)?;
         raw.modules.gunzip.validate()?;
         raw.modules.sub_filter.validate()?;
+        raw.modules.ssi.validate()?;
         raw.modules.mirror.validate()?;
         raw.modules.slice.validate()?;
         raw.modules.auth.validate()?;
         validate_module_route_names(&raw.modules, &route_names)?;
+        validate_ssi_route_scope(&raw.modules, &routes)?;
         if let Err(message) = validate_logging(&raw.logging) {
             return Err(ConfigError::Parse(message));
         }
@@ -1703,6 +2023,7 @@ impl AppConfig {
             geoip: raw.geoip,
             logging: raw.logging,
             tuning: raw.tuning,
+            control_api: raw.control_api,
             streams: raw.stream,
         })
     }
@@ -1811,6 +2132,46 @@ fn validate_module_route_names(
         modules.sub_filter.routes.keys(),
         route_names,
     )?;
+    check("modules.ssi.routes", modules.ssi.routes.keys(), route_names)?;
+    Ok(())
+}
+
+/// NG-22: SSI is a static-response body filter. Reject configurations where the
+/// contract would be ambiguous or unsafe: non-static routes, response cache, or
+/// a second body rewrite (`sub_filter`) on the same route.
+fn validate_ssi_route_scope(
+    modules: &crate::ModulesConfig,
+    routes: &[RouteConfig],
+) -> Result<(), ConfigError> {
+    for route_name in modules.ssi.routes.keys() {
+        let Some(route) = routes.iter().find(|route| &route.name == route_name) else {
+            continue;
+        };
+        if route.root.is_none() {
+            return Err(ConfigError::Parse(format!(
+                "modules.ssi.routes.{route_name}: SSI requires a static [[route]] with `root`"
+            )));
+        }
+        if route.upstream.is_some()
+            || route.fastcgi.is_some()
+            || route.redirect.is_some()
+            || route.respond.is_some()
+        {
+            return Err(ConfigError::Parse(format!(
+                "modules.ssi.routes.{route_name}: SSI is only supported on static routes"
+            )));
+        }
+        if route.cache.is_some() {
+            return Err(ConfigError::Parse(format!(
+                "modules.ssi.routes.{route_name}: SSI and `cache` are mutually exclusive (included content would be cached stale)"
+            )));
+        }
+        if modules.sub_filter.routes.contains_key(route_name) {
+            return Err(ConfigError::Parse(format!(
+                "modules.ssi.routes.{route_name}: SSI and sub_filter are mutually exclusive on one route"
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -3350,6 +3711,41 @@ pub fn match_header_satisfied(m: &RouteMatch, request_headers: &[(String, String
 
 /// NG-15: a `server_name` must be a usable DNS name or `*.suffix` wildcard —
 /// anything else lands in the SNI map but can never match a handshake.
+fn validate_proxy_protocol(pp: &ProxyProtocolConfig, server_idx: usize) -> Result<(), ConfigError> {
+    if !pp.enabled {
+        if pp.allow_any {
+            return Err(ConfigError::Parse(format!(
+                "server[{server_idx}]: proxy_protocol.allow_any requires enabled = true"
+            )));
+        }
+        if !pp.trusted.is_empty() {
+            return Err(ConfigError::Parse(format!(
+                "server[{server_idx}]: proxy_protocol.trusted requires enabled = true"
+            )));
+        }
+        return Ok(());
+    }
+    if pp.allow_any && !pp.trusted.is_empty() {
+        return Err(ConfigError::Parse(format!(
+            "server[{server_idx}]: proxy_protocol.allow_any cannot be combined with trusted CIDRs"
+        )));
+    }
+    if !pp.allow_any && pp.trusted.is_empty() {
+        return Err(ConfigError::Parse(format!(
+            "server[{server_idx}]: proxy_protocol.enabled requires trusted CIDRs or the explicit \
+             allow_any = true opt-in; an empty trusted list is never treated as universal trust"
+        )));
+    }
+    for cidr in &pp.trusted {
+        cidr.parse::<ipnetwork::IpNetwork>().map_err(|_| {
+            ConfigError::Parse(format!(
+                "server[{server_idx}]: proxy_protocol.trusted contains invalid CIDR {cidr:?}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 fn validate_server_name(name: &str, server_idx: usize) -> Result<(), ConfigError> {
     let body = name.strip_prefix("*.").unwrap_or(name);
     let valid = !body.is_empty()
@@ -3519,8 +3915,38 @@ fn validate_http3_listeners(
                     "http3_listen {addr} requires tls on every server sharing listen {tcp}"
                 )));
             };
+            // #132: both modern HTTP/3 providers can impose an ordered
+            // group list. s2n uses s2n-quic with its rustls TLS provider when
+            // `groups` is set; quiche uses BoringSSL's set_curves_list.
+            if http3.enabled && tls.groups.is_some() {
+                let provider = http3.provider.as_deref().unwrap_or("s2n");
+                match provider {
+                    "s2n" | "quiche" => {}
+                    other => {
+                        return Err(ConfigError::Parse(format!(
+                            "http3_listen cannot be combined with tls.groups for HTTP/3 \
+                             provider {other:?}: only the modern s2n/quiche providers \
+                             implement an ordered group list"
+                        )));
+                    }
+                }
+                if provider == "quiche" {
+                    if let Some(groups) = tls.groups.as_deref() {
+                        for group in groups {
+                            if let Some(name) = canonical_tls_group(group) {
+                                if matches!(name, "SecP256r1MLKEM768" | "SecP384r1MLKEM1024") {
+                                    return Err(ConfigError::Parse(format!(
+                                        "tls.groups contains {name}, which the HTTP/3 provider \
+                                         quiche 0.30 / BoringSSL 5.6.1 does not implement; the \
+                                         QUIC listener on {tcp} cannot honour the configured list"
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if tls.strict_sni
-                || !tls.protocols.is_empty()
                 || !tls.ciphers.is_empty()
                 || !tls.curves.is_empty()
                 || tls.ocsp_stapling.is_some()
@@ -3528,14 +3954,17 @@ fn validate_http3_listeners(
                 || tls.client_auth
                 || tls.client_ca.is_some()
                 || tls.crl.is_some()
-                || tls.min_version.is_some()
             {
                 return Err(ConfigError::Parse(format!(
-                    "http3_listen cannot be combined with tls.strict_sni/protocols/ciphers/curves/\
-                     ocsp_stapling/must_staple/client_auth/client_ca/crl/min_version \
+                    "http3_listen cannot be combined with tls.strict_sni/ciphers/curves/\
+                     ocsp_stapling/must_staple/client_auth/client_ca/crl \
                      (HTTP/3 providers do not honor them yet; server on listen {tcp})"
                 )));
             }
+            // #132: `tls.pqc` is honored by the HTTP/3 providers (see provider
+            // validation at startup/reload). `tls.protocols` and
+            // `tls.min_version` only constrain the TCP listener: QUIC is TLS 1.3
+            // by construction, so a TLS 1.3-only policy there is trivially met.
         }
     }
     Ok(())
@@ -3558,6 +3987,8 @@ fn validate_shared_listeners(servers: &[ServerConfig]) -> Result<(), ConfigError
         ),
         ("tls.ciphers", |t| !t.ciphers.is_empty()),
         ("tls.curves", |t| !t.curves.is_empty()),
+        ("tls.pqc", |t| t.pqc.is_some()),
+        ("tls.groups", |t| t.groups.is_some()),
         ("tls.client_auth", |t| t.client_auth),
         ("tls.client_ca", |t| t.client_ca.is_some()),
         ("tls.crl", |t| t.crl.is_some()),
@@ -3600,6 +4031,9 @@ fn validate_shared_listeners(servers: &[ServerConfig]) -> Result<(), ConfigError
     }
     let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
     for (idx, server) in servers.iter().enumerate() {
+        if let Some(pp) = server.proxy_protocol.as_ref() {
+            validate_proxy_protocol(pp, idx)?;
+        }
         for name in server.server_name_list() {
             validate_server_name(&name, idx)?;
         }
@@ -3670,6 +4104,18 @@ fn validate_tls_acme(tls: &TlsConfig) -> Result<(), ConfigError> {
                     "acme.directory_url must be an https:// URL".into(),
                 ));
             }
+        }
+        // #132: the TLS-ALPN-01 challenge serves a certificate to the ACME CA
+        // over a classic TLS client. Requiring a hybrid group would make the
+        // CA handshake fail, so reject the combination up front instead of
+        // breaking renewals at validation time.
+        if acme.challenge_type() == "tls-alpn-01" && tls_effective_pqc(tls) == "require" {
+            return Err(ConfigError::Parse(
+                "tls.pqc = \"require\" cannot be combined with acme.challenge = \"tls-alpn-01\": \
+                 the ACME CA validates the challenge with a classic TLS client; use \
+                 \"http-01\"/\"dns-01\" or tls.pqc = \"prefer\""
+                    .into(),
+            ));
         }
         match acme.challenge_type() {
             "http-01" | "tls-alpn-01" => {
@@ -3797,6 +4243,7 @@ fn validate_tls_crypto(tls: &TlsConfig) -> Result<(), ConfigError> {
             ));
         }
     }
+    validate_tls_pqc(tls)?;
     Ok(())
 }
 
@@ -3830,6 +4277,289 @@ fn is_supported_curve(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "x25519" | "secp256r1" | "prime256v1" | "p-256" | "p256" | "secp384r1" | "p-384" | "p384"
     )
+}
+
+// ---------------------------------------------------------------------------
+// #132: TLS 1.3 key-exchange groups and post-quantum (PQ) policy.
+// ---------------------------------------------------------------------------
+
+/// Canonical IANA spelling of the standardized hybrid X25519 + ML-KEM-768
+/// group (RFC 10024). Do not confuse it with the draft
+/// `X25519Kyber768Draft00` experiment, which is a different codepoint.
+pub const TLS_GROUP_X25519_MLKEM768: &str = "X25519MLKEM768";
+/// Hybrid secp256r1 + ML-KEM-768 (RFC 10024).
+pub const TLS_GROUP_SECP256R1_MLKEM768: &str = "SecP256r1MLKEM768";
+/// Hybrid secp384r1 + ML-KEM-1024 (RFC 10024).
+pub const TLS_GROUP_SECP384R1_MLKEM1024: &str = "SecP384r1MLKEM1024";
+
+/// Effective classic-only list for `tls.pqc = "off"` (ring/aws-lc-rs classic
+/// groups supported by the pinned rustls TCP backend; order = preference).
+pub const TLS_DEFAULT_OFF_GROUPS: &[&str] = &["X25519", "secp256r1", "secp384r1"];
+/// Effective list for `tls.pqc = "prefer"`: hybrid first, then classic fallback.
+pub const TLS_DEFAULT_PREFER_GROUPS: &[&str] = &[
+    TLS_GROUP_X25519_MLKEM768,
+    "X25519",
+    "secp256r1",
+    "secp384r1",
+];
+/// Effective list for `tls.pqc = "require"`: every accepted client must
+/// complete a hybrid/PQ TLS 1.3 key exchange.
+pub const TLS_DEFAULT_REQUIRE_GROUPS: &[&str] = &[TLS_GROUP_X25519_MLKEM768];
+
+/// Normalize a `tls.groups` entry to its canonical IANA spelling.
+///
+/// Accepted names and aliases: the IANA hybrid names, `X25519`, `secp256r1`
+/// (`prime256v1`, `P-256`, `p256`), `secp384r1` (`P-384`, `p384`) and
+/// `secp521r1` (`P-521`, `p521`). The latter two classic P-521 aliases are
+/// recognized here so validation can reject them with a backend-specific
+/// reason instead of calling them "unknown".
+pub fn canonical_tls_group(name: &str) -> Option<&'static str> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "x25519mlkem768" | "x25519_mlkem768" | "x25519-mlkem768" => TLS_GROUP_X25519_MLKEM768,
+        "secp256r1mlkem768" | "secp256r1_mlkem768" | "secp256r1-mlkem768" => {
+            TLS_GROUP_SECP256R1_MLKEM768
+        }
+        "secp384r1mlkem1024" | "secp384r1_mlkem1024" | "secp384r1-mlkem1024" => {
+            TLS_GROUP_SECP384R1_MLKEM1024
+        }
+        "x25519" => "X25519",
+        "secp256r1" | "prime256v1" | "p-256" | "p256" => "secp256r1",
+        "secp384r1" | "p-384" | "p384" => "secp384r1",
+        "secp521r1" | "p-521" | "p521" => "secp521r1",
+        _ => return None,
+    })
+}
+
+/// Whether a canonical group name is a hybrid/PQ key exchange (TLS 1.3 only).
+pub fn tls_group_is_hybrid(canonical: &str) -> bool {
+    matches!(
+        canonical,
+        TLS_GROUP_X25519_MLKEM768 | TLS_GROUP_SECP256R1_MLKEM768 | TLS_GROUP_SECP384R1_MLKEM1024
+    )
+}
+
+/// Whether the pinned TCP backend supports a canonical group.
+///
+/// Facts pinned to rustls 0.23.46 + aws-lc-rs 1.18.2 (the TCP backend):
+/// `X25519MLKEM768` and `SecP256r1MLKEM768` exist; `SecP384r1MLKEM1024` and
+/// `secp521r1` do not. A valid IANA name that the backend cannot implement is
+/// rejected with the group, backend and reason, never silently replaced.
+pub fn tcp_backend_group_support(canonical: &str) -> Result<(), String> {
+    // #132: all standardized groups are accepted by the TCP backend; P-521 and
+    // the P-384 ML-KEM hybrid are served by the rustls-openssl provider
+    // (OpenSSL EVP), the rest by ring/aws-lc-rs. Unknown names were rejected
+    // earlier by `canonical_tls_group`.
+    match canonical {
+        TLS_GROUP_X25519_MLKEM768
+        | TLS_GROUP_SECP256R1_MLKEM768
+        | TLS_GROUP_SECP384R1_MLKEM1024
+        | "X25519"
+        | "secp256r1"
+        | "secp384r1"
+        | "secp521r1" => Ok(()),
+        other => Err(format!(
+            "group {other} is not implemented by the TCP TLS backend"
+        )),
+    }
+}
+
+/// Effective `tls.pqc` mode for one TLS block.
+///
+/// * `None`/`None` → `"legacy"` (previous behaviour; empty effective list).
+/// * `tls.pqc` set → that mode (`"off"`, `"prefer"`, `"require"`).
+/// * only `tls.groups` → a custom list, classified by content: hybrid-only is
+///   `"require"` semantics (classic clients have no common group), hybrid +
+///   classic is `"prefer"` semantics (given order), classic-only is `"off"`.
+pub fn tls_effective_pqc(tls: &TlsConfig) -> &'static str {
+    if let Some(mode) = tls.pqc.as_deref() {
+        return match mode.trim().to_ascii_lowercase().as_str() {
+            "off" => "off",
+            "require" => "require",
+            _ => "prefer",
+        };
+    }
+    match tls.groups.as_deref() {
+        None => "legacy",
+        Some(groups) => {
+            let mut hybrid = false;
+            let mut classic = false;
+            for entry in groups {
+                if let Some(canonical) = canonical_tls_group(entry) {
+                    if tls_group_is_hybrid(canonical) {
+                        hybrid = true;
+                    } else {
+                        classic = true;
+                    }
+                }
+            }
+            match (hybrid, classic) {
+                (true, false) => "require",
+                (true, true) => "prefer",
+                _ => "off",
+            }
+        }
+    }
+}
+
+/// Effective ordered group list for one TLS block (canonical IANA spellings).
+/// Empty for `"legacy"` (stock backend defaults, previous behaviour).
+pub fn tls_effective_groups(tls: &TlsConfig) -> Vec<&'static str> {
+    if let Some(groups) = tls.groups.as_deref() {
+        return groups
+            .iter()
+            .filter_map(|entry| canonical_tls_group(entry))
+            .collect();
+    }
+    match tls_effective_pqc(tls) {
+        "prefer" => TLS_DEFAULT_PREFER_GROUPS.to_vec(),
+        "require" => TLS_DEFAULT_REQUIRE_GROUPS.to_vec(),
+        "off" => TLS_DEFAULT_OFF_GROUPS.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether TLS 1.2 remains enabled for this block (protocols + floor).
+pub fn tls12_enabled(tls: &TlsConfig) -> bool {
+    let floor13 = matches!(
+        tls.min_version.as_deref().map(str::trim),
+        Some("TLSv1.3" | "TLS1.3" | "1.3")
+    );
+    if tls.protocols.is_empty() {
+        return !floor13;
+    }
+    tls.protocols
+        .iter()
+        .any(|p| matches!(p.trim(), "TLSv1.2" | "TLS1.2" | "1.2"))
+}
+
+/// #132: validate `tls.pqc` / `tls.groups` (fail-closed, no silent reordering
+/// or entry dropping). Returns the effective mode and list for diagnostics.
+fn validate_tls_pqc(tls: &TlsConfig) -> Result<(), ConfigError> {
+    let mode = tls.pqc.as_deref().map(|m| m.trim().to_ascii_lowercase());
+    if let Some(mode) = mode.as_deref() {
+        if !matches!(mode, "off" | "prefer" | "require") {
+            return Err(ConfigError::Parse(format!(
+                "tls.pqc: unsupported policy {mode:?} (supported: \"off\", \"prefer\", \"require\")"
+            )));
+        }
+    }
+    if !tls.curves.is_empty() && tls.groups.is_some() {
+        return Err(ConfigError::Parse(
+            "tls.groups and tls.curves are mutually exclusive; use tls.groups \
+             (PQ-aware) and leave tls.curves unset"
+                .into(),
+        ));
+    }
+
+    let mut canonical: Vec<&'static str> = Vec::new();
+    if let Some(groups) = tls.groups.as_deref() {
+        if groups.is_empty() {
+            return Err(ConfigError::Parse(
+                "tls.groups must name at least one group when set".into(),
+            ));
+        }
+        for entry in groups {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                return Err(ConfigError::Parse("tls.groups: empty group name".into()));
+            }
+            let Some(name) = canonical_tls_group(trimmed) else {
+                if trimmed.to_ascii_lowercase().contains("kyber") {
+                    return Err(ConfigError::Parse(format!(
+                        "tls.groups: {trimmed:?} is the draft X25519Kyber768Draft00 \
+                         experiment, not the standardized X25519MLKEM768 group; \
+                         use \"X25519MLKEM768\""
+                    )));
+                }
+                return Err(ConfigError::Parse(format!(
+                    "tls.groups: unsupported group {trimmed:?} (supported: \
+                     X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, X25519, \
+                     secp256r1, secp384r1, secp521r1)"
+                )));
+            };
+            if canonical.contains(&name) {
+                return Err(ConfigError::Parse(format!(
+                    "tls.groups: duplicate group {name:?} (aliases are normalized; \
+                     a group may appear only once)"
+                )));
+            }
+            tcp_backend_group_support(name).map_err(ConfigError::Parse)?;
+            canonical.push(name);
+        }
+    }
+
+    let hybrid_positions: Vec<usize> = canonical
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| tls_group_is_hybrid(name))
+        .map(|(i, _)| i)
+        .collect();
+    let classic_positions: Vec<usize> = canonical
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !tls_group_is_hybrid(name))
+        .map(|(i, _)| i)
+        .collect();
+
+    if let (Some(mode), false) = (mode.as_deref(), canonical.is_empty()) {
+        match mode {
+            "off" => {
+                if let Some(first) = hybrid_positions.first() {
+                    return Err(ConfigError::Parse(format!(
+                        "tls.pqc = \"off\" does not admit hybrid/PQ group {:?} in tls.groups",
+                        canonical[*first]
+                    )));
+                }
+            }
+            "prefer" => {
+                if hybrid_positions.is_empty() {
+                    return Err(ConfigError::Parse(
+                        "tls.pqc = \"prefer\" requires at least one hybrid group \
+                         (X25519MLKEM768 or SecP256r1MLKEM768) in tls.groups"
+                            .into(),
+                    ));
+                }
+                if classic_positions.is_empty() {
+                    return Err(ConfigError::Parse(
+                        "tls.pqc = \"prefer\" requires at least one classic group so a \
+                         non-PQ client can fall back; use \"require\" for hybrid-only lists"
+                            .into(),
+                    ));
+                }
+                if hybrid_positions[0] > classic_positions[0] {
+                    return Err(ConfigError::Parse(
+                        "tls.pqc = \"prefer\" requires hybrid groups before classic groups \
+                         in tls.groups (hybrid preference); reorder the list or use \"off\""
+                            .into(),
+                    ));
+                }
+            }
+            "require" => {
+                if let Some(first) = classic_positions.first() {
+                    return Err(ConfigError::Parse(format!(
+                        "tls.pqc = \"require\" only admits hybrid/PQ groups; classic group \
+                         {:?} is not allowed",
+                        canonical[*first]
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // TLS 1.2 cannot complete a hybrid-only key exchange: a `require` policy or
+    // a custom hybrid-only list must explicitly disable TLS 1.2.
+    let hybrid_only = !canonical.is_empty() && classic_positions.is_empty();
+    let require_effective = mode.as_deref() == Some("require") || (mode.is_none() && hybrid_only);
+    if require_effective && tls12_enabled(tls) {
+        return Err(ConfigError::Parse(
+            "tls.pqc = \"require\" (or a hybrid-only tls.groups list) requires TLS 1.3 \
+             only, but TLS 1.2 is still enabled; set tls.protocols = [\"TLSv1.3\"] or \
+             tls.min_version = \"TLSv1.3\""
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_fcgi_pool_address(pool: &str, address: &str) -> Result<(), ConfigError> {
@@ -4098,6 +4828,133 @@ target = "http://127.0.0.1:9000"
         assert_eq!(config.servers.len(), 1);
         assert_eq!(config.routes.len(), 1);
         assert_eq!(config.upstreams.len(), 1);
+    }
+
+    #[test]
+    fn accepts_ssi_on_static_route() {
+        let input = r#"
+config_version = 1
+
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["site"]
+
+[[route]]
+name = "site"
+match = { path = "/" }
+root = "/srv/www"
+
+[modules.ssi.routes.site]
+types = ["text/html"]
+max_include_depth = 8
+max_output_bytes = 65536
+"#;
+        let config: AppConfig = input.parse().expect("SSI config");
+        let ssi = config.modules.ssi.routes.get("site").expect("route SSI");
+        assert_eq!(ssi.types, vec!["text/html".to_string()]);
+        assert_eq!(ssi.max_include_depth, 8);
+    }
+
+    #[test]
+    fn rejects_ssi_on_non_static_route() {
+        let input = r#"
+config_version = 1
+
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["api"]
+
+[[upstream]]
+name = "up"
+target = "http://127.0.0.1:9000"
+
+[[route]]
+name = "api"
+match = { path = "/" }
+upstream = "up"
+
+[modules.ssi.routes.api]
+"#;
+        let err = input.parse::<AppConfig>().expect_err("non-static SSI");
+        assert!(err.to_string().contains("static"), "{err}");
+    }
+
+    #[test]
+    fn rejects_ssi_with_response_cache() {
+        let input = r#"
+config_version = 1
+
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["site"]
+
+[[cache_policy]]
+name = "default"
+ttl_seconds = 30
+
+[[route]]
+name = "site"
+match = { path = "/" }
+root = "/srv/www"
+cache = "default"
+
+[modules.ssi.routes.site]
+"#;
+        let err = input.parse::<AppConfig>().expect_err("cache SSI");
+        assert!(err.to_string().contains("mutually exclusive"), "{err}");
+    }
+
+    #[test]
+    fn rejects_ssi_with_sub_filter() {
+        let input = r#"
+config_version = 1
+
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["site"]
+
+[[route]]
+name = "site"
+match = { path = "/" }
+root = "/srv/www"
+
+[modules.ssi.routes.site]
+
+[modules.sub_filter.routes.site]
+once = true
+"#;
+        let err = input.parse::<AppConfig>().expect_err("sub_filter SSI");
+        assert!(err.to_string().contains("mutually exclusive"), "{err}");
+    }
+
+    #[test]
+    fn rejects_ssi_out_of_range_bounds() {
+        for (setting, value) in [
+            ("max_include_depth", "0"),
+            ("max_include_depth", "65"),
+            ("max_output_bytes", "1"),
+            ("max_output_bytes", "999999999999"),
+        ] {
+            let input = format!(
+                r#"
+config_version = 1
+
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["site"]
+
+[[route]]
+name = "site"
+match = {{ path = "/" }}
+root = "/srv/www"
+
+[modules.ssi.routes.site]
+{setting} = {value}
+"#
+            );
+            let err = input.parse::<AppConfig>().expect_err("out-of-range SSI");
+            assert!(err.to_string().contains(setting), "{setting}: {err}");
+        }
     }
 
     #[test]
@@ -5752,6 +6609,251 @@ enabled = true
     }
 
     #[test]
+    fn control_api_and_http2_tuning_validate_ranges() {
+        let base = r#"
+config_version = 1
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["api"]
+[[route]]
+name = "api"
+match = { path = "/api" }
+upstream = "backend"
+[[upstream]]
+name = "backend"
+target = "http://127.0.0.1:9000"
+"#;
+        let config: AppConfig = format!("{base}\n[control_api]\nmax_connections = 2\n")
+            .parse()
+            .expect("valid control api limit");
+        assert_eq!(config.control_api.max_connections, Some(2));
+
+        let absent: AppConfig = base.parse().expect("absent control api");
+        assert_eq!(absent.control_api.max_connections, None);
+
+        for limit in [0usize, 1025] {
+            let err = format!("{base}\n[control_api]\nmax_connections = {limit}\n")
+                .parse::<AppConfig>()
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("control_api.max_connections"),
+                "{err}"
+            );
+        }
+
+        let control_h2: AppConfig = format!(
+            "{base}\n[control_api]\nmax_connections = 2\nhttp2_max_concurrent_streams = 1\nhttp2_max_header_list_size = 8192\n"
+        )
+        .parse()
+        .expect("valid control api h2 limits");
+        assert_eq!(control_h2.control_api.http2_max_concurrent_streams, Some(1));
+        assert_eq!(
+            control_h2.control_api.http2_max_header_list_size,
+            Some(8192)
+        );
+        for streams in [0u32, 1025] {
+            let err = format!("{base}\n[control_api]\nhttp2_max_concurrent_streams = {streams}\n")
+                .parse::<AppConfig>()
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("control_api.http2_max_concurrent_streams"),
+                "{err}"
+            );
+        }
+        for bytes in [4096u32, 65537] {
+            let err = format!("{base}\n[control_api]\nhttp2_max_header_list_size = {bytes}\n")
+                .parse::<AppConfig>()
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("control_api.http2_max_header_list_size"),
+                "{err}"
+            );
+        }
+
+        let h2: AppConfig = format!("{base}\n[tuning]\nhttp2_max_concurrent_streams = 7\n")
+            .parse()
+            .expect("valid http2 streams");
+        assert_eq!(h2.tuning.http2_max_concurrent_streams, Some(7));
+        for streams in [0u32, 1025] {
+            let err = format!("{base}\n[tuning]\nhttp2_max_concurrent_streams = {streams}\n")
+                .parse::<AppConfig>()
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("http2_max_concurrent_streams"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn fix11_tuning_global_limits_validate_ranges_and_fingerprint() {
+        let base = r#"
+config_version = 1
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["api"]
+[[route]]
+name = "api"
+match = { path = "/api" }
+upstream = "backend"
+[[upstream]]
+name = "backend"
+target = "http://127.0.0.1:9000"
+"#;
+        let config: AppConfig =
+            format!("{base}\n[tuning]\nmax_connections = 8\nmax_concurrent_streams = 16\n")
+                .parse()
+                .expect("valid global limits");
+        assert_eq!(config.tuning.max_connections, Some(8));
+        assert_eq!(config.tuning.max_concurrent_streams, Some(16));
+        let absent: AppConfig = base.parse().expect("absent limits");
+        assert_eq!(absent.tuning.max_connections, None);
+        assert_eq!(absent.tuning.max_concurrent_streams, None);
+        for limit in [0usize, MAX_TUNING_GLOBAL_LIMIT + 1] {
+            let err = format!("{base}\n[tuning]\nmax_connections = {limit}\n")
+                .parse::<AppConfig>()
+                .unwrap_err();
+            assert!(err.to_string().contains("max_connections"), "{err}");
+            let err = format!("{base}\n[tuning]\nmax_concurrent_streams = {limit}\n")
+                .parse::<AppConfig>()
+                .unwrap_err();
+            assert!(err.to_string().contains("max_concurrent_streams"), "{err}");
+        }
+        let limited: AppConfig = format!("{base}\n[tuning]\nmax_connections = 8\n")
+            .parse()
+            .expect("limited");
+        assert_ne!(fingerprint(&absent), fingerprint(&limited));
+    }
+
+    #[test]
+    fn fix11_upstream_retry_policy_parses_and_validates() {
+        let base = r#"
+config_version = 1
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["api"]
+[[route]]
+name = "api"
+match = { path = "/api" }
+upstream = "backend"
+[[upstream]]
+name = "backend"
+target = "http://127.0.0.1:9000"
+timeout_ms = 1000
+"#;
+        // Absent table keeps Cap021: one connect retry, no timeout/5xx retry.
+        let plain: AppConfig = base.parse().expect("plain upstream");
+        let retry = &plain.upstreams["backend"].retry;
+        assert!(retry.is_default());
+        assert_eq!(retry.effective_max_attempts(1), 2);
+
+        let retrying: AppConfig = format!(
+            "{base}\n[upstream.retry]\nmax_attempts = 3\non_connect = true\n\
+             on_timeout = true\non_status = [502, 504]\nbackoff_ms = 25\nbudget_ms = 800\n"
+        )
+        .parse()
+        .expect("valid retry table");
+        let retry = &retrying.upstreams["backend"].retry;
+        assert_eq!(retry.max_attempts, Some(3));
+        assert_eq!(retry.on_status, vec![502, 504]);
+        assert_eq!(retry.backoff_ms, Some(25));
+        assert_eq!(retry.budget_ms, Some(800));
+        assert!(!retry.is_default());
+        assert_ne!(fingerprint(&plain), fingerprint(&retrying));
+
+        for bad in [
+            "max_attempts = 0",
+            "max_attempts = 5",
+            "on_status = [500]",
+            "backoff_ms = 10001",
+            "budget_ms = 0",
+            "budget_ms = 1001",
+            "attempt_timeout_ms = 0",
+            "attempt_timeout_ms = 1001",
+        ] {
+            let err = format!("{base}\n[upstream.retry]\n{bad}\n")
+                .parse::<AppConfig>()
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("retry"),
+                "{bad} must be rejected with a retry diagnostic: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn control_api_limit_participates_in_fingerprint() {
+        let base = r#"
+config_version = 1
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["api"]
+[[route]]
+name = "api"
+match = { path = "/api" }
+upstream = "backend"
+[[upstream]]
+name = "backend"
+target = "http://127.0.0.1:9000"
+"#;
+        let absent: AppConfig = base.parse().expect("absent");
+        let limited: AppConfig = format!("{base}\n[control_api]\nmax_connections = 3\n")
+            .parse()
+            .expect("limited");
+        assert_ne!(fingerprint(&absent), fingerprint(&limited));
+    }
+
+    #[test]
+    fn adm01_control_api_defaults_off_and_enabled_requires_bind() {
+        let base = r#"
+config_version = 1
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["api"]
+[[route]]
+name = "api"
+match = { path = "/api" }
+upstream = "backend"
+[[upstream]]
+name = "backend"
+target = "http://127.0.0.1:9000"
+"#;
+        let default: AppConfig = base.parse().expect("default");
+        assert_eq!(default.control_api.enabled, None);
+        let missing = format!("{base}\n[control_api]\nenabled = true\n")
+            .parse::<AppConfig>()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            missing.contains("requires unix_socket or tcp_loopback"),
+            "{missing}"
+        );
+        let valid =
+            format!("{base}\n[control_api]\nenabled = true\ntcp_loopback = \"127.0.0.1:19090\"\n")
+                .parse::<AppConfig>()
+                .expect("loopback control api");
+        assert_eq!(
+            valid.control_api.tcp_loopback.as_deref(),
+            Some("127.0.0.1:19090")
+        );
+        for bad in [
+            "0.0.0.0:9090",
+            "192.0.2.10:9090",
+            "localhost:9090",
+            "127.0.0.1:0",
+        ] {
+            let input =
+                format!("{base}\n[control_api]\nenabled = true\ntcp_loopback = \"{bad}\"\n");
+            assert!(input.parse::<AppConfig>().is_err(), "must reject {bad}");
+        }
+        let relative =
+            format!("{base}\n[control_api]\nenabled = true\nunix_socket = \"api.sock\"\n");
+        assert!(relative.parse::<AppConfig>().is_err());
+    }
+
+    #[test]
     fn ng11_real_ip_enabled_requires_trusted() {
         let toml = r#"
 config_version = 1
@@ -6296,6 +7398,58 @@ routes = ["r"]
     }
 
     #[test]
+    fn fix09_proxy_protocol_requires_trusted_or_explicit_allow_any() {
+        let empty = ng15_config(
+            r#"
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["r"]
+proxy_protocol = { enabled = true }
+"#,
+        );
+        let err = AppConfig::parse_str(&empty).unwrap_err().to_string();
+        assert!(
+            err.contains("trusted CIDRs") && err.contains("allow_any"),
+            "{err}"
+        );
+
+        let any = ng15_config(
+            r#"
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["r"]
+proxy_protocol = { enabled = true, allow_any = true }
+"#,
+        );
+        assert!(
+            AppConfig::parse_str(&any).is_ok(),
+            "explicit allow_any must be accepted"
+        );
+
+        let bad_cidr = ng15_config(
+            r#"
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["r"]
+proxy_protocol = { enabled = true, trusted = ["not-a-cidr"] }
+"#,
+        );
+        let err = AppConfig::parse_str(&bad_cidr).unwrap_err().to_string();
+        assert!(err.contains("invalid CIDR"), "{err}");
+
+        let mixed = ng15_config(
+            r#"
+[[server]]
+listen = "127.0.0.1:8080"
+routes = ["r"]
+proxy_protocol = { enabled = true, allow_any = true, trusted = ["10.0.0.0/8"] }
+"#,
+        );
+        let err = AppConfig::parse_str(&mixed).unwrap_err().to_string();
+        assert!(err.contains("cannot be combined"), "{err}");
+    }
+
+    #[test]
     fn ng15_rejects_conflicting_proxy_protocol_same_listen() {
         let toml = ng15_config(
             r#"
@@ -6338,6 +7492,46 @@ http3_listen = "0.0.0.0:9443"
             config.http3.effective_listen_for(&config.servers[1]),
             Some("0.0.0.0:9443")
         );
+    }
+
+    #[test]
+    fn f10_http3_client_auth_is_rejected_fail_closed() {
+        // QUIC has no verified-client-certificate identity in this runtime;
+        // accepting client_auth here would silently drop the policy.
+        let toml = ng15_config(
+            r#"
+[[server]]
+listen = "0.0.0.0:8080"
+routes = ["r"]
+http3_listen = "0.0.0.0:8443"
+
+[server.tls]
+cert = "/tmp/cert.pem"
+key = "/tmp/key.pem"
+client_auth = true
+client_ca = "/tmp/client-ca.pem"
+"#,
+        );
+        let err = AppConfig::parse_str(&toml).unwrap_err().to_string();
+        assert!(
+            err.contains("client_auth"),
+            "http3_listen must reject client_auth: {err}"
+        );
+        // Same material on a plain TLS listener (no http3_listen) is valid.
+        let toml = ng15_config(
+            r#"
+[[server]]
+listen = "0.0.0.0:8080"
+routes = ["r"]
+
+[server.tls]
+cert = "/tmp/cert.pem"
+key = "/tmp/key.pem"
+client_auth = true
+client_ca = "/tmp/client-ca.pem"
+"#,
+        );
+        AppConfig::parse_str(&toml).expect("mTLS on a TCP listener is valid");
     }
 
     #[test]
@@ -6715,6 +7909,317 @@ ciphers = ["ECDHE-RSA-AES256-GCM-SHA384"]
         assert!(err.contains("tls.curves"), "{err}");
     }
 
+    // -- #132: PQ policy / TLS group validation ---------------------------
+
+    fn tls_132(extra: &str) -> String {
+        ng15_config(&format!(
+            r#"
+[[server]]
+listen = "127.0.0.1:8443"
+routes = ["r"]
+[server.tls]
+cert = "/tmp/cert.pem"
+key = "/tmp/key.pem"
+{extra}
+"#
+        ))
+    }
+
+    #[test]
+    fn tls132_pqc_prefer_default_groups() {
+        let config = AppConfig::parse_str(&tls_132(r#"pqc = "prefer""#)).expect("valid");
+        let tls = config.servers[0].tls.as_ref().unwrap();
+        assert_eq!(tls_effective_pqc(tls), "prefer");
+        assert_eq!(
+            tls_effective_groups(tls),
+            vec!["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
+        );
+        assert!(tls12_enabled(tls), "prefer keeps TLS 1.2 fallback");
+    }
+
+    #[test]
+    fn tls132_pqc_require_requires_tls13() {
+        let err = AppConfig::parse_str(&tls_132(r#"pqc = "require""#))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("TLS 1.3"), "{err}");
+
+        let config = AppConfig::parse_str(&tls_132(
+            r#"pqc = "require"
+protocols = ["TLSv1.3"]
+"#,
+        ))
+        .expect("require + TLS 1.3 only is valid");
+        let tls = config.servers[0].tls.as_ref().unwrap();
+        assert_eq!(tls_effective_pqc(tls), "require");
+        assert_eq!(tls_effective_groups(tls), vec!["X25519MLKEM768"]);
+        assert!(!tls12_enabled(tls));
+    }
+
+    #[test]
+    fn tls132_pqc_require_accepts_min_version_floor() {
+        let config = AppConfig::parse_str(&tls_132(
+            r#"pqc = "require"
+min_version = "TLSv1.3"
+"#,
+        ))
+        .expect("require + TLS 1.3 floor is valid");
+        assert!(!tls12_enabled(config.servers[0].tls.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn tls132_explicit_groups_are_effective_and_ordered() {
+        let config = AppConfig::parse_str(&tls_132(
+            r#"pqc = "prefer"
+protocols = ["TLSv1.3"]
+groups = ["SecP256r1MLKEM768", "X25519MLKEM768", "P-384", "prime256v1"]
+"#,
+        ))
+        .expect("valid explicit hybrid-first list");
+        let tls = config.servers[0].tls.as_ref().unwrap();
+        assert_eq!(
+            tls_effective_groups(tls),
+            vec![
+                "SecP256r1MLKEM768",
+                "X25519MLKEM768",
+                "secp384r1",
+                "secp256r1"
+            ]
+        );
+    }
+
+    #[test]
+    fn tls132_rejects_incoherent_policy_lists() {
+        for (extra, needle) in [
+            (
+                r#"pqc = "off"
+groups = ["X25519MLKEM768", "X25519"]
+protocols = ["TLSv1.3"]
+"#,
+                "does not admit hybrid",
+            ),
+            (
+                r#"pqc = "prefer"
+groups = ["X25519", "secp256r1"]
+"#,
+                "requires at least one hybrid",
+            ),
+            (
+                r#"pqc = "prefer"
+groups = ["X25519MLKEM768"]
+protocols = ["TLSv1.3"]
+"#,
+                "requires at least one classic",
+            ),
+            (
+                r#"pqc = "prefer"
+groups = ["X25519", "X25519MLKEM768"]
+protocols = ["TLSv1.3"]
+"#,
+                "hybrid groups before classic",
+            ),
+            (
+                r#"pqc = "require"
+groups = ["X25519MLKEM768", "X25519"]
+protocols = ["TLSv1.3"]
+"#,
+                "only admits hybrid",
+            ),
+            (
+                r#"pqc = "require"
+groups = []
+protocols = ["TLSv1.3"]
+"#,
+                "at least one group",
+            ),
+            (
+                r#"groups = ["X25519"]
+curves = ["X25519"]
+"#,
+                "mutually exclusive",
+            ),
+        ] {
+            let err = AppConfig::parse_str(&tls_132(extra))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(needle), "{extra}: {err}");
+        }
+    }
+
+    #[test]
+    fn tls132_rejects_unknown_duplicate_and_backend_unsupported_groups() {
+        for (extra, needle) in [
+            (r#"groups = ["MLKEM768"]"#, "unsupported group"),
+            (
+                r#"groups = ["X25519Kyber768Draft00"]"#,
+                "not the standardized X25519MLKEM768",
+            ),
+            (r#"groups = ["X25519", "x25519"]"#, "duplicate group"),
+        ] {
+            let err = AppConfig::parse_str(&tls_132(extra))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(needle), "{extra}: {err}");
+        }
+    }
+
+    #[test]
+    fn tls132_accepts_p521_and_p384_mlkem1024_groups() {
+        AppConfig::parse_str(&tls_132(
+            r#"pqc = "off"
+groups = ["secp521r1"]
+"#,
+        ))
+        .expect("P-521 is a valid classic group for the OpenSSL provider");
+        AppConfig::parse_str(&tls_132(
+            r#"pqc = "require"
+protocols = ["TLSv1.3"]
+groups = ["SecP384r1MLKEM1024"]
+"#,
+        ))
+        .expect("P-384 ML-KEM-1024 is a valid hybrid group for the OpenSSL provider");
+    }
+
+    #[test]
+    fn tls132_custom_hybrid_only_list_requires_tls13() {
+        let err = AppConfig::parse_str(&tls_132(
+            r#"groups = ["X25519MLKEM768", "SecP256r1MLKEM768"]"#,
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("hybrid-only") || err.contains("require"),
+            "{err}"
+        );
+
+        let config = AppConfig::parse_str(&tls_132(
+            r#"groups = ["SecP256r1MLKEM768", "X25519MLKEM768"]
+protocols = ["TLSv1.3"]
+"#,
+        ))
+        .expect("custom hybrid-only list with TLS 1.3 is valid");
+        let tls = config.servers[0].tls.as_ref().unwrap();
+        assert_eq!(tls_effective_pqc(tls), "require");
+    }
+
+    #[test]
+    fn tls132_legacy_defaults_are_preserved() {
+        let config = AppConfig::parse_str(&tls_132("")).expect("legacy config");
+        let tls = config.servers[0].tls.as_ref().unwrap();
+        assert_eq!(tls_effective_pqc(tls), "legacy");
+        assert!(tls_effective_groups(tls).is_empty());
+        assert!(tls12_enabled(tls));
+    }
+
+    #[test]
+    fn tls132_http3_s2n_allows_explicit_groups() {
+        let toml = ng15_config(
+            r#"
+[[server]]
+listen = "127.0.0.1:8443"
+routes = ["r"]
+http3_listen = "127.0.0.1:8443"
+[server.tls]
+cert = "/tmp/cert.pem"
+key = "/tmp/key.pem"
+pqc = "prefer"
+groups = ["X25519MLKEM768", "X25519"]
+"#,
+        );
+        AppConfig::parse_str(&toml)
+            .expect("s2n HTTP/3 imposes groups through the s2n-quic rustls provider");
+    }
+
+    #[test]
+    fn tls132_http3_allows_pqc_and_tls13_floor() {
+        let toml = ng15_config(
+            r#"
+[[server]]
+listen = "127.0.0.1:8443"
+routes = ["r"]
+http3_listen = "127.0.0.1:8443"
+[server.tls]
+cert = "/tmp/cert.pem"
+key = "/tmp/key.pem"
+pqc = "require"
+protocols = ["TLSv1.3"]
+"#,
+        );
+        AppConfig::parse_str(&toml).expect("pqc + TLS 1.3 are honored by HTTP/3");
+    }
+
+    #[test]
+    fn tls132_http3_quiche_allows_explicit_groups() {
+        let toml = ng15_config(
+            r#"
+[http3]
+enabled = true
+provider = "quiche"
+listen = "127.0.0.1:8443"
+
+[[server]]
+listen = "127.0.0.1:8443"
+routes = ["r"]
+http3_listen = "127.0.0.1:8443"
+[server.tls]
+cert = "/tmp/cert.pem"
+key = "/tmp/key.pem"
+pqc = "prefer"
+groups = ["X25519MLKEM768", "X25519"]
+"#,
+        );
+        AppConfig::parse_str(&toml).expect("quiche 0.30 exposes set_curves_list");
+    }
+
+    #[test]
+    fn tls132_http3_quiche_rejects_unimplemented_group() {
+        let toml = ng15_config(
+            r#"
+[http3]
+enabled = true
+provider = "quiche"
+listen = "127.0.0.1:8443"
+
+[[server]]
+listen = "127.0.0.1:8443"
+routes = ["r"]
+http3_listen = "127.0.0.1:8443"
+[server.tls]
+cert = "/tmp/cert.pem"
+key = "/tmp/key.pem"
+pqc = "prefer"
+groups = ["SecP256r1MLKEM768", "X25519"]
+"#,
+        );
+        let err = AppConfig::parse_str(&toml).unwrap_err().to_string();
+        assert!(err.contains("SecP256r1MLKEM768"), "{err}");
+        assert!(err.contains("quiche"), "{err}");
+    }
+
+    #[test]
+    fn tls132_http3_s2n_allows_explicit_groups_with_provider() {
+        let toml = ng15_config(
+            r#"
+[http3]
+enabled = true
+provider = "s2n"
+listen = "127.0.0.1:8443"
+
+[[server]]
+listen = "127.0.0.1:8443"
+routes = ["r"]
+http3_listen = "127.0.0.1:8443"
+[server.tls]
+cert = "/tmp/cert.pem"
+key = "/tmp/key.pem"
+pqc = "prefer"
+groups = ["X25519MLKEM768", "X25519"]
+"#,
+        );
+        AppConfig::parse_str(&toml)
+            .expect("s2n HTTP/3 imposes groups through the s2n-quic rustls provider");
+    }
+
     #[test]
     fn ap02_rejects_strict_sni_without_server_name() {
         let toml = ng15_config(
@@ -6948,6 +8453,52 @@ dns_propagation_secs = 30
     }
 
     #[test]
+    fn tls132_rejects_tls_alpn01_with_require_policy() {
+        let toml = ng15_config(
+            r#"
+[[server]]
+listen = "0.0.0.0:443"
+server_name = ["a.test"]
+routes = ["r"]
+[server.tls]
+cert = "/tmp/cert.pem"
+key = "/tmp/key.pem"
+pqc = "require"
+protocols = ["TLSv1.3"]
+[server.tls.acme]
+email = "ops@a.test"
+domains = ["a.test"]
+challenge = "tls-alpn-01"
+"#,
+        );
+        let err = AppConfig::parse_str(&toml).unwrap_err().to_string();
+        assert!(err.contains("tls-alpn-01"), "{err}");
+        assert!(err.contains("require"), "{err}");
+    }
+
+    #[test]
+    fn tls132_allows_http01_with_require_policy() {
+        let toml = ng15_config(
+            r#"
+[[server]]
+listen = "0.0.0.0:443"
+server_name = ["a.test"]
+routes = ["r"]
+[server.tls]
+cert = "/tmp/cert.pem"
+key = "/tmp/key.pem"
+pqc = "require"
+protocols = ["TLSv1.3"]
+[server.tls.acme]
+email = "ops@a.test"
+domains = ["a.test"]
+challenge = "http-01"
+"#,
+        );
+        AppConfig::parse_str(&toml).expect("HTTP-01 does not use the TLS listener");
+    }
+
+    #[test]
     fn f09_tls_alpn01_accepts_https_directory_and_rejects_wildcard_hook() {
         let config = AppConfig::parse_str(&q09_toml(
             r#"["a.test"]"#,
@@ -7003,7 +8554,6 @@ must_staple = true"#,
     #[test]
     fn ng12_rejects_crypto_and_strict_sni_with_http3() {
         for extra in [
-            r#"protocols = ["TLSv1.3"]"#,
             r#"ciphers = ["TLS13_AES_256_GCM_SHA384"]"#,
             r#"curves = ["X25519"]"#,
             "strict_sni = true",

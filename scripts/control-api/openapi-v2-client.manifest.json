@@ -1,0 +1,19 @@
+{
+  "adapter": "scripts/control-api/patches/v2-client-transport.py",
+  "adapter_sha256": "f0d56935dc773e2c331978cc67fc14ab17f021045b906e8323be55df90ac3bc3",
+  "business_operations": 51,
+  "config": "scripts/control-api/openapi-to-rust-v2.toml",
+  "config_sha256": "fdb66afbde0eec50420fe18a025ff0af0754b1b5d6cbff4f73962f1e96dcc6c9",
+  "files": {
+    "client.rs": "35e29f428bbcd47d1c2c3da20ebd015f5ab5646506de418a856ac1443361de46",
+    "mod.rs": "332a068b525627336e666bea93421e786ce2bd3fba1f0faec2e45f4b21c1711d",
+    "types.rs": "8c9f3d1974f36bf352d206852cd2e5c27b792bc8b0dd65ed2efe4edec04228d8"
+  },
+  "generator": "openapi-to-rust",
+  "generator_version": "openapi-to-rust 0.12.1",
+  "head_operations": 23,
+  "openapi_sha256": "e5574f70cd2a4dcd34ee026077af187a8cf0d44c37a1f06b3c35e14d453ee6b3",
+  "openapi_spec": "docs/control-api/openapi-v2.json",
+  "operations": 74,
+  "rustfmt_version": "rustfmt 1.10.0-stable (58cf8f9c35 2026-10-13)"
+}

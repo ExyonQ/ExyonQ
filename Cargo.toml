@@ -20,6 +20,8 @@ members = [
   "compat/openlitespeed",
   "cli/exyonq",
   "cli/exyonqctl",
+  "cli/eq-agent",
+  "cli/eq-agent-ca",
   "cli/exyonq-compat",
   "xtask",
   "tests/integration",
@@ -35,7 +37,6 @@ members = [
   "crates/exyonq-mod-http3",
   "crates/exyonq-http3-provider-api",
   "crates/exyonq-http3-provider-s2n",
-  "crates/exyonq-http3-provider-quiche",
   "crates/exyonq-cache",
   "crates/exyonq-control-api",
   "crates/exyonq-cache-redis",
@@ -60,14 +61,16 @@ members = [
 ]
 
 [workspace.package]
-version = "0.9.3"
+version = "0.9.4"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/ExyonQ/ExyonQ"
 
 [workspace.dependencies]
 anyhow = "1"
-chrono = "0.4"
+# NG-22 SSI: strftime-compatible dates. `time` 0.3 is already in the graph;
+# chrono is unmaintained and Veyra's cargo-deny rejects it.
+time = { version = "0.3", default-features = false, features = ["std", "local-offset"] }
 async-trait = "0.1"
 bytes = "1"
 memmap2 = "0.9.11"
@@ -92,9 +95,13 @@ tokio-rustls = "0.26"
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# #132: `aws-lc-rs` is required for the hybrid ML-KEM groups (ring has no
+# ML-KEM). Both providers are compiled; the process default stays ring (installed
+# at startup) and aws-lc-rs is only used by acceptors that request hybrid groups.
+# Feature-only change: aws-lc-rs was already in the graph via reqwest/hyper-rustls.
+rustls = { version = "0.23", default-features = false, features = ["ring", "aws-lc-rs", "std", "tls12"] }
 instant-acme = { version = "0.8.5", default-features = false, features = ["hyper-rustls", "ring"] }
-wasmtime = { version = "=51.0.0", default-features = false, features = ["cranelift", "pooling-allocator", "runtime"] }
+wasmtime = { version = "=51.0.2", default-features = false, features = ["cranelift", "pooling-allocator", "runtime"] }
 dashmap = "6"
 
 # Internal workspace crates are path-only on purpose: they are consumed in-tree
@@ -131,6 +138,7 @@ exyonq-mod-http3 = { path = "crates/exyonq-mod-http3", default-features = false 
 exyonq-cache = { path = "crates/exyonq-cache" }
 exyonq-control-api = { path = "crates/exyonq-control-api" }
 exyonq-control-api-client = { path = "crates/exyonq-control-api-client" }
+eq-agent-ca = { path = "cli/eq-agent-ca" }
 exyonq-cache-redis = { path = "crates/exyonq-cache-redis" }
 exyonq-runtime-plan = { path = "crates/exyonq-runtime-plan" }
 exyonq-module-pipeline = { path = "crates/exyonq-module-pipeline" }
@@ -142,11 +150,22 @@ regex = "1"
 ipnetwork = "0.21"
 hmac = "0.13"
 sha2 = "0.11"
+# NG-23: Ed25519 artifact-signature verification in the WASM plugin host.
+# Reuses the ring 0.17 line already resolved by rustls/quinn/rcgen (0.17.14).
+ring = "0.17"
 getrandom = "0.3"
 exyonq-waf-api = { path = "crates/exyonq-waf-api" }
 exyonq-waf = { path = "crates/exyonq-waf" }
 exyonq-observability = { path = "crates/exyonq-observability" }
 tracing-appender = "0.2.5"
+# #132: CryptoProvider with P-521 and the P-256/P-384 ML-KEM hybrids. The
+# upstream 0.4.2 release lacks the two hybrid constants; the local patch only
+# adds those constants (OpenSSL EVP does the key exchange; no crypto code here).
+rustls-openssl = "0.4.2"
+
+[patch.crates-io]
+rustls-openssl = { path = "third_party/rustls-openssl" }
+s2n-quic-rustls = { path = "third_party/s2n-quic-rustls" }
 
 [profile.release]
 lto = true

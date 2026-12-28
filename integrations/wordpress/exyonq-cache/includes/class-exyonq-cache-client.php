@@ -397,6 +397,7 @@ final class ExyonQ_Cache_Client {
 			'command'        => isset( $decoded['command'] ) ? (string) $decoded['command'] : '',
 			'purged_entries' => isset( $decoded['purged_entries'] ) ? (int) $decoded['purged_entries'] : 0,
 			'purged_bytes'   => isset( $decoded['purged_bytes'] ) ? (int) $decoded['purged_bytes'] : 0,
+			'not_found'      => ! empty( $decoded['not_found'] ),
 		);
 		if ( ! $ok ) {
 			$out['error'] = isset( $decoded['error'] ) ? (string) $decoded['error'] : 'purge_failed';
@@ -407,6 +408,14 @@ final class ExyonQ_Cache_Client {
 			return $out;
 		}
 
+		if ( ! empty( $out['not_found'] ) ) {
+			// Idempotent no-op: the URL/tag was already absent. Observable as
+			// zero entries purged, never as a WARN/failure.
+			$this->bump( 'purge_empty' );
+			$this->last_result = 'empty:' . ( $out['command'] ?: 'purge' );
+			$this->persist_outcome( true, 'not_found', 0, 0, $out['command'] );
+			return $out;
+		}
 		$this->bump( 'purge_success' );
 		$this->last_result = 'ok:' . ( $out['command'] ?: 'purge' );
 		$this->persist_outcome( true, '', $out['purged_entries'], $out['purged_bytes'], $out['command'] );

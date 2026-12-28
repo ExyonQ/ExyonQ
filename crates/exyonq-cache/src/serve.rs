@@ -94,6 +94,12 @@ pub async fn serve_with_cache<F, Fut>(
     key: CacheKey,
     route_idx: usize,
     runtime_generation: u64,
+    // FIX-11: tenant/route scope stored on the entry so purge can target it.
+    site_id: u64,
+    // FIX-11: configured route invalidation tags merged with load tags.
+    route_tags: Arc<[String]>,
+    // FIX-11: URL-group index so `purge url` reaches every variant of this URL.
+    url_group: Option<u64>,
     head_only: bool,
     policy: &CompiledCachePolicy,
     hooks: ServeHooks,
@@ -125,6 +131,9 @@ where
                 key,
                 route_idx,
                 runtime_generation,
+                site_id,
+                &route_tags,
+                url_group,
                 policy,
                 hooks,
                 load,
@@ -150,6 +159,9 @@ where
                 key,
                 route_idx,
                 runtime_generation,
+                site_id,
+                &route_tags,
+                url_group,
                 policy,
                 hooks,
                 load,
@@ -165,6 +177,9 @@ fn store_load(
     key: CacheKey,
     route_idx: usize,
     runtime_generation: u64,
+    site_id: u64,
+    route_tags: &Arc<[String]>,
+    url_group: Option<u64>,
     policy: &CompiledCachePolicy,
     hooks: ServeHooks,
     load: CacheLoadOutcome,
@@ -187,9 +202,22 @@ fn store_load(
     }
 
     let headers = filter_storable_headers(&load.headers);
+    // FIX-11: route tags and load tags are both purge selectors. Deduplicate so
+    // the tag index cannot hold the same key twice for one entry.
+    let tags: Arc<[String]> = if route_tags.is_empty() && load.invalidation_tags.is_empty() {
+        Arc::from([])
+    } else {
+        let mut merged: Vec<String> = route_tags.iter().cloned().collect();
+        for tag in load.invalidation_tags.iter() {
+            if !merged.iter().any(|existing| existing == tag) {
+                merged.push(tag.clone());
+            }
+        }
+        Arc::from(merged)
+    };
     cache.insert_entry(
         key,
-        0, // site_id: request-path wiring deferred (WC2 foundation)
+        site_id,
         route_idx,
         runtime_generation,
         policy.ttl,
@@ -198,8 +226,8 @@ fn store_load(
         load.body.clone(),
         load.static_identity,
         hooks.namespace,
-        load.invalidation_tags,
-        None,
+        tags,
+        url_group,
         hooks.metrics,
     );
 

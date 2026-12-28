@@ -36,7 +36,8 @@ mod xml;
 pub use challenge::{ChallengeProvider, ChallengeProviderKind, ChallengeService};
 pub use compile::{
     compile_waf, BuiltinDetectors, CompileError, DetectorToggle, ExclusionInput, FailPolicy,
-    IpFilterEntry, IpFilterInput, MatchTarget, RuleInput, RulesetInput, WafCompileInput,
+    IpFilterEntry, IpFilterInput, MatchOperator, MatchTarget, RuleInput, RuleScope, RulesetInput,
+    WafCompileInput,
 };
 pub use crs::{
     parse_rule_file, parse_rule_file_with_base, CrsOp, CrsRuleInput, CrsRulesetInput, CrsTarget,
@@ -49,3 +50,8 @@ pub use exyonq_waf_api::{ChallengeIssue, ChallengeVerifyResult, WafChallengeHand
 
 /// Rule id emitted when body inspection budget is exhausted under Block / LogAndAllow.
 pub const RULE_ID_BODY_INSPECTION_LIMIT: &str = "EXY-LIMIT-BODY-001";
+
+/// FIX-05: rule id emitted when a response-phase `country` rule could not be
+/// evaluated because the request has no GeoIP country context. The decision is
+/// `Log` (never a silent allow): the omission is visible in logs/metrics/audit.
+pub const RULE_ID_GEOIP_CONTEXT_UNAVAILABLE: &str = "EXY-GEOIP-CONTEXT-001";

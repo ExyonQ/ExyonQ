@@ -1,0 +1,7 @@
+target/
+Cargo.lock
+lcov.info
+fips-vm-report-*.txt
+fips-vm-report-*.log
+target-vm/
+openssl-custom/

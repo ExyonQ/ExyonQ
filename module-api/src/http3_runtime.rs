@@ -36,6 +36,19 @@ pub struct Http3MaterializedResponse {
 
 pub type Http3DispatchError = Box<dyn Error + Send + Sync>;
 
+/// Typed sentinel used by a dispatcher to ask the H3 provider to reset only
+/// this request stream (no HTTP response; used by WAF `action = "444"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Http3StreamAbort;
+
+impl std::fmt::Display for Http3StreamAbort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("http3 stream abort without response")
+    }
+}
+
+impl Error for Http3StreamAbort {}
+
 /// Admission rejected while the kernel is draining (no connection counter increment).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Http3DrainRejected;

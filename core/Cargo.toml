@@ -30,15 +30,19 @@ exyonq-control-api = { workspace = true }
 exyonq-runtime-plan = { workspace = true }
 exyonq-module-pipeline = { workspace = true }
 exyonq-mod-tls = { workspace = true }
-# Provider selected via [features]; workspace dep has default-features=false.
+# Provider selected via [features]
 exyonq-mod-http3 = { workspace = true }
 exyonq-waf-api = { workspace = true }
 arc-swap.workspace = true
+# NG-22 SSI: DATE_LOCAL/DATE_GMT formatting and `if expr` regex operands.
+time.workspace = true
+regex.workspace = true
 ipnetwork.workspace = true
 serde_json.workspace = true
 sha1 = "0.10"
 bcrypt = "0.19"
 base64 = "0.22"
+getrandom.workspace = true
 subtle = "2.6"
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -66,10 +70,10 @@ exyonq-mod-tls = { workspace = true }
 
 [features]
 # P13D Phase 6R: product default s2n; quiche optional; Quinn rollback-only.
-default = ["http3-provider-s2n"]
+default = ["http3-provider-s2n", "tls-openssl"]
 http3-provider-quinn-legacy = ["exyonq-mod-http3/http3-provider-quinn-legacy"]
 http3-provider-s2n = ["exyonq-mod-http3/http3-provider-s2n"]
-http3-provider-quiche = ["exyonq-mod-http3/http3-provider-quiche"]
+tls-openssl = ["exyonq-mod-tls/tls-openssl", "exyonq-mod-http3/http3-tls-openssl"]
 test-utils = []
 p8-app-attribution = ["exyonq-mod-proxy/p8-app-attribution"]
 p8-transport-diag = ["exyonq-mod-proxy/p8-transport-diag"]

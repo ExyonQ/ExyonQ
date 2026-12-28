@@ -13,12 +13,13 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-//! WC3 — CachePurgePort over SharedServerState.fpc_cache (off request hot path).
+//! WC3/FIX-11 — CachePurgePort over the FPC store and the process-wide backend
+//! response-cache namespaces (static/proxy/FastCGI); off the request hot path.
 
 use crate::reload::{self, SharedServerState};
 use exyonq_cache::{
     normalize_host, note_fpc_purge_rejected, note_fpc_purge_request, note_fpc_purge_success,
-    CacheKeyParts,
+    url_group, CacheKeyParts, PurgeStats,
 };
 use exyonq_module_api::cache_purge::{CachePurgeOp, CachePurgeOutcome, CachePurgePort};
 use exyonq_module_api::{fpc_canonicalize_path, fpc_query_decision};
@@ -30,50 +31,31 @@ pub struct CoreCachePurgePort {
 }
 
 impl CoreCachePurgePort {
-    fn resolve_route_for_site(
-        state: &crate::server::state::ServerState,
-        site_id: u64,
-    ) -> Option<usize> {
-        state
-            .snapshot
-            .full_page_cache
-            .route_site_ids
-            .iter()
-            .position(|&id| id == site_id)
-    }
-
+    /// FIX-11: every backend microcache namespace lives in the process-wide
+    /// `ResponseCache` next to FPC. A purge op is applied to the generation's FPC
+    /// store *and* to that shared store, so `purge url|tag|site|generation`
+    /// covers FPC, proxy, static and FastCGI entries in one call.
     fn purge_committed(&self, op: CachePurgeOp) -> CachePurgeOutcome {
         note_fpc_purge_request();
         let started = Instant::now();
         let state = reload::read_state(&self.shared);
         let generation = state.generation;
+        let sites = &state.snapshot.full_page_cache.route_site_ids;
 
-        let Some(cache) = state.fpc_cache.as_ref() else {
-            note_fpc_purge_rejected("internal_error");
-            let site = match &op {
-                CachePurgeOp::Url { site_id, .. }
-                | CachePurgeOp::Site { site_id }
-                | CachePurgeOp::Generation { site_id, .. }
-                | CachePurgeOp::Tag { site_id, .. } => *site_id,
-            };
-            return CachePurgeOutcome::fail(op_name(&op), site, generation, "internal_error");
+        let op_site = match &op {
+            CachePurgeOp::Url { site_id, .. }
+            | CachePurgeOp::Site { site_id }
+            | CachePurgeOp::Generation { site_id, .. }
+            | CachePurgeOp::Tag { site_id, .. } => *site_id,
+        };
+        let Some(route_idx) = sites.iter().position(|&id| id == op_site) else {
+            note_fpc_purge_rejected("unauthorized");
+            return CachePurgeOutcome::fail(op_name(&op), op_site, generation, "unauthorized");
         };
 
-        match op {
+        let outcome = match op {
             CachePurgeOp::Tag { site_id, tag } => {
-                if Self::resolve_route_for_site(&state, site_id).is_none() {
-                    note_fpc_purge_rejected("unauthorized");
-                    return CachePurgeOutcome::fail(
-                        "purge.tag",
-                        site_id,
-                        generation,
-                        "unauthorized",
-                    );
-                }
-                // NG-16: the tag index is global; `invalidate_tag` filters by
-                // the entry's own site_id so this purge stays tenant-scoped.
-                // Tag purges are node-local (no WC7 invalidation event yet).
-                let stats = cache.invalidate_tag_for_site(site_id, &tag);
+                let stats = invalidate_tag_everywhere(&state, site_id, &tag);
                 let us = started.elapsed().as_micros() as u64;
                 note_fpc_purge_success(stats.purged_entries, stats.purged_bytes, us);
                 CachePurgeOutcome::success(
@@ -85,16 +67,7 @@ impl CoreCachePurgePort {
                 )
             }
             CachePurgeOp::Site { site_id } => {
-                if Self::resolve_route_for_site(&state, site_id).is_none() {
-                    note_fpc_purge_rejected("unauthorized");
-                    return CachePurgeOutcome::fail(
-                        "purge.site",
-                        site_id,
-                        generation,
-                        "unauthorized",
-                    );
-                }
-                let stats = cache.invalidate_site(site_id);
+                let stats = invalidate_site_everywhere(&state, site_id);
                 let us = started.elapsed().as_micros() as u64;
                 note_fpc_purge_success(stats.purged_entries, stats.purged_bytes, us);
                 CachePurgeOutcome::success(
@@ -109,16 +82,7 @@ impl CoreCachePurgePort {
                 site_id,
                 generation: target_gen,
             } => {
-                if Self::resolve_route_for_site(&state, site_id).is_none() {
-                    note_fpc_purge_rejected("unauthorized");
-                    return CachePurgeOutcome::fail(
-                        "purge.generation",
-                        site_id,
-                        generation,
-                        "unauthorized",
-                    );
-                }
-                let stats = cache.invalidate_site_runtime_generation(site_id, target_gen);
+                let stats = invalidate_generation_everywhere(&state, site_id, target_gen);
                 let us = started.elapsed().as_micros() as u64;
                 note_fpc_purge_success(stats.purged_entries, stats.purged_bytes, us);
                 CachePurgeOutcome::success(
@@ -136,24 +100,6 @@ impl CoreCachePurgePort {
                 path,
                 query,
             } => {
-                let Some(route_idx) = Self::resolve_route_for_site(&state, site_id) else {
-                    note_fpc_purge_rejected("unauthorized");
-                    return CachePurgeOutcome::fail(
-                        "purge.url",
-                        site_id,
-                        generation,
-                        "unauthorized",
-                    );
-                };
-                let Some(backend_id) = state.snapshot.route_backend_id(route_idx) else {
-                    note_fpc_purge_rejected("invalid_scope");
-                    return CachePurgeOutcome::fail(
-                        "purge.url",
-                        site_id,
-                        generation,
-                        "invalid_scope",
-                    );
-                };
                 let Some(canon_path) = fpc_canonicalize_path(&path) else {
                     note_fpc_purge_rejected("invalid_key");
                     return CachePurgeOutcome::fail(
@@ -185,33 +131,70 @@ impl CoreCachePurgePort {
                         );
                     }
                 };
-                let parts = CacheKeyParts {
-                    range: String::new(),
-                    site_id,
-                    namespace: state.snapshot.full_page_cache.namespace,
-                    backend_id: backend_id.index(),
-                    runtime_generation: generation,
-                    policy_generation: 0,
-                    route_idx,
-                    method: "GET".into(),
-                    scheme,
-                    host: normalize_host(Some(&host)),
-                    path: canon_path,
-                    query: canon_query,
-                    content_encoding: "identity".into(),
-                    vary: String::new(),
-                };
-                // AUDIT-D5: `vary: ""` + exact-key invalidate only ever
-                // matched unvarianted entries — Vary/coding/range variants
-                // survived every purge. The URL group kills them wholesale.
-                let group = exyonq_cache::url_group(&parts);
-                let stats = cache.invalidate_url_group(group);
+                let normalized_host = normalize_host(Some(&host));
+                let mut stats = PurgeStats::default();
+
+                // FPC namespace (tenant + backend-scoped compiled key).
+                if let Some(cache) = state.fpc_cache.as_ref() {
+                    if let Some(backend_id) = state.snapshot.route_backend_id(route_idx) {
+                        let parts = CacheKeyParts {
+                            range: String::new(),
+                            site_id,
+                            namespace: state.snapshot.full_page_cache.namespace,
+                            backend_id: backend_id.index(),
+                            runtime_generation: generation,
+                            policy_generation: 0,
+                            route_idx,
+                            method: "GET".into(),
+                            scheme: scheme.clone(),
+                            host: normalized_host.clone(),
+                            path: canon_path.clone(),
+                            query: canon_query.clone(),
+                            content_encoding: "identity".into(),
+                            vary: String::new(),
+                        };
+                        add_stats(&mut stats, cache.invalidate_url_group(url_group(&parts)));
+                    }
+                }
+
+                // Backend microcache namespaces: static/proxy/FastCGI keys use
+                // the literal request path and query (not the FPC canonical
+                // form), so both spellings are swept when they differ.
+                if let Some(policy) = state.snapshot.cache_policy_for_route(route_idx) {
+                    if let Some(namespace) = route_cache_namespace(&state, route_idx) {
+                        let mut paths = vec![path.clone()];
+                        if canon_path != path {
+                            paths.push(canon_path);
+                        }
+                        let global = exyonq_cache::global_response_cache();
+                        for cache_path in paths {
+                            let parts = CacheKeyParts {
+                                range: String::new(),
+                                site_id,
+                                namespace,
+                                backend_id: 0,
+                                runtime_generation: generation,
+                                policy_generation: policy.policy_generation,
+                                route_idx,
+                                method: "GET".into(),
+                                scheme: scheme.clone(),
+                                host: normalized_host.clone(),
+                                path: cache_path,
+                                query: query.clone(),
+                                content_encoding: "identity".into(),
+                                vary: String::new(),
+                            };
+                            add_stats(&mut stats, global.invalidate_url_group(url_group(&parts)));
+                        }
+                    }
+                }
+
                 let us = started.elapsed().as_micros() as u64;
-                // Cap057 LA-CAP057-003: purge.url must not report operator success when
-                // zero live entries were removed (wrong scheme/host/key → no-op).
+                // Cap057 LA-CAP057-003: purge.url must not report operator
+                // success when zero live entries were removed in every cache.
                 if stats.purged_entries == 0 {
-                    note_fpc_purge_rejected("not_found");
-                    return CachePurgeOutcome::fail("purge.url", site_id, generation, "not_found");
+                    note_fpc_purge_success(0, 0, 0);
+                    return CachePurgeOutcome::not_found("purge.url", site_id, generation);
                 }
                 note_fpc_purge_success(stats.purged_entries, stats.purged_bytes, us);
                 CachePurgeOutcome::success(
@@ -222,8 +205,82 @@ impl CoreCachePurgePort {
                     generation,
                 )
             }
-        }
+        };
+        outcome
     }
+}
+
+/// FIX-11: compiled namespace for a route's backend cache (None = uncached route).
+fn route_cache_namespace(
+    state: &crate::server::state::ServerState,
+    route_idx: usize,
+) -> Option<u16> {
+    let route = state.config.routes.get(route_idx)?;
+    if route.root.is_some() {
+        Some(exyonq_module_api::CACHE_NAMESPACE_STATIC)
+    } else if route.fastcgi.is_some() {
+        Some(exyonq_module_api::CACHE_NAMESPACE_FCGI)
+    } else if route.upstream.is_some() {
+        Some(exyonq_module_api::CACHE_NAMESPACE_PROXY)
+    } else {
+        None
+    }
+}
+
+fn add_stats(total: &mut PurgeStats, stats: PurgeStats) {
+    total.purged_entries = total.purged_entries.saturating_add(stats.purged_entries);
+    total.purged_bytes = total.purged_bytes.saturating_add(stats.purged_bytes);
+}
+
+fn invalidate_site_everywhere(
+    state: &crate::server::state::ServerState,
+    site_id: u64,
+) -> PurgeStats {
+    let mut stats = PurgeStats::default();
+    if let Some(cache) = state.fpc_cache.as_ref() {
+        add_stats(&mut stats, cache.invalidate_site(site_id));
+    }
+    add_stats(
+        &mut stats,
+        exyonq_cache::global_response_cache().invalidate_site(site_id),
+    );
+    stats
+}
+
+fn invalidate_generation_everywhere(
+    state: &crate::server::state::ServerState,
+    site_id: u64,
+    generation: u64,
+) -> PurgeStats {
+    let mut stats = PurgeStats::default();
+    if let Some(cache) = state.fpc_cache.as_ref() {
+        add_stats(
+            &mut stats,
+            cache.invalidate_site_runtime_generation(site_id, generation),
+        );
+    }
+    add_stats(
+        &mut stats,
+        exyonq_cache::global_response_cache()
+            .invalidate_site_runtime_generation(site_id, generation),
+    );
+    stats
+}
+
+fn invalidate_tag_everywhere(
+    state: &crate::server::state::ServerState,
+    site_id: u64,
+    tag: &str,
+) -> PurgeStats {
+    let mut stats = PurgeStats::default();
+    if let Some(cache) = state.fpc_cache.as_ref() {
+        add_stats(&mut stats, cache.invalidate_tag_for_site(site_id, tag));
+    }
+    add_stats(
+        &mut stats,
+        exyonq_cache::global_response_cache().invalidate_tag_for_site(site_id, tag),
+    );
+    stats
 }
 
 impl CachePurgePort for CoreCachePurgePort {
@@ -415,6 +472,56 @@ pub fn purge_port_with_coordination(
             inner, publisher, node_id, true,
         ),
     )
+}
+
+/// Admin API URL-purge adapter: resolves the same route/site identity the
+/// serving path would use, then delegates to the existing purge port.
+pub struct CoreCacheAdminPort {
+    pub shared: SharedServerState,
+}
+
+impl exyonq_module_api::cache_purge::CacheAdminPort for CoreCacheAdminPort {
+    fn purge_url(&self, scheme: &str, host: &str, path: &str, query: &str) -> CachePurgeOutcome {
+        let state = reload::read_state(&self.shared);
+        let cache_configured = state.snapshot.full_page_cache.enabled
+            || state
+                .config
+                .routes
+                .iter()
+                .any(|route| route.cache.is_some());
+        if !cache_configured {
+            return CachePurgeOutcome::fail(
+                "purge.url",
+                0,
+                state.generation,
+                "cache_not_configured",
+            );
+        }
+        let host_key = exyonq_cache::normalize_host(Some(host));
+        let Some((route_idx, _route)) = state
+            .route_index
+            .match_route_index_with_host(path, Some(host_key.as_str()))
+        else {
+            return CachePurgeOutcome::fail("purge.url", 0, state.generation, "route_not_found");
+        };
+        let Some(site_id) = state
+            .snapshot
+            .full_page_cache
+            .route_site_ids
+            .get(route_idx)
+            .copied()
+            .filter(|id| *id != 0)
+        else {
+            return CachePurgeOutcome::fail("purge.url", 0, state.generation, "no_site");
+        };
+        purge_port(self.shared.clone()).purge(CachePurgeOp::Url {
+            site_id,
+            scheme: scheme.to_owned(),
+            host: host_key,
+            path: path.to_owned(),
+            query: query.to_owned(),
+        })
+    }
 }
 
 #[cfg(test)]

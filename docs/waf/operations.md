@@ -109,6 +109,11 @@ start. Status record:
 
 ## CRS differential evidence (OL-05)
 
+> **Nota 2026-12-27:** el fixture actual tiene **32** exclusiones con evidencia
+> (33 hasta 2026-11-29). El perfil vigente y la evidencia 0.9.4 están en
+> [crs-subset-profile.md](./crs-subset-profile.md); las cifras `33` de las
+> secciones históricas siguientes se conservan como registro de su fecha.
+
 Pinned inputs for the real OWASP CRS differential:
 
 - OWASP CRS `v4.25.0`, commit
@@ -120,7 +125,7 @@ Pinned inputs for the real OWASP CRS differential:
   `owasp/modsecurity-crs@sha256:873ce68a658d2e3b61484a8a24d215f7d15456e7ce5aec5e7114bf000d743365`.
   The image reports nginx `1.30.6` and `libmodsecurity.so.3.0.17` (Alpine
   `3.24.2`). It is a third-party comparison oracle, not an ExyonQ-built image.
-- `scripts/gates/fixtures/ol05-exclusions.json`: 33 evidence-backed parser or
+- `scripts/gates/fixtures/ol05-exclusions.json`: 32 evidence-backed parser or
   reference differences. A product defect must not be added to this list.
 
 Reproduce both passes from the repository root:

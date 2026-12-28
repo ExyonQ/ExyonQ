@@ -21,17 +21,18 @@
 use exyonq_config_ir::{
     AppConfig, WafAbuseMode, WafCaptchaProvider, WafConfig, WafDetectorModeIr, WafIpConfig,
     WafIpEntryIr, WafModeIr, WafOnInspectionLimitIr, WafPhaseIr, WafRuleActionIr,
+    WafRuleOperatorIr,
 };
 use exyonq_core::WafRuntimeBinding;
 use exyonq_ratelimit::SyncTokenBucket;
 use exyonq_waf::{
     BuiltinDetectors, ChallengeProvider, ChallengeService, DetectorToggle, ExclusionInput,
-    FailPolicy, FixedWafEngine, IpFilterEntry, IpFilterInput, MatchTarget, RuleInput, RulesetInput,
-    WafCompileInput,
+    FailPolicy, FixedWafEngine, IpFilterEntry, IpFilterInput, MatchOperator, MatchTarget,
+    RuleInput, RuleScope, RulesetInput, WafCompileInput,
 };
 use exyonq_waf_api::{
     InspectionLimits, OnInspectionLimit, WafAbuseGate, WafAction, WafDecision, WafEngine,
-    WafIpList, WafMode, WafPhase,
+    WafIpList, WafMode, WafPhase, WafResponseOverride,
 };
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -233,11 +234,17 @@ pub fn waf_compile_input_from_ir(waf: &WafConfig) -> Result<WafCompileInput, Str
         let mut rules = Vec::new();
         for rule in &rs.rules {
             rules.push(RuleInput {
+                scope: RuleScope {
+                    hosts: rule.hosts.clone(),
+                    routes: rule.routes.clone(),
+                },
+                response_override: map_response_override(rule),
                 id: rule.id.clone(),
                 enabled: rule.enabled,
                 phases: map_phases(&rule.phases),
                 target: map_target(&rule.target)?,
                 pattern: rule.pattern.clone(),
+                operator: map_rule_operator(rule.operator),
                 action: map_rule_action(rule.action),
             });
         }
@@ -273,6 +280,9 @@ pub fn waf_compile_input_from_ir(waf: &WafConfig) -> Result<WafCompileInput, Str
             host: ex.host.clone(),
             path_prefix: ex.path_prefix.clone(),
             method: ex.method.clone(),
+            phases: map_phases(&ex.phases),
+            fields: ex.fields.iter().map(|f| f.trim().to_string()).collect(),
+            client_ips: ex.client_ips.clone(),
             rule_ids: ex.rule_ids.clone(),
         })
         .collect();
@@ -351,11 +361,41 @@ fn map_on_limit(v: WafOnInspectionLimitIr) -> OnInspectionLimit {
     }
 }
 
+fn map_rule_operator(operator: WafRuleOperatorIr) -> MatchOperator {
+    match operator {
+        WafRuleOperatorIr::Contains => MatchOperator::Contains,
+        WafRuleOperatorIr::Regex => MatchOperator::Regex,
+        WafRuleOperatorIr::Equals => MatchOperator::Equals,
+        WafRuleOperatorIr::BeginsWith => MatchOperator::BeginsWith,
+        WafRuleOperatorIr::EndsWith => MatchOperator::EndsWith,
+        WafRuleOperatorIr::IpMatch => MatchOperator::IpMatch,
+    }
+}
+
 fn map_rule_action(a: WafRuleActionIr) -> WafAction {
     match a {
         WafRuleActionIr::Allow => WafAction::Allow,
         WafRuleActionIr::Log => WafAction::Log,
-        WafRuleActionIr::Block => WafAction::Block,
+        // Terminal actions with a response override are Block at the engine
+        // level; the host applies the recorded override when enforcing.
+        WafRuleActionIr::Block
+        | WafRuleActionIr::Redirect
+        | WafRuleActionIr::Status
+        | WafRuleActionIr::Close => WafAction::Block,
+    }
+}
+
+fn map_response_override(
+    rule: &exyonq_config_ir::WafCustomRuleConfig,
+) -> Option<WafResponseOverride> {
+    match rule.action {
+        WafRuleActionIr::Redirect => Some(WafResponseOverride::Redirect {
+            status: rule.status?,
+            location: rule.location.clone()?,
+        }),
+        WafRuleActionIr::Status => rule.status.map(WafResponseOverride::Status),
+        WafRuleActionIr::Close => Some(WafResponseOverride::Close),
+        WafRuleActionIr::Allow | WafRuleActionIr::Log | WafRuleActionIr::Block => None,
     }
 }
 
@@ -384,14 +424,44 @@ fn map_target(target: &str) -> Result<MatchTarget, String> {
     if t == "body" {
         return Ok(MatchTarget::Body);
     }
+    if t == "client_ip" {
+        return Ok(MatchTarget::ClientIp);
+    }
     if t == "country" {
         return Ok(MatchTarget::Country);
+    }
+    // FIX-04 response-phase targets (real status/headers/body values).
+    if t == "status" || t == "response_status" {
+        return Ok(MatchTarget::Status);
+    }
+    if t == "response_body" {
+        return Ok(MatchTarget::ResponseBody);
+    }
+    if let Some(name) = t.strip_prefix("response_header:") {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("response_header target requires a non-empty name".into());
+        }
+        return Ok(MatchTarget::ResponseHeader(name.to_string()));
     }
     if let Some(name) = t.strip_prefix("header:") {
         return Ok(MatchTarget::Header(name.to_string()));
     }
     if let Some(name) = t.strip_prefix("hdr:") {
         return Ok(MatchTarget::Header(name.to_string()));
+    }
+    // FIX-10 verified mTLS client identity (server-derived, never a header).
+    if t == "tls.cn" || t == "request.auth.tls.cn" {
+        return Ok(MatchTarget::TlsCommonName);
+    }
+    if t == "tls.san" || t == "request.auth.tls.san" {
+        return Ok(MatchTarget::TlsSan);
+    }
+    if t == "tls.subject" || t == "request.auth.tls.subject" {
+        return Ok(MatchTarget::TlsSubject);
+    }
+    if t == "tls.fingerprint" || t == "tls.fp" || t == "request.auth.tls.fingerprint" {
+        return Ok(MatchTarget::TlsFingerprint);
     }
     Err(format!("unsupported waf rule target `{target}`"))
 }
@@ -729,6 +799,41 @@ fn build_abuse_gate_from_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn f10_map_target_accepts_mtls_identity_spellings() {
+        assert_eq!(
+            map_target("tls.cn").expect("tls.cn"),
+            MatchTarget::TlsCommonName
+        );
+        assert_eq!(
+            map_target("request.auth.tls.cn").expect("alias"),
+            MatchTarget::TlsCommonName
+        );
+        assert_eq!(map_target("tls.san").expect("tls.san"), MatchTarget::TlsSan);
+        assert_eq!(
+            map_target("request.auth.tls.san").expect("alias"),
+            MatchTarget::TlsSan
+        );
+        assert_eq!(
+            map_target("tls.subject").expect("tls.subject"),
+            MatchTarget::TlsSubject
+        );
+        for target in ["tls.fingerprint", "tls.fp", "request.auth.tls.fingerprint"] {
+            assert_eq!(
+                map_target(target).expect("tls.fingerprint"),
+                MatchTarget::TlsFingerprint,
+                "{target}"
+            );
+        }
+        assert!(map_target("tls.cn2").is_err());
+        // A header-looking spelling stays a header target: only the exact
+        // `tls.*`/`request.auth.tls.*` vocabulary is the identity.
+        assert_eq!(
+            map_target("header:tls.cn").expect("header"),
+            MatchTarget::Header("tls.cn".into())
+        );
+    }
 
     #[test]
     fn f02_crs_fail_policy_is_effective() {

@@ -13,6 +13,7 @@ config_version = 2
 accept_workers = 4
 keepalive_timeout_ms = 30000
 max_header_bytes = 8192
+http2_max_concurrent_streams = 200
 ```
 
 | Key | Type | Bound | Default |
@@ -20,6 +21,7 @@ max_header_bytes = 8192
 | `accept_workers` | integer | `1..=16` | detected CPU parallelism, clamped to `1..=16` |
 | `keepalive_timeout_ms` | integer (ms) | `1..=600000` | `EXYONQ_READ_TIMEOUT_MS`, else 30000 |
 | `max_header_bytes` | integer (bytes, power of two) | `8192..=65536` | 8192 |
+| `http2_max_concurrent_streams` | integer | `1..=1024` | Hyper's 200 |
 
 ### `accept_workers`
 
@@ -71,6 +73,16 @@ this size (`header_geometry::header_block_limit()`), so the default costs the
 same 8 KiB it always did and a raised cap costs what the cap says. Hyper's default buffer is replaced by this value. It must be a
 power of two in `8192..=65536`; a malformed value fails `exyonq validate`
 instead of being clamped.
+
+### `http2_max_concurrent_streams`
+
+Hyper's HTTP/2 `SETTINGS_MAX_CONCURRENT_STREAMS` for the main server, per
+connection. Absent keeps Hyper's 200. The value is read when a connection is
+accepted, so a reload applies it to new connections; existing connections keep
+the SETTINGS they negotiated. `max_header_bytes` is also the advertised
+`SETTINGS_MAX_HEADER_LIST_SIZE` for HTTP/2, so the H1 and H2 header budgets
+cannot drift apart. Other H2 knobs (flow-control windows, frame size) remain
+Hyper defaults and are not exposed.
 
 ### Live behaviour
 

@@ -312,6 +312,7 @@ mod tests {
 
     fn violation(rule: &str) -> WafViolation {
         WafViolation {
+            response_override: None,
             rule_id: WafRuleId::new(rule),
             phase: WafPhase::RequestHeaders,
             message: "hit".into(),

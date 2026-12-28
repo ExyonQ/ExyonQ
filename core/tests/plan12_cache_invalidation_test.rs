@@ -358,6 +358,9 @@ async fn singleflight_after_invalidation_coalesces_reload() {
         1,
         &Method::GET,
         &policy,
+        0,
+        std::sync::Arc::from([]),
+        None,
         || async {
             loads.fetch_add(1, Ordering::SeqCst);
             identity_load(&file_path, b"v1")
@@ -387,6 +390,9 @@ async fn singleflight_after_invalidation_coalesces_reload() {
                 1,
                 &Method::GET,
                 &policy,
+                0,
+                std::sync::Arc::from([]),
+                None,
                 || async {
                     loads.fetch_add(1, Ordering::SeqCst);
                     identity_load(&file_path, b"v2-longer")

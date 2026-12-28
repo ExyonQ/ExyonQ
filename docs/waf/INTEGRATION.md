@@ -22,12 +22,20 @@ cargo test -p exyonq-core --lib waf::
 
 ## Serve examples
 
-Monitor (signature Block → Log; no host reject for signatures):
+The product defaults are already fail-closed: an absent `[waf]` table is
+`enabled = true`, `mode = "block"` and `on_inspection_limit = "block"`. Do not
+copy a monitor example into production:
 
 ```toml
 [waf]
-mode = "monitor"
+mode = "block"
+on_inspection_limit = "block"
 ```
+
+Monitor is a diagnostic mode only (signature Block → Log; no host reject).
+The historical report that defaults were monitor/log-and-allow applies to an
+older deployment, not to the 0.9.3 IR defaults pinned by `config/ir/src/waf.rs`
+and by `exyonq-config-ir` tests.
 
 ```bash
 exyonq serve ./config.toml

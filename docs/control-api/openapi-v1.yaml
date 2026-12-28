@@ -39,6 +39,29 @@ tags:
   - name: Vhosts
 
 paths:
+  /api/v1/live:
+    get:
+      tags: [Health]
+      summary: Unauthenticated liveness probe
+      responses:
+        "200":
+          description: Process is live
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    enum: [live]
+    head:
+      tags: [Health]
+      summary: HEAD liveness (same headers, empty body)
+      responses:
+        "200":
+          description: Process is live
+
   /api/v1/health:
     get:
       tags: [Health]

@@ -560,6 +560,9 @@ mod tests {
             target: format!("http://127.0.0.1:{upstream_port}"),
             timeout: Duration::from_millis(5000),
             max_connect_retries: 1,
+            retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+                std::time::Duration::ZERO,
+            ),
             host: Some("127.0.0.1".into()),
         };
         let upstream = UpstreamTarget::from_descriptor(&desc).unwrap();
@@ -748,6 +751,9 @@ mod tests {
             target: format!("http://127.0.0.1:{upstream_port}"),
             timeout: Duration::from_millis(5000),
             max_connect_retries: 1,
+            retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+                std::time::Duration::ZERO,
+            ),
             host: Some("127.0.0.1".into()),
         };
         let upstream = UpstreamTarget::from_descriptor(&desc).unwrap();
@@ -810,6 +816,9 @@ mod tests {
             target: format!("http://127.0.0.1:{upstream_port}"),
             timeout: Duration::from_millis(5000),
             max_connect_retries: 1,
+            retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+                std::time::Duration::ZERO,
+            ),
             host: Some("127.0.0.1".into()),
         };
         let upstream = UpstreamTarget::from_descriptor(&desc).unwrap();

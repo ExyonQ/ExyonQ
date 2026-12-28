@@ -66,6 +66,13 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "waf_eval"
+path = "fuzz_targets/waf_eval.rs"
+test = false
+doc = false
+bench = false
+
 [dependencies]
 libfuzzer-sys = "0.4"
 exyonq-core = { path = "../core", default-features = false, features = ["http3-provider-s2n"] }
@@ -74,3 +81,5 @@ exyonq-mod-static = { path = "../crates/exyonq-mod-static" }
 exyonq-mod-proxy = { path = "../crates/exyonq-mod-proxy" }
 exyonq-mod-htaccess = { path = "../crates/exyonq-mod-htaccess" }
 exyonq-compat-nginx = { path = "../compat/nginx" }
+exyonq-waf = { path = "../crates/exyonq-waf" }
+exyonq-waf-api = { path = "../crates/exyonq-waf-api" }

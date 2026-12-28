@@ -1,0 +1,25 @@
+diff -ruN -x .cargo-ok a/src/session.rs b/src/session.rs
+--- a/src/session.rs	2006-07-24 03:21:28
++++ b/src/session.rs	2026-12-25 10:46:47
+@@ -187,10 +187,17 @@
+     }
+ 
+     fn key_exchange_group(&self) -> Option<NamedGroup> {
+-        let group = self
+-            .connection
+-            .negotiated_key_exchange_group()
+-            .and_then(|group| group.name().as_str())?;
++        let negotiated = self.connection.negotiated_key_exchange_group()?;
++        let group = match negotiated.name().as_str() {
++            Some(name) => name,
++            // #132: rustls 0.23 has no named variant for some standardized
++            // hybrids; map the IANA codepoint instead of dropping the event.
++            None => match negotiated.name() {
++                rustls::NamedGroup::Unknown(0x11eb) => "SecP256r1MLKEM768",
++                rustls::NamedGroup::Unknown(0x11ed) => "SecP384r1MLKEM1024",
++                _ => return None,
++            },
++        };
+ 
+         let contains_kem = group.to_lowercase().contains("kem");
+ 

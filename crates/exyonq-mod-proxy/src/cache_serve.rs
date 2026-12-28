@@ -113,6 +113,9 @@ pub async fn serve_proxy_with_cache<F, Fut>(
     runtime_generation: u64,
     client_method: &Method,
     policy: &CompiledCachePolicy,
+    site_id: u64,
+    route_tags: Arc<[String]>,
+    url_group: Option<u64>,
     load_fn: F,
 ) -> Response<BoxBody>
 where
@@ -129,6 +132,9 @@ where
         key,
         route_idx,
         runtime_generation,
+        site_id,
+        route_tags,
+        url_group,
         head_only,
         policy,
         hooks,

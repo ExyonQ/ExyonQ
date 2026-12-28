@@ -124,12 +124,12 @@ use std::path::{Component, Path, PathBuf};
 
 pub use byte_range::{
     decide_range, range_header_from_raw_head, range_header_value, range_response_headers,
-    RangeDecision, SelectedRange,
+    MultipartRanges, RangeDecision, SelectedRange, MAX_MULTIPART_BYTES, MAX_RANGES_PER_REQUEST,
 };
 pub use conditional::{
-    decide_conditional, header_from_raw_head as conditional_header_from_raw_head,
-    not_modified_headers, single_header_value, ConditionalDecision, PreparedStaticWire,
-    StaticValidators, ValidatorIdentity,
+    decide_conditional, header_from_raw_head as conditional_header_from_raw_head, if_range_matches,
+    if_range_permits_range, not_modified_headers, single_header_value, ConditionalDecision,
+    PreparedStaticWire, StaticValidators, ValidatorIdentity,
 };
 use thiserror::Error;
 
@@ -267,6 +267,47 @@ pub fn read_file_range(
     let mut buf = vec![0u8; len_usize];
     file.read_exact(&mut buf)?;
     Ok((buf, content_type_for(path)))
+}
+
+/// Cap019/FIX-12: read several inclusive intervals from one file handle.
+///
+/// Opens the file once, validates every interval against one `fstat`, then
+/// reads them in request order. Used for `multipart/byteranges` bodies, which
+/// are already bounded by [`MAX_MULTIPART_BYTES`] and
+/// [`MAX_RANGES_PER_REQUEST`] before this call.
+pub fn read_file_ranges(
+    path: &Path,
+    ranges: &[SelectedRange],
+) -> Result<Vec<Vec<u8>>, StaticError> {
+    sensitive::ensure_file_name_allowed(path)?;
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(StaticError::NotFound);
+    }
+    let full_length = meta.len();
+    for range in ranges {
+        if range.full_length != full_length {
+            return Err(StaticError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "representation length changed during range reads",
+            )));
+        }
+    }
+    let mut payloads = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let length = usize::try_from(range.content_length()).map_err(|_| {
+            StaticError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "range length exceeds platform usize",
+            ))
+        })?;
+        file.seek(SeekFrom::Start(range.start))?;
+        let mut buf = vec![0u8; length];
+        file.read_exact(&mut buf)?;
+        payloads.push(buf);
+    }
+    Ok(payloads)
 }
 
 pub fn serve_head_sync(path: &Path) -> Result<Response<BoxBody>, StaticError> {

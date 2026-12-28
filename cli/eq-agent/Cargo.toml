@@ -1,0 +1,21 @@
+[package]
+name = "eq-agent"
+description = "ExyonQ local host agent (W2 base; UDS read-only, no public listener)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "eq-agent"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+exyonq-control-api-client.workspace = true
+rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring", "x509-parser"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+x509-parser = { version = "0.18.1", features = ["verify"] }

@@ -34,7 +34,7 @@ use crate::server::hyper_handoff::spawn_hyper_handoff;
 use crate::server::io as conn_io;
 use crate::server::wire_dispatch::{
     evaluate_wire_waf, format_waf_reject_http, might_use_static_wire,
-    waf_wire_materialization_active,
+    waf_wire_materialization_active, wire_route_id_for_head,
 };
 use bytes::Bytes;
 use exyonq_mod_proxy::ProxyClient;
@@ -111,6 +111,47 @@ impl CoreConnectionExecutor {
     }
 
     pub(crate) fn serve_accepted(&self, mut conn: AcceptedConnection) -> ConnectionServeOutcome {
+        // FIX-04: connection-phase WAF at admission on the kernel accept paths
+        // (accept pool / epoll / sync accept), matching the Tokio accept loop.
+        // A blocking connection rule drops the TCP connection before TLS or any
+        // request is parsed.
+        {
+            let state = reload::read_state(&self.shared);
+            if state.waf_wire_inspection_active && state.waf.inspects_connection() {
+                let geo = state.snapshot.geoip_country(conn.peer.ip());
+                let verdict = crate::waf::inspect_connection(
+                    state.waf.as_ref(),
+                    conn.peer.ip(),
+                    geo.as_ref().map(|country| country.iso_code.as_str()),
+                    geo.as_ref()
+                        .and_then(|country| country.continent_code.as_deref()),
+                    state.waf_enforce,
+                );
+                if verdict == crate::waf::ConnectionAdmission::Drop {
+                    return ConnectionServeOutcome::Completed;
+                }
+            }
+        }
+        // FIX-11: process-wide TCP connection budget on the kernel accept paths.
+        // The permit covers the synchronous serve scope; a Hyper handoff keeps
+        // the request-level stream budget (serve_connection) authoritative for
+        // the async lifetime. Default (None) keeps the historical behaviour.
+        let global_connection_permit = {
+            let state = reload::read_state(&self.shared);
+            match crate::server::global_limits::try_acquire_connection(
+                state.config.tuning.max_connections,
+            ) {
+                Some(permit) => permit,
+                None => {
+                    warn!(peer = %conn.peer, limit = "max_connections", "global connection limit reached");
+                    let _ = conn
+                        .stream
+                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    return ConnectionServeOutcome::Completed;
+                }
+            }
+        };
+        let _global_connection_permit = global_connection_permit;
         let client_guard = match self.acquire_connection_guard(conn.peer) {
             Ok(guard) => guard,
             Err(decision) => {
@@ -187,9 +228,24 @@ impl CoreConnectionExecutor {
                 // Every request in this branch is served by Hyper (`spawn_hyper`
                 // below), which runs the same gate and owns the abuse decision:
                 // charging the quota here counted one request twice.
-                if let crate::waf::WafHookResult::Reject(reject) =
-                    evaluate_wire_waf(&state, view.generation, head.as_ref(), &xff, true, None)
-                {
+                let wire_route = wire_route_id_for_head(
+                    &state,
+                    head.as_ref(),
+                    conn.stream.local_addr().ok().map(|addr| addr.port()),
+                );
+                if let crate::waf::WafHookResult::Reject(reject) = evaluate_wire_waf(
+                    &state,
+                    view.generation,
+                    head.as_ref(),
+                    &xff,
+                    true,
+                    None,
+                    wire_route,
+                ) {
+                    if reject.close_without_response {
+                        let _ = conn.stream.shutdown(std::net::Shutdown::Both);
+                        return ConnectionServeOutcome::Completed;
+                    }
                     let bytes = format_waf_reject_http(&reject);
                     let _ = conn.stream.set_nodelay(true);
                     if let Err(err) = conn.stream.write_all(&bytes) {
@@ -215,6 +271,11 @@ impl CoreConnectionExecutor {
             if waf_wire_materialization_active(&state) {
                 let xff = HeaderValue::from_str(&conn.peer.ip().to_string())
                     .unwrap_or_else(|_| HeaderValue::from_static("127.0.0.1"));
+                let wire_route = wire_route_id_for_head(
+                    &state,
+                    head.as_ref(),
+                    conn.stream.local_addr().ok().map(|addr| addr.port()),
+                );
                 if let crate::waf::WafHookResult::Reject(reject) = evaluate_wire_waf(
                     &state,
                     view.generation,
@@ -222,7 +283,12 @@ impl CoreConnectionExecutor {
                     &xff,
                     !wire_answers,
                     None,
+                    wire_route,
                 ) {
+                    if reject.close_without_response {
+                        let _ = conn.stream.shutdown(std::net::Shutdown::Both);
+                        return ConnectionServeOutcome::Completed;
+                    }
                     let bytes = format_waf_reject_http(&reject);
                     let _ = conn.stream.set_nodelay(true);
                     if let Err(err) = conn.stream.write_all(&bytes) {
@@ -314,7 +380,11 @@ impl CoreConnectionExecutor {
         let xff = HeaderValue::from_str(&peer.ip().to_string())
             .unwrap_or_else(|_| HeaderValue::from_static("127.0.0.1"));
         // Wire keepalive answers the request itself: authoritative, abuse included.
-        match evaluate_wire_waf(&state, generation, head, &xff, false, None) {
+        let wire_route = wire_route_id_for_head(&state, head, None);
+        match evaluate_wire_waf(&state, generation, head, &xff, false, None, wire_route) {
+            crate::waf::WafHookResult::Reject(reject) if reject.close_without_response => {
+                Some(Vec::new())
+            }
             crate::waf::WafHookResult::Reject(reject) => Some(format_waf_reject_http(&reject)),
             crate::waf::WafHookResult::Continue => None,
         }

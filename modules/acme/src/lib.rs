@@ -26,5 +26,6 @@ pub use integration::{
     http01_key_authorization, register_acme_integration, AcmeIntegrationRuntime,
 };
 pub use manager::{
-    ensure_certificates, spawn_renewal_loop, AcmeCertificatePaths, AcmeRenewalOutcome,
+    ensure_certificates, revoke_certificate, spawn_renewal_loop, AcmeCertificatePaths,
+    AcmeRenewalOutcome,
 };

@@ -19,8 +19,12 @@ use crate::detect::{compile_detectors, BuiltinDetectorsInput};
 use crate::exclusion::CompiledExclusion;
 use crate::normalize::NormalizeBudget;
 use crate::snapshot::{CompiledChainMember, CompiledCrsRule, CrsMatcher};
-use crate::snapshot::{CompiledRule, CompiledRuleset, CompiledWafSnapshot, LiteralMatcher};
-use exyonq_waf_api::{InspectionLimits, OnInspectionLimit, WafAction, WafMode, WafPhase};
+use crate::snapshot::{
+    CompiledRule, CompiledRuleset, CompiledWafSnapshot, LiteralMatcher, ValueMatcher,
+};
+use exyonq_waf_api::{
+    InspectionLimits, OnInspectionLimit, WafAction, WafMode, WafPhase, WafResponseOverride,
+};
 use thiserror::Error;
 
 pub use crate::detect::{
@@ -43,7 +47,25 @@ pub struct ExclusionInput {
     pub host: Option<String>,
     pub path_prefix: Option<String>,
     pub method: Option<String>,
+    pub phases: Vec<WafPhase>,
+    pub fields: Vec<String>,
+    /// Optional effective-client-IP scope. Empty means every client; entries
+    /// are IPs or CIDRs and are matched after IPv4-mapped IPv6 normalization.
+    pub client_ips: Vec<String>,
     pub rule_ids: Vec<String>,
+}
+
+/// FIX-03 pattern operator for a custom rule. `Contains` is the default so
+/// existing literal-substring configurations keep their semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MatchOperator {
+    #[default]
+    Contains,
+    Regex,
+    Equals,
+    BeginsWith,
+    EndsWith,
+    IpMatch,
 }
 
 /// Where a literal (WAF2) matcher looks.
@@ -56,6 +78,89 @@ pub enum MatchTarget {
     Country,
     /// Header name compared case-insensitively.
     Header(String),
+    /// Effective client IP after trust-aware resolution (peer by default).
+    ClientIp,
+    /// Response status code as decimal text (`200`). Response phases only.
+    Status,
+    /// Response header name compared case-insensitively. Response phases only.
+    ResponseHeader(String),
+    /// Response body chunk. `response_body_chunk` only.
+    ResponseBody,
+    /// FIX-10: verified client certificate subject common name.
+    TlsCommonName,
+    /// FIX-10: any verified client certificate SAN (DNS/e-mail/URI/IP).
+    TlsSan,
+    /// FIX-10: verified client certificate RFC 4514 subject.
+    TlsSubject,
+    /// FIX-10: verified client certificate SHA-256 fingerprint (hex).
+    TlsFingerprint,
+}
+
+impl MatchTarget {
+    /// Stable config/diagnostic label.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Path => "path",
+            Self::Query => "query",
+            Self::Body => "body",
+            Self::Country => "country",
+            Self::ClientIp => "client_ip",
+            Self::Header(_) => "header",
+            Self::Status => "status",
+            Self::ResponseHeader(_) => "response_header",
+            Self::ResponseBody => "response_body",
+            Self::TlsCommonName => "tls_cn",
+            Self::TlsSan => "tls_san",
+            Self::TlsSubject => "tls_subject",
+            Self::TlsFingerprint => "tls_fingerprint",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegexMode {
+    Text,
+    Bytes,
+}
+
+/// Vhost/route scope for one native rule (`hosts` and `routes` are ANDed when
+/// both are present; empty means global).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RuleScope {
+    pub hosts: Vec<String>,
+    pub routes: Vec<String>,
+}
+
+impl RuleScope {
+    pub fn is_global(&self) -> bool {
+        self.hosts.is_empty() && self.routes.is_empty()
+    }
+
+    /// True when this scope applies to `req`. Host comparison is ASCII
+    /// case-insensitive; route names are exact. A route-scoped rule never
+    /// matches a request without `route_id` (for example connection phase).
+    pub fn matches(&self, req: &exyonq_waf_api::WafRequest<'_>) -> bool {
+        if let Some(host) = req.host {
+            if !self.hosts.is_empty()
+                && !self
+                    .hosts
+                    .iter()
+                    .any(|scope| scope.eq_ignore_ascii_case(host))
+            {
+                return false;
+            }
+        } else if !self.hosts.is_empty() {
+            return false;
+        }
+        if !self.routes.is_empty()
+            && !req
+                .route_id
+                .is_some_and(|route| self.routes.iter().any(|scope| scope == route))
+        {
+            return false;
+        }
+        true
+    }
 }
 
 /// One rule before compile (literal substring matcher).
@@ -66,7 +171,10 @@ pub struct RuleInput {
     pub phases: Vec<WafPhase>,
     pub target: MatchTarget,
     pub pattern: String,
+    pub operator: MatchOperator,
     pub action: WafAction,
+    pub scope: RuleScope,
+    pub response_override: Option<WafResponseOverride>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,14 +224,42 @@ pub enum CompileError {
     EmptyHeaderName(String),
     #[error("rule {0}: country pattern must be ISO 3166-1 alpha-2 codes separated by | or ,")]
     InvalidCountryPattern(String),
+    #[error("rule {0}: tls.fingerprint pattern must be a 64-hex-character SHA-256")]
+    InvalidFingerprint(String),
     #[error("ruleset id is empty")]
     EmptyRulesetId,
     #[error("exclusion rule_id is empty")]
     EmptyExclusionRuleId,
+    #[error("exclusion client_ip `{0}` is not an IP/CIDR: {1}")]
+    InvalidExclusionClientIp(String, String),
     #[error("rule {0}: Challenge/RateLimit reserved for host abuse seam")]
     AbuseActionOnSignatureRule(String),
+    #[error("rule {0}: a response override requires action Block")]
+    ResponseOverrideWithoutBlock(String),
     #[error("detector compile failed: {0}")]
     Detector(String),
+    #[error("rule {0}: invalid regex pattern: {1}")]
+    InvalidRegexPattern(String, String),
+    #[error("rule {0}: pattern is {1} bytes, maximum is {2}")]
+    PatternTooLong(String, usize, usize),
+    #[error("rule {0}: regex pattern is {1} bytes, maximum is {2}")]
+    RegexPatternTooLong(String, usize, usize),
+    #[error("rule {0}: invalid ipmatch pattern: {1}")]
+    InvalidIpMatchPattern(String, String),
+    #[error("rule {0}: operator {1} is not supported for target {2}")]
+    UnsupportedOperator(String, &'static str, &'static str),
+    #[error("rule {0}: target `{1}` is not evaluated in phase `{2}`")]
+    TargetPhaseMismatch(String, &'static str, &'static str),
+    #[error(
+        "rule {0}: phase `connection` cannot be combined with request or response phases \
+         (connection admission has no request to inspect)"
+    )]
+    ConnectionPhaseCombined(String),
+    #[error(
+        "rule {0}: phase `connection` supports only `client_ip` and `country` targets; \
+         `{1}` has no value at connection admission"
+    )]
+    UnsupportedConnectionTarget(String, &'static str),
 }
 
 /// Compile input → immutable snapshot. Invalid rules fail closed.
@@ -170,10 +306,28 @@ pub fn compile_waf(input: WafCompileInput) -> Result<CompiledWafSnapshot, Compil
                 return Err(CompileError::EmptyExclusionRuleId);
             }
         }
+        let mut client_ips = Vec::with_capacity(ex.client_ips.len());
+        for raw in &ex.client_ips {
+            let trimmed = raw.trim();
+            let net = trimmed
+                .parse::<ipnetwork::IpNetwork>()
+                .or_else(|_| {
+                    trimmed
+                        .parse::<std::net::IpAddr>()
+                        .map(ipnetwork::IpNetwork::from)
+                })
+                .map_err(|err| {
+                    CompileError::InvalidExclusionClientIp(trimmed.to_string(), err.to_string())
+                })?;
+            client_ips.push(net);
+        }
         exclusions.push(CompiledExclusion {
             host: ex.host,
             path_prefix: ex.path_prefix,
             method: ex.method,
+            phases: ex.phases,
+            fields: ex.fields,
+            client_ips,
             rule_ids: ex.rule_ids,
         });
     }
@@ -302,17 +456,70 @@ fn compile_rule(rule: RuleInput) -> Result<CompiledRule, CompileError> {
     if matches!(rule.action, WafAction::Challenge | WafAction::RateLimit) {
         return Err(CompileError::AbuseActionOnSignatureRule(id.to_string()));
     }
+    if rule.response_override.is_some() && rule.action != WafAction::Block {
+        return Err(CompileError::ResponseOverrideWithoutBlock(id.to_string()));
+    }
     if rule.pattern.is_empty() {
         return Err(CompileError::EmptyPattern(id.to_string()));
     }
     if rule.phases.is_empty() {
         return Err(CompileError::NoPhases(id.to_string()));
     }
+    validate_phase_target(id, &rule.phases, &rule.target)?;
     let matcher = match rule.target {
-        MatchTarget::Path => LiteralMatcher::Path(rule.pattern),
-        MatchTarget::Query => LiteralMatcher::Query(rule.pattern),
-        MatchTarget::Body => LiteralMatcher::Body(rule.pattern),
+        MatchTarget::Path => LiteralMatcher::Path(compile_value_matcher(
+            id,
+            rule.operator,
+            &rule.pattern,
+            RegexMode::Text,
+        )?),
+        MatchTarget::Query => LiteralMatcher::Query(compile_value_matcher(
+            id,
+            rule.operator,
+            &rule.pattern,
+            RegexMode::Text,
+        )?),
+        MatchTarget::Body => {
+            if rule.operator == MatchOperator::IpMatch {
+                return Err(CompileError::UnsupportedOperator(
+                    id.to_string(),
+                    operator_name(rule.operator),
+                    "body",
+                ));
+            }
+            LiteralMatcher::Body(compile_value_matcher(
+                id,
+                rule.operator,
+                &rule.pattern,
+                RegexMode::Bytes,
+            )?)
+        }
+        MatchTarget::ClientIp => {
+            if rule.operator != MatchOperator::IpMatch {
+                return Err(CompileError::UnsupportedOperator(
+                    id.to_string(),
+                    operator_name(rule.operator),
+                    "client_ip",
+                ));
+            }
+            LiteralMatcher::ClientIp(compile_value_matcher(
+                id,
+                rule.operator,
+                &rule.pattern,
+                RegexMode::Bytes,
+            )?)
+        }
         MatchTarget::Country => {
+            if !matches!(
+                rule.operator,
+                MatchOperator::Contains | MatchOperator::Equals
+            ) {
+                return Err(CompileError::UnsupportedOperator(
+                    id.to_string(),
+                    operator_name(rule.operator),
+                    "country",
+                ));
+            }
             let mut codes = Vec::new();
             for code in rule.pattern.split(['|', ',']) {
                 let code = code.trim().to_ascii_uppercase();
@@ -334,8 +541,75 @@ fn compile_rule(rule: RuleInput) -> Result<CompiledRule, CompileError> {
             }
             LiteralMatcher::Header {
                 name,
-                needle: rule.pattern,
+                matcher: compile_value_matcher(id, rule.operator, &rule.pattern, RegexMode::Bytes)?,
             }
+        }
+        MatchTarget::TlsCommonName => LiteralMatcher::TlsCommonName(compile_tls_text_matcher(
+            id,
+            rule.operator,
+            &rule.pattern,
+            "tls.cn",
+        )?),
+        MatchTarget::TlsSan => LiteralMatcher::TlsSan(compile_tls_text_matcher(
+            id,
+            rule.operator,
+            &rule.pattern,
+            "tls.san",
+        )?),
+        MatchTarget::TlsSubject => LiteralMatcher::TlsSubject(compile_tls_text_matcher(
+            id,
+            rule.operator,
+            &rule.pattern,
+            "tls.subject",
+        )?),
+        MatchTarget::TlsFingerprint => {
+            if rule.operator != MatchOperator::Equals {
+                return Err(CompileError::UnsupportedOperator(
+                    id.to_string(),
+                    operator_name(rule.operator),
+                    "tls.fingerprint",
+                ));
+            }
+            let normalized: String = rule
+                .pattern
+                .chars()
+                .filter(|c| *c != ':' && !c.is_ascii_whitespace())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(CompileError::InvalidFingerprint(id.to_string()));
+            }
+            LiteralMatcher::TlsFingerprint(ValueMatcher::Equals(normalized.into_bytes()))
+        }
+        MatchTarget::Status => LiteralMatcher::Status(compile_value_matcher(
+            id,
+            rule.operator,
+            &rule.pattern,
+            RegexMode::Text,
+        )?),
+        MatchTarget::ResponseHeader(name) => {
+            if name.trim().is_empty() {
+                return Err(CompileError::EmptyHeaderName(id.to_string()));
+            }
+            LiteralMatcher::ResponseHeader {
+                name,
+                matcher: compile_value_matcher(id, rule.operator, &rule.pattern, RegexMode::Bytes)?,
+            }
+        }
+        MatchTarget::ResponseBody => {
+            if rule.operator == MatchOperator::IpMatch {
+                return Err(CompileError::UnsupportedOperator(
+                    id.to_string(),
+                    operator_name(rule.operator),
+                    "response_body",
+                ));
+            }
+            LiteralMatcher::ResponseBody(compile_value_matcher(
+                id,
+                rule.operator,
+                &rule.pattern,
+                RegexMode::Bytes,
+            )?)
         }
     };
     Ok(CompiledRule {
@@ -344,7 +618,192 @@ fn compile_rule(rule: RuleInput) -> Result<CompiledRule, CompileError> {
         phases: rule.phases,
         matcher,
         action: rule.action,
+        scope: rule.scope,
+        response_override: rule.response_override,
     })
+}
+
+fn validate_phase_target(
+    id: &str,
+    phases: &[WafPhase],
+    target: &MatchTarget,
+) -> Result<(), CompileError> {
+    // FIX-04: connection admission has no HTTP request. Only values that exist
+    // for a raw connection (peer address and its GeoIP record) are evaluable.
+    if phases.contains(&WafPhase::Connection) {
+        if phases.len() != 1 {
+            return Err(CompileError::ConnectionPhaseCombined(id.to_string()));
+        }
+        if !matches!(target, MatchTarget::ClientIp | MatchTarget::Country) {
+            return Err(CompileError::UnsupportedConnectionTarget(
+                id.to_string(),
+                target.label(),
+            ));
+        }
+        return Ok(());
+    }
+    let supports = |phase: WafPhase| -> bool {
+        match target {
+            // Response-only values.
+            MatchTarget::Status | MatchTarget::ResponseHeader(_) => matches!(
+                phase,
+                WafPhase::ResponseHeaders | WafPhase::ResponseBodyChunk
+            ),
+            MatchTarget::ResponseBody => phase == WafPhase::ResponseBodyChunk,
+            // FIX-10: the certificate identity is captured per connection and
+            // the host forwards the request view into response inspection, so
+            // it is available in every non-connection phase. Connection
+            // admission has no request view and is rejected above.
+            MatchTarget::TlsCommonName
+            | MatchTarget::TlsSan
+            | MatchTarget::TlsSubject
+            | MatchTarget::TlsFingerprint => true,
+            // Request-only value: the response phases have no request body.
+            MatchTarget::Body => matches!(
+                phase,
+                WafPhase::RequestBodyChunk | WafPhase::RequestBodyComplete
+            ),
+            // Request context values are available in every non-connection phase
+            // (the host carries the request view into response inspection).
+            MatchTarget::Path
+            | MatchTarget::Query
+            | MatchTarget::Country
+            | MatchTarget::ClientIp
+            | MatchTarget::Header(_) => true,
+        }
+    };
+    for phase in phases {
+        if !supports(*phase) {
+            return Err(CompileError::TargetPhaseMismatch(
+                id.to_string(),
+                target.label(),
+                phase_name(*phase),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn phase_name(phase: WafPhase) -> &'static str {
+    match phase {
+        WafPhase::Connection => "connection",
+        WafPhase::RequestHeaders => "request_headers",
+        WafPhase::RequestBodyChunk => "request_body_chunk",
+        WafPhase::RequestBodyComplete => "request_body_complete",
+        WafPhase::ResponseHeaders => "response_headers",
+        WafPhase::ResponseBodyChunk => "response_body_chunk",
+    }
+}
+
+const MAX_PATTERN_BYTES: usize = 8192;
+const MAX_REGEX_PATTERN_BYTES: usize = 1024;
+const MAX_REGEX_SIZE_BYTES: usize = 256 * 1024;
+
+fn operator_name(operator: MatchOperator) -> &'static str {
+    match operator {
+        MatchOperator::Contains => "contains",
+        MatchOperator::Regex => "regex",
+        MatchOperator::Equals => "equals",
+        MatchOperator::BeginsWith => "begins_with",
+        MatchOperator::EndsWith => "ends_with",
+        MatchOperator::IpMatch => "ipmatch",
+    }
+}
+
+/// FIX-10: text operator set for certificate identity targets. `ipmatch` is
+/// meaningless for a CN/SAN/subject string and is rejected.
+fn compile_tls_text_matcher(
+    id: &str,
+    operator: MatchOperator,
+    pattern: &str,
+    target: &'static str,
+) -> Result<ValueMatcher, CompileError> {
+    if operator == MatchOperator::IpMatch {
+        return Err(CompileError::UnsupportedOperator(
+            id.to_string(),
+            operator_name(operator),
+            target,
+        ));
+    }
+    compile_value_matcher(id, operator, pattern, RegexMode::Text)
+}
+
+fn compile_value_matcher(
+    id: &str,
+    operator: MatchOperator,
+    pattern: &str,
+    regex_mode: RegexMode,
+) -> Result<ValueMatcher, CompileError> {
+    if pattern.len() > MAX_PATTERN_BYTES {
+        return Err(CompileError::PatternTooLong(
+            id.to_string(),
+            pattern.len(),
+            MAX_PATTERN_BYTES,
+        ));
+    }
+    match operator {
+        MatchOperator::Contains => Ok(ValueMatcher::Contains(pattern.as_bytes().to_vec())),
+        MatchOperator::Equals => Ok(ValueMatcher::Equals(pattern.as_bytes().to_vec())),
+        MatchOperator::BeginsWith => Ok(ValueMatcher::BeginsWith(pattern.as_bytes().to_vec())),
+        MatchOperator::EndsWith => Ok(ValueMatcher::EndsWith(pattern.as_bytes().to_vec())),
+        MatchOperator::Regex => {
+            if pattern.len() > MAX_REGEX_PATTERN_BYTES {
+                return Err(CompileError::RegexPatternTooLong(
+                    id.to_string(),
+                    pattern.len(),
+                    MAX_REGEX_PATTERN_BYTES,
+                ));
+            }
+            match regex_mode {
+                RegexMode::Text => {
+                    let regex = regex::RegexBuilder::new(pattern)
+                        .size_limit(MAX_REGEX_SIZE_BYTES)
+                        .dfa_size_limit(MAX_REGEX_SIZE_BYTES)
+                        .build()
+                        .map_err(|err| {
+                            CompileError::InvalidRegexPattern(id.to_string(), err.to_string())
+                        })?;
+                    Ok(ValueMatcher::RegexText(regex))
+                }
+                RegexMode::Bytes => {
+                    let regex = regex::bytes::RegexBuilder::new(pattern)
+                        .size_limit(MAX_REGEX_SIZE_BYTES)
+                        .dfa_size_limit(MAX_REGEX_SIZE_BYTES)
+                        .build()
+                        .map_err(|err| {
+                            CompileError::InvalidRegexPattern(id.to_string(), err.to_string())
+                        })?;
+                    Ok(ValueMatcher::RegexBytes(regex))
+                }
+            }
+        }
+        MatchOperator::IpMatch => {
+            let mut networks = Vec::new();
+            for token in pattern
+                .split([',', ' '])
+                .filter(|token| !token.trim().is_empty())
+            {
+                networks.push(
+                    token
+                        .trim()
+                        .parse::<ipnetwork::IpNetwork>()
+                        .map_err(|err| {
+                            CompileError::InvalidIpMatchPattern(
+                                id.to_string(),
+                                format!("`{}` is not an IP/CIDR: {err}", token.trim()),
+                            )
+                        })?,
+                );
+            }
+            if networks.is_empty() {
+                return Err(CompileError::InvalidIpMatchPattern(
+                    id.to_string(),
+                    "at least one IP/CIDR is required".to_string(),
+                ));
+            }
+            Ok(ValueMatcher::IpMatch(networks))
+        }
+    }
 }
 
 impl WafCompileInput {
@@ -382,11 +841,14 @@ mod tests {
 
     fn rule(id: &str, pattern: &str) -> RuleInput {
         RuleInput {
+            scope: Default::default(),
+            response_override: None,
             id: id.into(),
             enabled: true,
             phases: vec![WafPhase::RequestHeaders],
             target: MatchTarget::Path,
             pattern: pattern.into(),
+            operator: MatchOperator::Contains,
             action: WafAction::Block,
         }
     }
@@ -453,6 +915,87 @@ mod tests {
         assert_eq!(snapshot.compile_stats().unsupported, 1);
         assert_eq!(snapshot.compile_stats().discarded, 0);
         assert_eq!(snapshot.compile_stats().unsupported_diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn f04_phase_target_combinations_fail_closed() {
+        let mut input = WafCompileInput {
+            builtins: BuiltinDetectorsInput::default(),
+            ..Default::default()
+        };
+        input.rulesets = vec![ruleset(vec![rule("resp-body", "secret")])];
+        input.rulesets[0].rules[0].target = MatchTarget::ResponseBody;
+        input.rulesets[0].rules[0].phases = vec![WafPhase::ResponseHeaders];
+        assert!(matches!(
+            compile_waf(input),
+            Err(CompileError::TargetPhaseMismatch(
+                _,
+                "response_body",
+                "response_headers"
+            ))
+        ));
+
+        let mut input = WafCompileInput {
+            builtins: BuiltinDetectorsInput::default(),
+            ..Default::default()
+        };
+        input.rulesets = vec![ruleset(vec![rule("conn-path", "/x")])];
+        input.rulesets[0].rules[0].phases = vec![WafPhase::Connection];
+        assert!(matches!(
+            compile_waf(input),
+            Err(CompileError::UnsupportedConnectionTarget(_, "path"))
+        ));
+
+        let mut input = WafCompileInput {
+            builtins: BuiltinDetectorsInput::default(),
+            ..Default::default()
+        };
+        input.rulesets = vec![ruleset(vec![rule("mixed", "/x")])];
+        input.rulesets[0].rules[0].phases = vec![WafPhase::Connection, WafPhase::RequestHeaders];
+        assert!(matches!(
+            compile_waf(input),
+            Err(CompileError::ConnectionPhaseCombined(_))
+        ));
+
+        let mut input = WafCompileInput {
+            builtins: BuiltinDetectorsInput::default(),
+            ..Default::default()
+        };
+        input.rulesets = vec![ruleset(vec![rule("body-in-headers", "x")])];
+        input.rulesets[0].rules[0].target = MatchTarget::Body;
+        input.rulesets[0].rules[0].phases = vec![WafPhase::RequestHeaders];
+        assert!(matches!(
+            compile_waf(input),
+            Err(CompileError::TargetPhaseMismatch(
+                _,
+                "body",
+                "request_headers"
+            ))
+        ));
+    }
+
+    #[test]
+    fn f04_response_and_connection_targets_compile() {
+        let mut input = WafCompileInput {
+            builtins: BuiltinDetectorsInput::default(),
+            ..Default::default()
+        };
+        let mut status = rule("status-500", "500");
+        status.target = MatchTarget::Status;
+        status.phases = vec![WafPhase::ResponseHeaders];
+        let mut header = rule("hdr", "text/html");
+        header.target = MatchTarget::ResponseHeader("content-type".into());
+        header.phases = vec![WafPhase::ResponseHeaders];
+        let mut body = rule("body", "stack trace");
+        body.target = MatchTarget::ResponseBody;
+        body.phases = vec![WafPhase::ResponseBodyChunk];
+        let mut conn = rule("conn", "203.0.113.0/24");
+        conn.target = MatchTarget::ClientIp;
+        conn.operator = MatchOperator::IpMatch;
+        conn.phases = vec![WafPhase::Connection];
+        input.rulesets = vec![ruleset(vec![status, header, body, conn])];
+        let snapshot = compile_waf(input).expect("valid phase/target combinations compile");
+        assert_eq!(snapshot.compile_stats().parsed, 4);
     }
 
     #[test]

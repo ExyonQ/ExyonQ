@@ -15,6 +15,10 @@
  */
 //! Compiled route/overlay access policy (AP-05).
 
+use crate::tls_identity::{
+    TlsPeerIdentity, TLS_IDENTITY_MAX_CN_LEN, TLS_IDENTITY_MAX_FINGERPRINT_LEN,
+    TLS_IDENTITY_MAX_SAN_LEN,
+};
 use exyonq_config_ir::{
     access_day_index, parse_hhmm, parse_network, RouteAccessConfig, RouteAccessEffect,
     RouteAccessRule, RouteAccessSchedule,
@@ -23,11 +27,24 @@ use ipnetwork::IpNetwork;
 use std::net::IpAddr;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Prefixes for FIX-10 verified-client-certificate access sources. An entry is
+/// `tls:cn:<common name>`, `tls:san:<san>` or `tls:fp:<sha256>`.
+const TLS_CN_PREFIX: &str = "tls:cn:";
+const TLS_SAN_PREFIX: &str = "tls:san:";
+const TLS_FP_PREFIXES: [&str; 2] = ["tls:fp:", "tls:fingerprint:"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum AccessNet {
     Any,
     Network(IpNetwork),
     Country(String),
+    /// FIX-10: verified peer certificate common name (exact, case-insensitive).
+    TlsCommonName(String),
+    /// FIX-10: verified peer certificate SAN (DNS exact/wildcard, email/URI/IP
+    /// exact).
+    TlsSan(String),
+    /// FIX-10: verified peer certificate SHA-256 fingerprint (hex, lowercase).
+    TlsFingerprint(String),
 }
 
 impl AccessNet {
@@ -42,16 +59,71 @@ impl AccessNet {
             }
             return Err(format!("invalid country code `{value}`"));
         }
+        if let Some(cn) = value.trim().strip_prefix(TLS_CN_PREFIX) {
+            let cn = cn.trim();
+            if cn.is_empty() || cn.len() > TLS_IDENTITY_MAX_CN_LEN || cn.contains('\0') {
+                return Err(format!("invalid TLS common name `{value}`"));
+            }
+            return Ok(Self::TlsCommonName(cn.to_string()));
+        }
+        if let Some(san) = value.trim().strip_prefix(TLS_SAN_PREFIX) {
+            let san = san.trim();
+            if san.is_empty() || san.len() > TLS_IDENTITY_MAX_SAN_LEN || san.contains('\0') {
+                return Err(format!("invalid TLS SAN `{value}`"));
+            }
+            return Ok(Self::TlsSan(san.to_string()));
+        }
+        for prefix in TLS_FP_PREFIXES {
+            if let Some(fingerprint) = value.trim().strip_prefix(prefix) {
+                let normalized: String = fingerprint
+                    .chars()
+                    .filter(|c| *c != ':' && !c.is_ascii_whitespace())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if normalized.len() != TLS_IDENTITY_MAX_FINGERPRINT_LEN
+                    || !normalized.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(format!("invalid TLS SHA-256 fingerprint `{value}`"));
+                }
+                return Ok(Self::TlsFingerprint(normalized));
+            }
+        }
         parse_network(value.trim())
             .map(Self::Network)
             .ok_or_else(|| format!("invalid IP/CIDR `{value}`"))
+    }
+
+    /// True when this entry needs a verified client certificate to evaluate.
+    fn requires_identity(&self) -> bool {
+        matches!(
+            self,
+            Self::TlsCommonName(_) | Self::TlsSan(_) | Self::TlsFingerprint(_)
+        )
+    }
+
+    /// Evaluate a FIX-10 identity entry. `None` never matches: absence of a
+    /// verified certificate cannot satisfy or trigger a certificate rule.
+    fn matches_identity(&self, identity: Option<&TlsPeerIdentity>) -> bool {
+        let Some(identity) = identity else {
+            return false;
+        };
+        match self {
+            Self::TlsCommonName(cn) => identity.common_name_matches(cn),
+            Self::TlsSan(san) => identity.san_dns_matches(san) || identity.san_matches(san),
+            Self::TlsFingerprint(fingerprint) => identity.fingerprint_matches(fingerprint),
+            _ => false,
+        }
     }
 
     fn contains(&self, ip: IpAddr) -> bool {
         match self {
             Self::Any => true,
             Self::Network(network) => network.contains(ip),
-            Self::Country(_) => false,
+            // Country and certificate entries never match on the IP address.
+            Self::Country(_)
+            | Self::TlsCommonName(_)
+            | Self::TlsSan(_)
+            | Self::TlsFingerprint(_) => false,
         }
     }
 
@@ -183,6 +255,18 @@ impl CompiledAccessPolicy {
         self.allows_at_with_country(ip, method, country, SystemTime::now())
     }
 
+    /// FIX-10: evaluate with the resolved country and the verified mTLS client
+    /// identity (if any) carried by the connection.
+    pub fn allows_with_identity(
+        &self,
+        ip: IpAddr,
+        method: &str,
+        country: Option<&str>,
+        identity: Option<&TlsPeerIdentity>,
+    ) -> bool {
+        self.allows_at_with_identity(ip, method, country, identity, SystemTime::now())
+    }
+
     /// Deterministic country-aware evaluation point.
     pub fn allows_at_with_country(
         &self,
@@ -191,16 +275,43 @@ impl CompiledAccessPolicy {
         country: Option<&str>,
         now: SystemTime,
     ) -> bool {
+        self.allows_at_with_identity(ip, method, country, None, now)
+    }
+
+    /// Deterministic identity-aware evaluation point (FIX-10).
+    ///
+    /// A policy that contains certificate sources is fail-closed when the
+    /// request has no verified client certificate: such an entry never
+    /// matches, so an allowlist of certificate entries rejects every
+    /// certificate-less request and a deny rule only fires for a real match.
+    pub fn allows_at_with_identity(
+        &self,
+        ip: IpAddr,
+        method: &str,
+        country: Option<&str>,
+        identity: Option<&TlsPeerIdentity>,
+        now: SystemTime,
+    ) -> bool {
         if self.requires_country() && country.is_none() {
             return false;
         }
-        self.allows_core(ip, method, country, now, false)
+        self.allows_core(ip, method, country, identity, now, false)
     }
 
     /// IP/method/schedule evaluation without country rules. Used only for the
     /// explicit `on_missing_db = "fail_open"` policy.
     pub fn allows_ignoring_country(&self, ip: IpAddr, method: &str) -> bool {
-        self.allows_core(ip, method, None, SystemTime::now(), true)
+        self.allows_core(ip, method, None, None, SystemTime::now(), true)
+    }
+
+    /// FIX-10 fail-open-GeoIP variant that still enforces certificate rules.
+    pub fn allows_ignoring_country_with_identity(
+        &self,
+        ip: IpAddr,
+        method: &str,
+        identity: Option<&TlsPeerIdentity>,
+    ) -> bool {
+        self.allows_core(ip, method, None, identity, SystemTime::now(), true)
     }
 
     /// True when this policy needs a resolved country to be evaluated safely.
@@ -215,11 +326,24 @@ impl CompiledAccessPolicy {
                 .any(|rule| matches!(rule.source, AccessNet::Country(_)))
     }
 
+    /// True when this policy contains a FIX-10 certificate source.
+    pub fn requires_identity(&self) -> bool {
+        self.allow
+            .iter()
+            .chain(self.deny.iter())
+            .any(AccessNet::requires_identity)
+            || self
+                .rules
+                .iter()
+                .any(|rule| rule.source.requires_identity())
+    }
+
     fn allows_core(
         &self,
         ip: IpAddr,
         method: &str,
         country: Option<&str>,
+        identity: Option<&TlsPeerIdentity>,
         now: SystemTime,
         ignore_country: bool,
     ) -> bool {
@@ -227,7 +351,7 @@ impl CompiledAccessPolicy {
             if self
                 .deny
                 .iter()
-                .any(|entry| net_matches(entry, ip, country, ignore_country))
+                .any(|entry| net_matches(entry, ip, country, identity, ignore_country))
             {
                 return false;
             }
@@ -239,7 +363,7 @@ impl CompiledAccessPolicy {
             if !ip_entries.is_empty()
                 && !ip_entries
                     .iter()
-                    .any(|entry| net_matches(entry, ip, country, ignore_country))
+                    .any(|entry| net_matches(entry, ip, country, identity, ignore_country))
             {
                 return false;
             }
@@ -247,7 +371,7 @@ impl CompiledAccessPolicy {
             let allowed = self
                 .rules
                 .iter()
-                .find(|rule| net_matches(&rule.source, ip, country, ignore_country))
+                .find(|rule| net_matches(&rule.source, ip, country, identity, ignore_country))
                 .map(|rule| rule.allow)
                 .unwrap_or(true);
             if !allowed {
@@ -274,10 +398,19 @@ impl CompiledAccessPolicy {
 /// One allow/deny entry against a request. Country entries compare the resolved
 /// country; when GeoIP is absent and the operator chose `fail_open`,
 /// `ignore_country` skips them instead of treating them as a mismatch.
-fn net_matches(entry: &AccessNet, ip: IpAddr, country: Option<&str>, ignore_country: bool) -> bool {
+fn net_matches(
+    entry: &AccessNet,
+    ip: IpAddr,
+    country: Option<&str>,
+    identity: Option<&TlsPeerIdentity>,
+    ignore_country: bool,
+) -> bool {
     match entry {
         AccessNet::Country(_) if ignore_country => false,
         AccessNet::Country(_) => entry.matches_country(country),
+        AccessNet::TlsCommonName(_) | AccessNet::TlsSan(_) | AccessNet::TlsFingerprint(_) => {
+            entry.matches_identity(identity)
+        }
         other => other.contains(ip),
     }
 }
@@ -466,5 +599,102 @@ mod tests {
         assert!(!p.allows_with_country(ip, "GET", Some("CN")));
         assert!(p.allows_with_country(ip, "GET", Some("US")));
         assert!(!p.allows_with_country(ip, "GET", None));
+    }
+
+    fn identity() -> TlsPeerIdentity {
+        TlsPeerIdentity {
+            subject: "CN=allowed-client,O=Acme".into(),
+            common_name: Some("allowed-client".into()),
+            san_dns: vec!["allowed.svc.example".into()],
+            san_ip: vec!["192.0.2.7".parse().unwrap()],
+            fingerprint_sha256: "ab".repeat(32),
+            ..TlsPeerIdentity::default()
+        }
+    }
+
+    fn ordered(rules: &[(&str, &str)]) -> CompiledAccessPolicy {
+        let cfg = RouteAccessConfig {
+            allow: vec![],
+            deny: vec![],
+            rules: rules
+                .iter()
+                .map(|(effect, source)| RouteAccessRule {
+                    effect: if *effect == "allow" {
+                        RouteAccessEffect::Allow
+                    } else {
+                        RouteAccessEffect::Deny
+                    },
+                    source: (*source).to_string(),
+                })
+                .collect(),
+            methods: vec![],
+            schedule: None,
+        };
+        CompiledAccessPolicy::compile(&cfg).expect("identity policy")
+    }
+
+    #[test]
+    fn certificate_allow_entry_is_fail_closed_without_identity() {
+        // `access.allow` is an allowlist: a certificate entry therefore denies
+        // every certificate-less request instead of falling through to allow.
+        let p = CompiledAccessPolicy::from_parts(&["tls:cn:allowed-client".to_string()], &[], &[])
+            .expect("allowlist policy");
+        let ip = "192.0.2.1".parse().unwrap();
+        assert!(p.allows_with_identity(ip, "GET", None, Some(&identity())));
+        assert!(!p.allows_with_identity(ip, "GET", None, None));
+        assert!(p.requires_identity());
+        // Also fail-closed through the legacy entry points that have no identity.
+        assert!(!p.allows(ip, "GET"));
+    }
+
+    #[test]
+    fn certificate_deny_entry_only_fires_on_a_real_match() {
+        let p = ordered(&[("deny", "tls:cn:blocked-client"), ("allow", "all")]);
+        let ip = "192.0.2.1".parse().unwrap();
+        assert!(p.allows_with_identity(ip, "GET", None, Some(&identity())));
+        // No identity: the deny rule cannot match, "all" allows.
+        assert!(p.allows_with_identity(ip, "GET", None, None));
+        let mut blocked = identity();
+        blocked.common_name = Some("blocked-client".into());
+        assert!(!p.allows_with_identity(ip, "GET", None, Some(&blocked)));
+    }
+
+    #[test]
+    fn san_wildcard_and_fingerprint_sources_match() {
+        let ip = "192.0.2.1".parse().unwrap();
+        let san =
+            CompiledAccessPolicy::from_parts(&["tls:san:*.svc.example".to_string()], &[], &[])
+                .expect("san policy");
+        assert!(san.allows_with_identity(ip, "GET", None, Some(&identity())));
+        let fp =
+            CompiledAccessPolicy::from_parts(&[format!("tls:fp:{}", "ab".repeat(32))], &[], &[])
+                .expect("fp policy");
+        assert!(fp.allows_with_identity(ip, "GET", None, Some(&identity())));
+        // The colon-separated OpenSSL form is accepted and canonicalized.
+        let colon = "AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB:AB";
+        let fp2 = CompiledAccessPolicy::from_parts(&[format!("tls:fingerprint:{colon}")], &[], &[])
+            .expect("colon fp policy");
+        assert!(fp2.allows_with_identity(ip, "GET", None, Some(&identity())));
+        let other =
+            CompiledAccessPolicy::from_parts(&[format!("tls:fp:{}", "cd".repeat(32))], &[], &[])
+                .expect("other fp policy");
+        assert!(!other.allows_with_identity(ip, "GET", None, Some(&identity())));
+    }
+
+    #[test]
+    fn malformed_certificate_sources_are_rejected() {
+        for bad in [
+            "tls:cn:",
+            "tls:cn:bad\0value",
+            "tls:san:",
+            "tls:fp:",
+            "tls:fp:xyz",
+            "tls:fingerprint:00",
+        ] {
+            assert!(
+                CompiledAccessPolicy::from_parts(&[bad.to_string()], &[], &[]).is_err(),
+                "source `{bad}` must be rejected"
+            );
+        }
     }
 }

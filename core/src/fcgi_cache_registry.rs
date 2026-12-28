@@ -73,6 +73,9 @@ pub type ServeFn = for<'a> fn(
     u64,
     &'a Method,
     &'a CompiledCachePolicy,
+    u64,
+    std::sync::Arc<[String]>,
+    Option<u64>,
     Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = CacheLoadOutcome> + Send>> + Send + 'a>,
 ) -> ServeFuture<'a>;
 
@@ -111,6 +114,9 @@ pub async fn serve_fastcgi_with_cache<F, Fut>(
     runtime_generation: u64,
     client_method: &Method,
     policy: &CompiledCachePolicy,
+    site_id: u64,
+    route_tags: std::sync::Arc<[String]>,
+    url_group: Option<u64>,
     load: F,
 ) -> (hyper::Response<BoxBody>, CacheServeOutcome)
 where
@@ -129,6 +135,9 @@ where
         runtime_generation,
         client_method,
         policy,
+        site_id,
+        route_tags,
+        url_group,
         load_box,
     )
     .await

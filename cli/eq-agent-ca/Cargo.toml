@@ -1,0 +1,32 @@
+[package]
+name = "eq-agent-ca"
+description = "ExyonQ W2 internal control-plane agent CA, single-use enrollment tokens and enrollment service"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "eq_agent_ca"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eq-agent-ca"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+bytes.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring", "x509-parser"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+x509-parser = { version = "0.18.1", features = ["verify"] }

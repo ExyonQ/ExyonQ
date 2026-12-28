@@ -19,9 +19,10 @@ use crate::crs::{
 };
 use crate::detect::CompiledDetectors;
 use crate::exclusion::CompiledExclusion;
+use crate::RULE_ID_GEOIP_CONTEXT_UNAVAILABLE;
 use exyonq_waf_api::{
     HeaderView, InspectionLimits, WafAction, WafEvidence, WafMode, WafPhase, WafRequest,
-    WafResponse, WafRuleId, WafViolation,
+    WafResponse, WafResponseOverride, WafRuleId, WafTransactionState, WafViolation,
 };
 use std::collections::HashMap;
 
@@ -113,15 +114,121 @@ pub(crate) struct CompiledRule {
     pub phases: Vec<WafPhase>,
     pub matcher: LiteralMatcher,
     pub action: WafAction,
+    pub scope: crate::compile::RuleScope,
+    pub response_override: Option<WafResponseOverride>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum LiteralMatcher {
-    Path(String),
-    Query(String),
-    Body(String),
+    Path(ValueMatcher),
+    Query(ValueMatcher),
+    Body(ValueMatcher),
     Country(Vec<String>),
-    Header { name: String, needle: String },
+    ClientIp(ValueMatcher),
+    Header {
+        name: String,
+        matcher: ValueMatcher,
+    },
+    Status(ValueMatcher),
+    ResponseHeader {
+        name: String,
+        matcher: ValueMatcher,
+    },
+    ResponseBody(ValueMatcher),
+    /// FIX-10: verified client certificate common name.
+    TlsCommonName(ValueMatcher),
+    /// FIX-10: any verified client certificate SAN value.
+    TlsSan(ValueMatcher),
+    /// FIX-10: verified client certificate RFC 4514 subject.
+    TlsSubject(ValueMatcher),
+    /// FIX-10: verified client certificate SHA-256 fingerprint.
+    TlsFingerprint(ValueMatcher),
+}
+
+/// FIX-03/FIX-09 pattern operator compiled for one rule target.
+///
+/// Regexes for text targets (path/query) and binary targets (body/header) are
+/// compiled separately: the text variant keeps Unicode character semantics for
+/// valid UTF-8, while the byte variant never performs a lossy UTF-8 conversion
+/// before deciding a match. Invalid UTF-8 therefore cannot be silently
+/// rewritten into different bytes.
+#[derive(Debug, Clone)]
+pub(crate) enum ValueMatcher {
+    Contains(Vec<u8>),
+    RegexText(regex::Regex),
+    RegexBytes(regex::bytes::Regex),
+    Equals(Vec<u8>),
+    BeginsWith(Vec<u8>),
+    EndsWith(Vec<u8>),
+    IpMatch(Vec<ipnetwork::IpNetwork>),
+}
+
+impl ValueMatcher {
+    fn matches_str(&self, value: &str) -> bool {
+        match self {
+            Self::Contains(needle) => contains_bytes(value.as_bytes(), needle),
+            Self::RegexText(regex) => regex.is_match(value),
+            Self::RegexBytes(regex) => regex.is_match(value.as_bytes()),
+            Self::Equals(expected) => value.as_bytes() == expected.as_slice(),
+            Self::BeginsWith(prefix) => value.as_bytes().starts_with(prefix),
+            Self::EndsWith(suffix) => value.as_bytes().ends_with(suffix),
+            Self::IpMatch(networks) => {
+                parse_ip(value).is_some_and(|ip| networks_match(ip, networks))
+            }
+        }
+    }
+
+    fn matches_bytes(&self, value: &[u8]) -> bool {
+        match self {
+            Self::Contains(needle) => contains_bytes(value, needle),
+            Self::RegexText(regex) => {
+                std::str::from_utf8(value).is_ok_and(|text| regex.is_match(text))
+            }
+            Self::RegexBytes(regex) => regex.is_match(value),
+            Self::Equals(expected) => value == expected.as_slice(),
+            Self::BeginsWith(prefix) => value.starts_with(prefix),
+            Self::EndsWith(suffix) => value.ends_with(suffix),
+            Self::IpMatch(networks) => std::str::from_utf8(value)
+                .ok()
+                .and_then(parse_ip)
+                .is_some_and(|ip| networks_match(ip, networks)),
+        }
+    }
+
+    fn matches_ip(&self, ip: std::net::IpAddr) -> bool {
+        match self {
+            Self::IpMatch(networks) => networks_match(ip, networks),
+            _ => false,
+        }
+    }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+fn parse_ip(value: &str) -> Option<std::net::IpAddr> {
+    value.trim().parse().ok()
+}
+
+/// IPv4-mapped IPv6 (`::ffff:192.0.2.1`) is normalized to IPv4 before matching
+/// so an IPv4 CIDR and the same peer do not silently disagree.
+fn normalize_ip(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        other => other,
+    }
+}
+
+fn networks_match(ip: std::net::IpAddr, networks: &[ipnetwork::IpNetwork]) -> bool {
+    let ip = normalize_ip(ip);
+    networks.iter().any(|network| network.contains(ip))
 }
 
 impl CompiledWafSnapshot {
@@ -141,25 +248,58 @@ impl CompiledWafSnapshot {
         self.enabled
     }
 
-    pub(crate) fn inspects_response_body(&self) -> bool {
+    /// True when a native custom rule is bound to `response_headers`.
+    pub(crate) fn has_native_response_header_rules(&self) -> bool {
         self.rulesets.iter().any(|rs| {
             rs.enabled
                 && rs
-                    .crs_rules
+                    .rules
                     .iter()
-                    .any(|rule| rule.enabled && rule.phases.contains(&WafPhase::ResponseBodyChunk))
+                    .any(|rule| rule.enabled && rule.phases.contains(&WafPhase::ResponseHeaders))
         })
     }
 
-    /// Any enabled rule bound to a response phase (headers or body chunk).
+    /// True when a native custom rule is bound to the `connection` phase.
+    pub(crate) fn inspects_connection(&self) -> bool {
+        self.rulesets.iter().any(|rs| {
+            rs.enabled
+                && rs
+                    .rules
+                    .iter()
+                    .any(|rule| rule.enabled && rule.phases.contains(&WafPhase::Connection))
+        })
+    }
+
+    /// True when at least one enabled rule — native custom rule or CRS rule —
+    /// is bound to a response phase. Drives the host's decision to keep
+    /// responses on the full (buffered/inspectable) dispatch path.
     pub(crate) fn inspects_responses(&self) -> bool {
         self.rulesets.iter().any(|rs| {
             rs.enabled
-                && rs.crs_rules.iter().any(|rule| {
+                && (rs.crs_rules.iter().any(|rule| {
                     rule.enabled
                         && (rule.phases.contains(&WafPhase::ResponseHeaders)
                             || rule.phases.contains(&WafPhase::ResponseBodyChunk))
-                })
+                }) || rs.rules.iter().any(|rule| {
+                    rule.enabled
+                        && (rule.phases.contains(&WafPhase::ResponseHeaders)
+                            || rule.phases.contains(&WafPhase::ResponseBodyChunk))
+                }))
+        })
+    }
+
+    /// True when at least one enabled rule (native custom rule or CRS rule)
+    /// inspects the response body.
+    pub(crate) fn inspects_response_body(&self) -> bool {
+        self.rulesets.iter().any(|rs| {
+            rs.enabled
+                && (rs
+                    .crs_rules
+                    .iter()
+                    .any(|rule| rule.enabled && rule.phases.contains(&WafPhase::ResponseBodyChunk))
+                    || rs.rules.iter().any(|rule| {
+                        rule.enabled && rule.phases.contains(&WafPhase::ResponseBodyChunk)
+                    }))
         })
     }
 
@@ -172,47 +312,133 @@ impl CompiledWafSnapshot {
             .any(|rs| rs.enabled && !rs.crs_rules.is_empty())
     }
 
+    /// Built-in detectors only (used to scan the normalized text view of a
+    /// multipart body once it is complete).
+    pub(crate) fn evaluate_detectors(
+        &self,
+        phase: WafPhase,
+        req: &WafRequest<'_>,
+        body: Option<&[u8]>,
+    ) -> Vec<(WafViolation, WafAction)> {
+        self.detectors.evaluate(phase, req, body, &self.exclusions)
+    }
+
     pub(crate) fn evaluate_phase(
         &self,
         phase: WafPhase,
         req: &WafRequest<'_>,
         body_chunk: Option<&[u8]>,
+        transaction: &mut WafTransactionState,
     ) -> Vec<(WafViolation, WafAction)> {
-        let mut hits = self
-            .detectors
-            .evaluate(phase, req, body_chunk, &self.exclusions);
+        self.evaluate_phase_split(phase, req, body_chunk, body_chunk, body_chunk, transaction)
+    }
 
+    /// Body inspection needs two views of the same read: built-in detectors
+    /// and CRS keep the exact chunk, while native custom rules receive the
+    /// bounded carry+chunk window so a match split across reads is not lost.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn evaluate_phase_split(
+        &self,
+        phase: WafPhase,
+        req: &WafRequest<'_>,
+        detector_body: Option<&[u8]>,
+        rule_body: Option<&[u8]>,
+        crs_body: Option<&[u8]>,
+        transaction: &mut WafTransactionState,
+    ) -> Vec<(WafViolation, WafAction)> {
+        // FIX-04: connection admission has no HTTP request, so the request
+        // detectors are not applicable. Only native `connection` rules (and
+        // `client_ip`/`country` matchers they are validated to use) run.
+        let connection_phase = phase == WafPhase::Connection;
+        let mut hits = if connection_phase {
+            Vec::new()
+        } else {
+            self.detectors
+                .evaluate(phase, req, detector_body, &self.exclusions)
+        };
+
+        // FIX-02 (BUG-02): a matching custom `allow` rule exempts the rest of
+        // THAT ruleset for this request, including its later phases. It never
+        // hides built-in detectors (evaluated above), other rulesets, ACL/auth,
+        // or the ruleset's CRS rules (the CRS boundary is not crossed). Rules
+        // already evaluated before it keep their effect, so a block that
+        // already matched stands.
         for rs in &self.rulesets {
             if !rs.enabled {
                 continue;
             }
-            for rule in &rs.rules {
-                if !rule.enabled || !rule.phases.contains(&phase) {
-                    continue;
-                }
-                if !rule.matcher.matches(req, body_chunk) {
-                    continue;
-                }
-                let rule_id = WafRuleId::new(rule.id.clone());
-                if self.exclusions.iter().any(|ex| ex.matches(req, &rule_id)) {
-                    continue;
-                }
-                hits.push((
-                    WafViolation {
-                        rule_id,
+            if !transaction.is_ruleset_exempt(&rs.id) {
+                'native: for rule in &rs.rules {
+                    if !rule.enabled || !rule.phases.contains(&phase) {
+                        continue;
+                    }
+                    if !rule.scope.matches(req) {
+                        continue;
+                    }
+                    // FIX-05: same honesty rule for a `connection` country rule:
+                    // without GeoIP context the match is impossible, so record
+                    // explicit evidence instead of a silent allow.
+                    if connection_phase
+                        && matches!(rule.matcher, LiteralMatcher::Country(_))
+                        && req.country.is_none()
+                        && transaction.note_geo_unavailable()
+                    {
+                        hits.push((
+                            WafViolation {
+            response_override: None,
+                                rule_id: WafRuleId::new(RULE_ID_GEOIP_CONTEXT_UNAVAILABLE),
+                                phase,
+                                message: format!(
+                                    "rule {}: GeoIP country context unavailable; country match skipped",
+                                    rule.id
+                                ),
+                                evidence: WafEvidence {
+                                    field: Some("country".into()),
+                                    matched: None,
+                                    transforms: Vec::new(),
+                                    ip_entry: None,
+                                },
+                            },
+                            WafAction::Log,
+                        ));
+                    }
+                    if !rule.matcher.matches(req, rule_body) {
+                        continue;
+                    }
+                    let violation = WafViolation {
+                        response_override: rule.response_override.clone(),
+                        rule_id: WafRuleId::new(rule.id.clone()),
                         phase,
-                        message: format!("rule {} matched", rule.id),
+                        message: match &rule.response_override {
+                            Some(action) => {
+                                format!("rule {} matched ({})", rule.id, action.label())
+                            }
+                            None => format!("rule {} matched", rule.id),
+                        },
                         evidence: WafEvidence {
                             field: Some(rule.matcher.field_label()),
                             matched: None,
                             transforms: Vec::new(),
                             ip_entry: None,
                         },
-                    },
-                    rule.action,
-                ));
+                    };
+                    if self.exclusions.iter().any(|ex| ex.matches(req, &violation)) {
+                        continue;
+                    }
+                    if rule.action == WafAction::Allow {
+                        hits.push((violation, WafAction::Allow));
+                        transaction.exempt_ruleset(&rs.id);
+                        break 'native;
+                    }
+                    hits.push((violation, rule.action));
+                }
             }
-            let views = BodyViews::new(req.headers, body_chunk);
+            if connection_phase {
+                // CRS has no connection/admission phase; do not seed a TX that
+                // would only confuse the request-phase replay.
+                continue;
+            }
+            let views = BodyViews::new(req.headers, crs_body);
             let mut crs_score = 0u32;
             let mut skip_until = 0usize;
             let mut detection_only = rs.crs_detection_only;
@@ -289,25 +515,26 @@ impl CompiledWafSnapshot {
                     continue;
                 }
                 tx = chain_tx;
-                let rule_id = WafRuleId::new(rule.id.clone());
-                if self.exclusions.iter().any(|ex| ex.matches(req, &rule_id)) {
+                let violation = WafViolation {
+                    response_override: None,
+                    rule_id: WafRuleId::new(rule.id.clone()),
+                    phase,
+                    message: format!("crs rule {} matched", rule.id),
+                    evidence: WafEvidence {
+                        field: Some(rule.matcher.field_label()),
+                        matched: None,
+                        transforms: Vec::new(),
+                        ip_entry: None,
+                    },
+                };
+                if self.exclusions.iter().any(|ex| ex.matches(req, &violation)) {
                     continue;
                 }
                 let score_after = anomaly_score(&tx);
                 crs_score = crs_score
                     .saturating_add(score_after.saturating_sub(score_before).max(rule.score));
                 hits.push((
-                    WafViolation {
-                        rule_id,
-                        phase,
-                        message: format!("crs rule {} matched", rule.id),
-                        evidence: WafEvidence {
-                            field: Some(rule.matcher.field_label()),
-                            matched: None,
-                            transforms: Vec::new(),
-                            ip_entry: None,
-                        },
-                    },
+                    violation,
                     if detection_only {
                         WafAction::Log
                     } else {
@@ -334,6 +561,7 @@ impl CompiledWafSnapshot {
             if rs.inbound_threshold > 0 && crs_score >= rs.inbound_threshold {
                 hits.push((
                     WafViolation {
+                        response_override: None,
                         rule_id: WafRuleId::new(format!("crs-anomaly-{}", rs.id)),
                         phase,
                         message: format!(
@@ -358,16 +586,91 @@ impl CompiledWafSnapshot {
         hits
     }
 
+    /// FIX-04/FIX-05: evaluate native custom rules and CRS rules bound to a
+    /// response phase. `req` carries the request view (path/query/headers,
+    /// client IP) plus the GeoIP country the host carried from the request
+    /// phase (never recomputed here); `resp` carries the real status, headers
+    /// and — for the body phase — the inspected body window.
     pub(crate) fn evaluate_response_phase(
         &self,
         phase: WafPhase,
         req: &WafRequest<'_>,
         resp: &WafResponse<'_>,
+        body_chunk: Option<&[u8]>,
+        transaction: &mut WafTransactionState,
     ) -> Vec<(WafViolation, WafAction)> {
         let mut hits = Vec::new();
         for rs in &self.rulesets {
             if !rs.enabled {
                 continue;
+            }
+            // FIX-02: an `allow` from an earlier phase exempts this ruleset's
+            // remaining native rules for the rest of the request. CRS rules are
+            // a separate trust boundary and keep evaluating.
+            if !transaction.is_ruleset_exempt(&rs.id) {
+                'native: for rule in &rs.rules {
+                    if !rule.enabled || !rule.phases.contains(&phase) {
+                        continue;
+                    }
+                    if !rule.scope.matches(req) {
+                        continue;
+                    }
+                    // FIX-05: a response-phase country rule with no GeoIP
+                    // context cannot match. Never let that be a silent allow:
+                    // emit one explicit evidence hit for the request.
+                    if matches!(rule.matcher, LiteralMatcher::Country(_))
+                        && req.country.is_none()
+                        && transaction.note_geo_unavailable()
+                    {
+                        hits.push((
+                            WafViolation {
+            response_override: None,
+                                rule_id: WafRuleId::new(RULE_ID_GEOIP_CONTEXT_UNAVAILABLE),
+                                phase,
+                                message: format!(
+                                    "rule {}: GeoIP country context unavailable; country match skipped",
+                                    rule.id
+                                ),
+                                evidence: WafEvidence {
+                                    field: Some("country".into()),
+                                    matched: None,
+                                    transforms: Vec::new(),
+                                    ip_entry: None,
+                                },
+                            },
+                            WafAction::Log,
+                        ));
+                    }
+                    if !rule.matcher.matches_response(req, resp, body_chunk) {
+                        continue;
+                    }
+                    let violation = WafViolation {
+                        response_override: rule.response_override.clone(),
+                        rule_id: WafRuleId::new(rule.id.clone()),
+                        phase,
+                        message: match &rule.response_override {
+                            Some(action) => {
+                                format!("rule {} matched ({})", rule.id, action.label())
+                            }
+                            None => format!("rule {} matched", rule.id),
+                        },
+                        evidence: WafEvidence {
+                            field: Some(rule.matcher.field_label()),
+                            matched: None,
+                            transforms: Vec::new(),
+                            ip_entry: None,
+                        },
+                    };
+                    if self.exclusions.iter().any(|ex| ex.matches(req, &violation)) {
+                        continue;
+                    }
+                    if rule.action == WafAction::Allow {
+                        hits.push((violation, WafAction::Allow));
+                        transaction.exempt_ruleset(&rs.id);
+                        break 'native;
+                    }
+                    hits.push((violation, rule.action));
+                }
             }
             let mut crs_score = 0u32;
             let mut skip_until = 0usize;
@@ -428,25 +731,26 @@ impl CompiledWafSnapshot {
                     continue;
                 }
                 tx = chain_tx;
-                let rule_id = WafRuleId::new(rule.id.clone());
-                if self.exclusions.iter().any(|ex| ex.matches(req, &rule_id)) {
+                let violation = WafViolation {
+                    response_override: None,
+                    rule_id: WafRuleId::new(rule.id.clone()),
+                    phase,
+                    message: format!("crs rule {} matched", rule.id),
+                    evidence: WafEvidence {
+                        field: Some(rule.matcher.field_label()),
+                        matched: None,
+                        transforms: Vec::new(),
+                        ip_entry: None,
+                    },
+                };
+                if self.exclusions.iter().any(|ex| ex.matches(req, &violation)) {
                     continue;
                 }
                 let score_after = anomaly_score(&tx);
                 crs_score = crs_score
                     .saturating_add(score_after.saturating_sub(score_before).max(rule.score));
                 hits.push((
-                    WafViolation {
-                        rule_id,
-                        phase,
-                        message: format!("crs rule {} matched", rule.id),
-                        evidence: WafEvidence {
-                            field: Some(rule.matcher.field_label()),
-                            matched: None,
-                            transforms: Vec::new(),
-                            ip_entry: None,
-                        },
-                    },
+                    violation,
                     if detection_only {
                         WafAction::Log
                     } else {
@@ -473,6 +777,7 @@ impl CompiledWafSnapshot {
             if rs.inbound_threshold > 0 && crs_score >= rs.inbound_threshold {
                 hits.push((
                     WafViolation {
+                        response_override: None,
                         rule_id: WafRuleId::new(format!("crs-anomaly-{}", rs.id)),
                         phase,
                         message: format!(
@@ -751,7 +1056,10 @@ impl CrsMatcher {
             CrsTarget::TxCount(name) => format!("txcount:{name}"),
             CrsTarget::TxRegex(pattern) => format!("tx:/{pattern}/"),
             CrsTarget::MultipartPartHeaders => "multipart_part_headers".into(),
-            CrsTarget::MultipartPartHeadersCount => "multipart_part_headers_count".into(),
+            CrsTarget::MultipartPartHeadersCount(selector) => selector
+                .as_ref()
+                .map(|name| format!("&MULTIPART_PART_HEADERS:{name}"))
+                .unwrap_or_else(|| "multipart_part_headers_count".into()),
             CrsTarget::HeaderCount(name) => format!("header_count:{name}"),
             CrsTarget::ArgCount => "arg_count".into(),
             CrsTarget::CookieCount => "cookie_count".into(),
@@ -959,15 +1267,16 @@ impl CrsMatcher {
                 }),
                 CrsOp::NoMatch => false,
             };
-            if hit {
+            // ModSecurity applies a negated operator to each variable value
+            // independently: `!@rx` matches a collection when at least one of
+            // its values fails the positive operator. 920120 is the canonical
+            // case (`FILES` has the bad filename while `FILES_NAMES` is valid).
+            let effective_hit = if self.negated { !hit } else { hit };
+            if effective_hit {
                 hits.push((name.clone(), value));
             }
         }
-        if self.negated {
-            hits.is_empty().then(Vec::new)
-        } else {
-            (!hits.is_empty()).then_some(hits)
-        }
+        (!hits.is_empty()).then_some(hits)
     }
 }
 
@@ -1086,6 +1395,7 @@ fn all_args(req: &WafRequest<'_>, views: &BodyViews<'_>) -> Vec<(String, String)
     let mut args = query_pairs(req);
     args.extend(views.form.iter().cloned());
     args.extend(views.json.iter().cloned());
+    args.extend(views.multipart_args.iter().cloned());
     args
 }
 
@@ -1157,8 +1467,10 @@ pub(crate) struct BodyViews<'a> {
     form: Vec<(String, String)>,
     /// `application/json` body parameters, flattened into ARGS.
     json: Vec<(String, String)>,
-    /// Raw header lines of every multipart part.
-    part_headers: Vec<String>,
+    /// Raw header lines of every multipart part, with the part's field name.
+    part_headers: Vec<crate::multipart::PartHeader>,
+    /// Non-file multipart form fields (CRS `ARGS` / `ARGS_NAMES`).
+    multipart_args: Vec<(String, String)>,
 }
 
 impl<'a> BodyViews<'a> {
@@ -1185,7 +1497,8 @@ impl<'a> BodyViews<'a> {
                 Vec::new()
             },
             json: json_body_args(&content_type, bytes),
-            part_headers: crate::multipart::part_header_lines(&content_type, bytes),
+            part_headers: crate::multipart::part_header_entries(&content_type, bytes),
+            multipart_args: crate::multipart::text_field_parts(&content_type, bytes),
         }
     }
 }
@@ -1331,12 +1644,21 @@ fn request_target_values(
         CrsTarget::MultipartPartHeaders => views
             .part_headers
             .iter()
-            .map(|header| named("MULTIPART_PART_HEADERS", header.clone()))
+            .map(|header| named("MULTIPART_PART_HEADERS", header.line.clone()))
             .collect(),
-        CrsTarget::MultipartPartHeadersCount => vec![named(
-            "&MULTIPART_PART_HEADERS",
-            views.part_headers.len().to_string(),
-        )],
+        CrsTarget::MultipartPartHeadersCount(selector) => {
+            let count = match selector {
+                None => views.part_headers.len(),
+                Some(name) => views
+                    .part_headers
+                    .iter()
+                    .filter(|header| {
+                        !header.field.is_empty() && header.field.eq_ignore_ascii_case(name)
+                    })
+                    .count(),
+            };
+            vec![named("&MULTIPART_PART_HEADERS", count.to_string())]
+        }
         CrsTarget::HeaderCount(name) if name.is_empty() => {
             let mut count = 0usize;
             req.headers.for_each(&mut |_, _| count += 1);
@@ -1540,38 +1862,88 @@ impl LiteralMatcher {
             Self::Query(_) => "query".into(),
             Self::Body(_) => "body".into(),
             Self::Country(_) => "country".into(),
+            Self::ClientIp(_) => "client_ip".into(),
             Self::Header { name, .. } => format!("header:{name}"),
+            Self::Status(_) => "status".into(),
+            Self::ResponseHeader { name, .. } => format!("response_header:{name}"),
+            Self::ResponseBody(_) => "response_body".into(),
+            Self::TlsCommonName(_) => "tls.cn".into(),
+            Self::TlsSan(_) => "tls.san".into(),
+            Self::TlsSubject(_) => "tls.subject".into(),
+            Self::TlsFingerprint(_) => "tls.fingerprint".into(),
         }
     }
 
     fn matches(&self, req: &WafRequest<'_>, body_chunk: Option<&[u8]>) -> bool {
         match self {
-            Self::Path(needle) => req.path.contains(needle),
-            Self::Query(needle) => req
-                .query
-                .map(|q| q.contains(needle.as_str()))
-                .unwrap_or(false),
-            // Cap015 / WAF-001: scan the raw window. A lossy String here would
-            // allocate one full inspection window per chunk and defeat the
-            // spooled-body memory bound.
-            Self::Body(needle) => body_chunk
-                .map(|b| {
-                    let needle = needle.as_bytes();
-                    !needle.is_empty() && b.windows(needle.len()).any(|w| w == needle)
-                })
-                .unwrap_or(false),
+            Self::Path(matcher) => matcher.matches_str(req.path),
+            Self::Query(matcher) => req.query.is_some_and(|query| matcher.matches_str(query)),
+            // Cap015 / WAF-001: the literal fast path scans raw bytes; other
+            // operators use a lossy view of the same bounded window.
+            Self::Body(matcher) => body_chunk.is_some_and(|body| matcher.matches_bytes(body)),
             Self::Country(codes) => {
                 let Some(country) = req.country else {
                     return false;
                 };
                 codes.iter().any(|code| code.eq_ignore_ascii_case(country))
             }
-            Self::Header { name, needle } => {
-                let Some(raw) = req.headers.get(name) else {
-                    return false;
-                };
-                String::from_utf8_lossy(raw).contains(needle.as_str())
+            Self::ClientIp(matcher) => matcher.matches_ip(req.client_ip),
+            Self::Header { name, matcher } => req
+                .headers
+                .get(name)
+                .is_some_and(|raw| matcher.matches_bytes(raw)),
+            // FIX-10: certificate identity targets. The borrowed view answers
+            // `None` when this connection has no verified client certificate;
+            // that is a non-match, never an allow.
+            Self::TlsCommonName(matcher) => req
+                .headers
+                .peer_identity()
+                .and_then(|id| id.common_name.map(|cn| matcher.matches_str(cn)))
+                .unwrap_or(false),
+            Self::TlsSubject(matcher) => req
+                .headers
+                .peer_identity()
+                .is_some_and(|id| matcher.matches_str(id.subject)),
+            Self::TlsFingerprint(matcher) => req
+                .headers
+                .peer_identity()
+                .is_some_and(|id| matcher.matches_str(id.fingerprint_sha256)),
+            Self::TlsSan(matcher) => req.headers.peer_identity().is_some_and(|id| {
+                id.san_dns
+                    .iter()
+                    .chain(id.san_email.iter())
+                    .chain(id.san_uri.iter())
+                    .any(|san| matcher.matches_str(san))
+                    || id
+                        .san_ip
+                        .iter()
+                        .any(|ip| matcher.matches_str(&ip.to_string()))
+            }),
+            // Response-only matchers have no value in a request-phase call.
+            Self::Status(_) | Self::ResponseHeader { .. } | Self::ResponseBody(_) => false,
+        }
+    }
+
+    /// FIX-04: match a response-phase value. `req` carries the request context
+    /// (path/query/header/client_ip/country) the host forwards into response
+    /// inspection; `resp` carries the real status/headers/body.
+    fn matches_response(
+        &self,
+        req: &WafRequest<'_>,
+        resp: &WafResponse<'_>,
+        body_chunk: Option<&[u8]>,
+    ) -> bool {
+        match self {
+            Self::Status(matcher) => matcher.matches_str(&resp.status.to_string()),
+            Self::ResponseHeader { name, matcher } => resp
+                .headers
+                .get(name)
+                .is_some_and(|raw| matcher.matches_bytes(raw)),
+            Self::ResponseBody(matcher) => {
+                body_chunk.is_some_and(|body| matcher.matches_bytes(body))
             }
+            // Request-context matchers keep their request-phase semantics.
+            other => other.matches(req, body_chunk),
         }
     }
 }

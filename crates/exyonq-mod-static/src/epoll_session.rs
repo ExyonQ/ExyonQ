@@ -443,6 +443,12 @@ pub fn sendfile_miss_http_wire(
     }
     let client_close = head_requests_connection_close(head);
     let head_only = StaticRoot::is_head_wire_request(head);
+    // FIX-12: this inline-wire path can only emit the prepared full 200. Any
+    // Range request (single or multipart, with or without If-Range) needs the
+    // Hyper/static dispatch path so 206/416/multipart framing is correct.
+    if crate::byte_range::range_header_from_raw_head(head).is_some() {
+        return None;
+    }
     let not_found = |close: bool| {
         if head_only {
             crate::wire::not_found_status_head_wire(close)
@@ -753,7 +759,14 @@ pub fn begin_sendfile_session(fd: RawFd, head: &[u8], asset: SendfileHandle) -> 
         return Ok(id);
     }
     let range_raw = range_header_from_raw_head(head);
-    let decision = decide_range(range_raw, full_len);
+    // RFC 9110 §13.1.5: If-Range is evaluated after the 304 gate and only when
+    // Range is present. A mismatch makes Range inert (full 200).
+    let if_range = crate::conditional::header_from_raw_head(head, b"if-range");
+    let decision = if crate::conditional::if_range_permits_range(range_raw, if_range, validators) {
+        decide_range(range_raw, full_len)
+    } else {
+        RangeDecision::Ignore
+    };
 
     let state = match decision {
         RangeDecision::Ignore => {
@@ -785,6 +798,19 @@ pub fn begin_sendfile_session(fd: RawFd, head: &[u8], asset: SendfileHandle) -> 
             } else {
                 SendingState::new_get_range(asset_arc, header.as_ref(), sel.start, length)
                     .map_err(|_| ())?
+            }
+        }
+        RangeDecision::Multipart(_) => {
+            // Multi-range requests are declined by `epoll_sendfile_eligible`
+            // before this point and served by the Hyper/static dispatch path
+            // (bounded multipart materialization). If one still reaches the
+            // FSM (direct caller / future eligibility change), `Range` is
+            // advisory: serve the full representation instead of a 503.
+            let header_200 = std::sync::Arc::clone(&asset_arc.header);
+            if head_only {
+                SendingState::new_head_range(asset_arc, header_200.as_ref(), 200).map_err(|_| ())?
+            } else {
+                SendingState::new_get_full(asset_arc, header_200.as_ref()).map_err(|_| ())?
             }
         }
     };
@@ -1229,6 +1255,26 @@ mod ownership_tests {
             after_hdr.is_empty(),
             "HEAD miss must not write a response body (keepalive framing)"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inline_wire_defers_any_range_request_to_hyper() {
+        let _guard = serial_runtime_pin();
+        crate::sendfile_fsm::reset_epoll_sendfile_enabled_cache_for_tests();
+        for head in [
+            b"GET /site/1k.bin HTTP/1.1\r\nHost: t\r\nRange: bytes=0-1\r\n\r\n".as_slice(),
+            b"HEAD /site/1k.bin HTTP/1.1\r\nHost: t\r\nRange: bytes=-4\r\n\r\n".as_slice(),
+            b"GET /site/64k.bin HTTP/1.1\r\nHost: t\r\nRange: bytes=0-1,4-5\r\n\r\n".as_slice(),
+            b"GET /site/1k.bin HTTP/1.1\r\nHost: t\r\nIf-Range: W/\"x\"\r\nRange: bytes=0-1\r\n\r\n"
+                .as_slice(),
+        ] {
+            assert!(
+                sendfile_miss_http_wire(0, head, None).is_none(),
+                "Range requests must reach Hyper, not the inline full-200 wire: {}",
+                String::from_utf8_lossy(head)
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

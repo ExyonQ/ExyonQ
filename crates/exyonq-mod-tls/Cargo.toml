@@ -8,8 +8,18 @@ license.workspace = true
 [dependencies]
 exyonq-module-api = { path = "../../module-api" }
 rustls.workspace = true
+rustls-openssl = { workspace = true, optional = true }
 tokio-rustls.workspace = true
 x509-parser = "0.18.1"
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# Real certificate generation for the FIX-10 identity integration tests. The
+# crate is already resolved by the workspace (modules/acme, load generator);
+# no new lock package is introduced. No key or certificate is committed.
+rcgen = { version = "0.14.10", default-features = false, features = ["pem", "ring"] }
+
+[features]
+default = []
+tls-openssl = ["dep:rustls-openssl"]

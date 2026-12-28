@@ -162,6 +162,9 @@ async fn singleflight_deduplicates_concurrent_misses() {
                     1,
                     &Method::GET,
                     &policy,
+                    0,
+                    std::sync::Arc::from([]),
+                    None,
                     move || async move {
                         loads.fetch_add(1, Ordering::SeqCst);
                         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -229,6 +232,9 @@ async fn leader_non_cacheable_wakes_followers() {
                 1,
                 &Method::GET,
                 &policy,
+                0,
+                std::sync::Arc::from([]),
+                None,
                 || async {
                     StaticCacheLoad {
                         status: StatusCode::OK.as_u16(),
@@ -281,6 +287,9 @@ async fn leader_error_wakes_followers_and_releases_flight() {
                 1,
                 &Method::GET,
                 &policy,
+                0,
+                std::sync::Arc::from([]),
+                None,
                 || async {
                     StaticCacheLoad {
                         status: StatusCode::NOT_FOUND.as_u16(),
@@ -404,6 +413,9 @@ async fn get_stores_head_hits_without_empty_body_pollution() {
         1,
         &Method::GET,
         &policy,
+        0,
+        std::sync::Arc::from([]),
+        None,
         || async { ok_load(b"full-body") },
     )
     .await;
@@ -419,6 +431,9 @@ async fn get_stores_head_hits_without_empty_body_pollution() {
         1,
         &Method::HEAD,
         &policy,
+        0,
+        std::sync::Arc::from([]),
+        None,
         || async { ok_load(b"should-not-load") },
     )
     .await;
@@ -449,6 +464,9 @@ async fn backend_runs_without_store_or_flights_lock() {
         1,
         &Method::GET,
         &policy,
+        0,
+        std::sync::Arc::from([]),
+        None,
         || async {
             assert!(
                 !cache.store_read_lock_held() && !cache.store_write_lock_held(),

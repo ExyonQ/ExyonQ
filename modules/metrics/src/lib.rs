@@ -400,154 +400,166 @@ impl MetricsModule {
     }
 
     fn render_prometheus(&self) -> String {
-        let total = PROCESS_HTTP.requests_total.load(Ordering::Relaxed);
-        let ok = PROCESS_HTTP.responses_2xx.load(Ordering::Relaxed);
-        let client_err = PROCESS_HTTP.responses_4xx.load(Ordering::Relaxed);
-        let server_err = PROCESS_HTTP.responses_5xx.load(Ordering::Relaxed);
-        let duration_sum_us = PROCESS_HTTP.duration_sum_us.load(Ordering::Relaxed);
-        let duration_sum_ms = duration_sum_us as f64 / 1000.0;
-        let duration_count = PROCESS_HTTP.duration_count.load(Ordering::Relaxed);
-        let addon_invocations = PROCESS_HTTP.addon_invocations.load(Ordering::Relaxed);
-        let labeled_dropped = PROCESS_HTTP.labeled_dropped.load(Ordering::Relaxed);
+        let mut out = render_process_prometheus();
+        out.push_str("# EOF\n");
+        out
+    }
+}
 
-        let mut out = String::with_capacity(2048);
-        out.push_str(
+/// Real process-wide Prometheus exposition, without the OpenMetrics terminator.
+/// Used by the module `/metrics` route and by the Admin API aggregate.
+pub fn render_process_prometheus() -> String {
+    let total = PROCESS_HTTP.requests_total.load(Ordering::Relaxed);
+    let ok = PROCESS_HTTP.responses_2xx.load(Ordering::Relaxed);
+    let client_err = PROCESS_HTTP.responses_4xx.load(Ordering::Relaxed);
+    let server_err = PROCESS_HTTP.responses_5xx.load(Ordering::Relaxed);
+    let duration_sum_us = PROCESS_HTTP.duration_sum_us.load(Ordering::Relaxed);
+    let duration_sum_ms = duration_sum_us as f64 / 1000.0;
+    let duration_count = PROCESS_HTTP.duration_count.load(Ordering::Relaxed);
+    let addon_invocations = PROCESS_HTTP.addon_invocations.load(Ordering::Relaxed);
+    let labeled_dropped = PROCESS_HTTP.labeled_dropped.load(Ordering::Relaxed);
+
+    let mut out = String::with_capacity(2048);
+    out.push_str(
             "# HELP exyonq_http_requests_total HTTP requests observed by the metrics module (process lifetime; excludes core /health /live /ready probes; includes metrics scrapes).\n",
         );
-        out.push_str("# TYPE exyonq_http_requests_total counter\n");
-        out.push_str(&format!("exyonq_http_requests_total {total}\n"));
-        out.push_str("# HELP exyonq_http_responses_2xx_total 2xx responses (process lifetime).\n");
-        out.push_str("# TYPE exyonq_http_responses_2xx_total counter\n");
-        out.push_str(&format!("exyonq_http_responses_2xx_total {ok}\n"));
-        out.push_str("# HELP exyonq_http_responses_4xx_total 4xx responses (process lifetime).\n");
-        out.push_str("# TYPE exyonq_http_responses_4xx_total counter\n");
-        out.push_str(&format!("exyonq_http_responses_4xx_total {client_err}\n"));
-        out.push_str("# HELP exyonq_http_responses_5xx_total 5xx responses (process lifetime).\n");
-        out.push_str("# TYPE exyonq_http_responses_5xx_total counter\n");
-        out.push_str(&format!("exyonq_http_responses_5xx_total {server_err}\n"));
+    out.push_str("# TYPE exyonq_http_requests_total counter\n");
+    out.push_str(&format!("exyonq_http_requests_total {total}\n"));
+    out.push_str("# HELP exyonq_http_responses_2xx_total 2xx responses (process lifetime).\n");
+    out.push_str("# TYPE exyonq_http_responses_2xx_total counter\n");
+    out.push_str(&format!("exyonq_http_responses_2xx_total {ok}\n"));
+    out.push_str("# HELP exyonq_http_responses_4xx_total 4xx responses (process lifetime).\n");
+    out.push_str("# TYPE exyonq_http_responses_4xx_total counter\n");
+    out.push_str(&format!("exyonq_http_responses_4xx_total {client_err}\n"));
+    out.push_str("# HELP exyonq_http_responses_5xx_total 5xx responses (process lifetime).\n");
+    out.push_str("# TYPE exyonq_http_responses_5xx_total counter\n");
+    out.push_str(&format!("exyonq_http_responses_5xx_total {server_err}\n"));
 
-        out.push_str(
+    out.push_str(
             "# HELP exyonq_http_request_duration_milliseconds Request latency in milliseconds from module on_request until after response-body materialization in the module pipeline (SSE counted without collecting the event-stream body).\n",
         );
-        out.push_str("# TYPE exyonq_http_request_duration_milliseconds histogram\n");
-        for (idx, bound) in HISTOGRAM_BUCKETS_MS.iter().enumerate() {
-            let count = PROCESS_HTTP.duration_buckets[idx].load(Ordering::Relaxed);
-            out.push_str(&format!(
-                "exyonq_http_request_duration_milliseconds_bucket{{le=\"{bound}\"}} {count}\n"
-            ));
-        }
+    out.push_str("# TYPE exyonq_http_request_duration_milliseconds histogram\n");
+    for (idx, bound) in HISTOGRAM_BUCKETS_MS.iter().enumerate() {
+        let count = PROCESS_HTTP.duration_buckets[idx].load(Ordering::Relaxed);
         out.push_str(&format!(
-            "exyonq_http_request_duration_milliseconds_bucket{{le=\"+Inf\"}} {duration_count}\n"
+            "exyonq_http_request_duration_milliseconds_bucket{{le=\"{bound}\"}} {count}\n"
         ));
-        out.push_str(&format!(
-            "exyonq_http_request_duration_milliseconds_sum {duration_sum_ms}\n"
-        ));
-        out.push_str(&format!(
-            "exyonq_http_request_duration_milliseconds_count {duration_count}\n"
-        ));
+    }
+    out.push_str(&format!(
+        "exyonq_http_request_duration_milliseconds_bucket{{le=\"+Inf\"}} {duration_count}\n"
+    ));
+    out.push_str(&format!(
+        "exyonq_http_request_duration_milliseconds_sum {duration_sum_ms}\n"
+    ));
+    out.push_str(&format!(
+        "exyonq_http_request_duration_milliseconds_count {duration_count}\n"
+    ));
 
-        // Q-15: seconds histogram (same observations, Prometheus base unit).
-        out.push_str(
+    // Q-15: seconds histogram (same observations, Prometheus base unit).
+    out.push_str(
             "# HELP exyonq_http_request_duration_seconds Request latency in seconds from module on_request until after response-body materialization in the module pipeline.\n",
         );
-        out.push_str("# TYPE exyonq_http_request_duration_seconds histogram\n");
-        for (idx, bound_ms) in HISTOGRAM_BUCKETS_MS.iter().enumerate() {
-            let bound = bound_ms / 1000.0;
-            let count = PROCESS_HTTP.duration_buckets[idx].load(Ordering::Relaxed);
-            out.push_str(&format!(
-                "exyonq_http_request_duration_seconds_bucket{{le=\"{bound}\"}} {count}\n"
-            ));
-        }
+    out.push_str("# TYPE exyonq_http_request_duration_seconds histogram\n");
+    for (idx, bound_ms) in HISTOGRAM_BUCKETS_MS.iter().enumerate() {
+        let bound = bound_ms / 1000.0;
+        let count = PROCESS_HTTP.duration_buckets[idx].load(Ordering::Relaxed);
         out.push_str(&format!(
-            "exyonq_http_request_duration_seconds_bucket{{le=\"+Inf\"}} {duration_count}\n"
+            "exyonq_http_request_duration_seconds_bucket{{le=\"{bound}\"}} {count}\n"
         ));
-        out.push_str(&format!(
-            "exyonq_http_request_duration_seconds_sum {}\n",
-            duration_sum_us as f64 / 1_000_000.0
-        ));
-        out.push_str(&format!(
-            "exyonq_http_request_duration_seconds_count {duration_count}\n"
-        ));
+    }
+    out.push_str(&format!(
+        "exyonq_http_request_duration_seconds_bucket{{le=\"+Inf\"}} {duration_count}\n"
+    ));
+    out.push_str(&format!(
+        "exyonq_http_request_duration_seconds_sum {}\n",
+        duration_sum_us as f64 / 1_000_000.0
+    ));
+    out.push_str(&format!(
+        "exyonq_http_request_duration_seconds_count {duration_count}\n"
+    ));
 
-        let duration_labeled_dropped = PROCESS_HTTP
-            .duration_labeled_dropped
-            .load(Ordering::Relaxed);
-        out.push_str(
+    let duration_labeled_dropped = PROCESS_HTTP
+        .duration_labeled_dropped
+        .load(Ordering::Relaxed);
+    out.push_str(
             "# HELP exyonq_http_request_duration_labeled_dropped_total Route/upstream latency observations dropped after the 64-series cap (process lifetime).\n",
         );
-        out.push_str("# TYPE exyonq_http_request_duration_labeled_dropped_total counter\n");
-        out.push_str(&format!(
-            "exyonq_http_request_duration_labeled_dropped_total {duration_labeled_dropped}\n"
-        ));
-        if let Ok(series) = PROCESS_HTTP.duration_labeled.lock() {
-            out.push_str(
+    out.push_str("# TYPE exyonq_http_request_duration_labeled_dropped_total counter\n");
+    out.push_str(&format!(
+        "exyonq_http_request_duration_labeled_dropped_total {duration_labeled_dropped}\n"
+    ));
+    if let Ok(series) = PROCESS_HTTP.duration_labeled.lock() {
+        out.push_str(
                 "# HELP exyonq_http_request_duration_seconds_by_route Request latency in seconds by matched route and backend (process lifetime; max 64 series).\n",
             );
-            out.push_str("# TYPE exyonq_http_request_duration_seconds_by_route histogram\n");
-            for s in series.iter() {
-                let route = escape_label(&s.route);
-                let upstream = escape_label(&s.upstream);
-                for (idx, bound_ms) in HISTOGRAM_BUCKETS_MS.iter().enumerate() {
-                    let bound = bound_ms / 1000.0;
-                    out.push_str(&format!(
+        out.push_str("# TYPE exyonq_http_request_duration_seconds_by_route histogram\n");
+        for s in series.iter() {
+            let route = escape_label(&s.route);
+            let upstream = escape_label(&s.upstream);
+            for (idx, bound_ms) in HISTOGRAM_BUCKETS_MS.iter().enumerate() {
+                let bound = bound_ms / 1000.0;
+                out.push_str(&format!(
                         "exyonq_http_request_duration_seconds_by_route_bucket{{route=\"{route}\",upstream=\"{upstream}\",le=\"{bound}\"}} {}\n",
                         s.buckets[idx]
                     ));
-                }
-                out.push_str(&format!(
+            }
+            out.push_str(&format!(
                     "exyonq_http_request_duration_seconds_by_route_bucket{{route=\"{route}\",upstream=\"{upstream}\",le=\"+Inf\"}} {}\n",
                     s.count
                 ));
-                out.push_str(&format!(
+            out.push_str(&format!(
                     "exyonq_http_request_duration_seconds_by_route_sum{{route=\"{route}\",upstream=\"{upstream}\"}} {}\n",
                     s.sum_us as f64 / 1_000_000.0
                 ));
-                out.push_str(&format!(
+            out.push_str(&format!(
                     "exyonq_http_request_duration_seconds_by_route_count{{route=\"{route}\",upstream=\"{upstream}\"}} {}\n",
                     s.count
                 ));
-            }
         }
+    }
 
-        out.push_str(
+    out.push_str(
             "# HELP exyonq_addon_invocations_total Metrics-module hook invocations observed (process lifetime).\n",
         );
-        out.push_str("# TYPE exyonq_addon_invocations_total counter\n");
-        out.push_str(&format!(
+    out.push_str("# TYPE exyonq_addon_invocations_total counter\n");
+    out.push_str(&format!(
             "exyonq_addon_invocations_total{{addon=\"metrics\",hook=\"on_response\"}} {addon_invocations}\n"
         ));
 
-        out.push_str(
+    out.push_str(
             "# HELP exyonq_http_requests_labeled_dropped_total Labeled observations dropped after the 64-series cardinality cap (process lifetime).\n",
         );
-        out.push_str("# TYPE exyonq_http_requests_labeled_dropped_total counter\n");
-        out.push_str(&format!(
-            "exyonq_http_requests_labeled_dropped_total {labeled_dropped}\n"
-        ));
+    out.push_str("# TYPE exyonq_http_requests_labeled_dropped_total counter\n");
+    out.push_str(&format!(
+        "exyonq_http_requests_labeled_dropped_total {labeled_dropped}\n"
+    ));
 
-        if let Ok(labeled) = PROCESS_HTTP.labeled.lock() {
-            out.push_str(
+    if let Ok(labeled) = PROCESS_HTTP.labeled.lock() {
+        out.push_str(
                 "# HELP exyonq_http_requests_labeled_total HTTP requests by method/status/route (process lifetime; max 64 series).\n",
             );
-            out.push_str("# TYPE exyonq_http_requests_labeled_total counter\n");
-            for series in labeled.iter() {
-                out.push_str(&format!(
+        out.push_str("# TYPE exyonq_http_requests_labeled_total counter\n");
+        for series in labeled.iter() {
+            out.push_str(&format!(
                     "exyonq_http_requests_labeled_total{{method=\"{}\",status=\"{}\",route=\"{}\"}} {}\n",
                     escape_label(&series.method),
                     escape_label(&series.status),
                     escape_label(&series.route),
                     series.count
                 ));
-            }
         }
-
-        if let Some(append) = RUNTIME_PROMETHEUS_APPEND.get() {
-            append(&mut out);
-        }
-
-        out.push_str("# EOF\n");
-        out
     }
+
+    if let Some(append) = RUNTIME_PROMETHEUS_APPEND.get() {
+        append(&mut out);
+    }
+
+    out
+}
+
+/// Cold-path appender for the Admin API aggregate. Registered once at startup.
+pub fn append_process_prometheus(out: &mut String) {
+    out.push_str(&render_process_prometheus());
 }
 
 fn status_class(status: u16) -> String {

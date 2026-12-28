@@ -41,7 +41,8 @@ pub enum RouteAccessEffect {
 #[serde(deny_unknown_fields)]
 pub struct RouteAccessRule {
     pub effect: RouteAccessEffect,
-    /// IP/CIDR, `country:XX`, or `all`.
+    /// IP/CIDR, `country:XX`, `all`, or a FIX-10 verified-client-certificate
+    /// source (`tls:cn:`, `tls:san:`, `tls:fp:`/`tls:fingerprint:`).
     pub source: String,
 }
 
@@ -137,6 +138,12 @@ impl RouteAccessConfig {
             }
             let key = if source.eq_ignore_ascii_case("all") {
                 "all".to_string()
+            } else if let Some(key) = tls_source_key(source).map_err(|err| {
+                ConfigError::Parse(format!(
+                    "route `{route}`: access.rules source `{source}`: {err}"
+                ))
+            })? {
+                key
             } else if let Some(code) = source.strip_prefix("country:") {
                 let code = code.trim().to_ascii_uppercase();
                 if !crate::is_country_code(&code) {
@@ -227,7 +234,8 @@ impl RouteAccessSchedule {
     }
 }
 
-/// `access.allow`/`access.deny` entries are `all`, `country:XX` or IP/CIDR.
+/// `access.allow`/`access.deny` entries are `all`, `country:XX`, IP/CIDR or a
+/// FIX-10 certificate source (`tls:cn:`, `tls:san:`, `tls:fp:`).
 /// The 64-entry ceiling applies to IP/CIDR entries only: a country list is at
 /// most a few hundred ISO codes and is not a CIDR expansion. Deny wins; a
 /// non-empty allow list is an allowlist, and country entries participate in
@@ -244,6 +252,12 @@ fn validate_entries(route: &str, field: &str, values: &[String]) -> Result<(), C
         }
         let key = if value.eq_ignore_ascii_case("all") {
             "all".to_string()
+        } else if let Some(key) = tls_source_key(value).map_err(|err| {
+            ConfigError::Parse(format!(
+                "route `{route}`: access.{field} entry `{value}`: {err}"
+            ))
+        })? {
+            key
         } else if let Some(code) = value.strip_prefix("country:") {
             let code = code.trim().to_ascii_uppercase();
             if !crate::is_country_code(&code) {
@@ -274,6 +288,47 @@ fn validate_entries(route: &str, field: &str, values: &[String]) -> Result<(), C
         )));
     }
     Ok(())
+}
+
+/// FIX-10: `tls:cn:<common name>`, `tls:san:<san>` or `tls:fp:<sha256>` access
+/// sources. Returns the canonical duplicate-detection key. Validation is
+/// fail-closed: an empty value, an over-long value, an embedded NUL or a
+/// malformed fingerprint is an error, never an ignored entry.
+fn tls_source_key(value: &str) -> Result<Option<String>, String> {
+    let value = value.trim();
+    if let Some(cn) = value.strip_prefix("tls:cn:") {
+        let cn = tls_token(cn)?;
+        return Ok(Some(format!("tls:cn:{cn}")));
+    }
+    if let Some(san) = value.strip_prefix("tls:san:") {
+        let san = tls_token(san)?;
+        return Ok(Some(format!("tls:san:{san}")));
+    }
+    for prefix in ["tls:fp:", "tls:fingerprint:"] {
+        if let Some(fingerprint) = value.strip_prefix(prefix) {
+            let normalized: String = fingerprint
+                .chars()
+                .filter(|c| *c != ':' && !c.is_ascii_whitespace())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "`{value}` is not a SHA-256 fingerprint (64 hex characters)"
+                ));
+            }
+            return Ok(Some(format!("tls:fp:{normalized}")));
+        }
+    }
+    Ok(None)
+}
+
+/// Validate a FIX-10 certificate access token, returning its trimmed form.
+fn tls_token(raw: &str) -> Result<String, String> {
+    let token = raw.trim();
+    if token.is_empty() || token.len() > 255 || token.contains('\0') {
+        return Err(format!("`{raw}` is not a valid certificate value"));
+    }
+    Ok(token.to_string())
 }
 
 pub fn parse_network(value: &str) -> Option<IpNetwork> {
@@ -462,6 +517,20 @@ mod tests {
             "duplicate is case-insensitive"
         );
 
+        // FIX-08: exactly 64 IP/CIDR entries plus country/all entries are still
+        // valid; the ceiling counts networks only. The schema tests validate
+        // this same document against the exported JSON Schema.
+        let mut allow = (0..MAX_ACCESS_NETWORKS)
+            .map(|i| format!("10.0.{i}.0/24"))
+            .collect::<Vec<_>>();
+        allow.push("country:ES".into());
+        allow.push("country:FR".into());
+        allow.push("all".into());
+        cfg.allow = allow;
+        cfg.deny.clear();
+        cfg.validate("site")
+            .expect("64 IP/CIDR entries plus country/all entries are valid");
+
         // The IP/CIDR ceiling still applies to network entries.
         cfg.allow = (0..=MAX_ACCESS_NETWORKS)
             .map(|i| format!("10.0.{i}.0/24"))
@@ -482,5 +551,55 @@ mod tests {
         assert!(cfg.validate("site").is_err());
         cfg.rules[0].source = "country:es".into();
         cfg.validate("site").expect("lowercase country accepted");
+    }
+
+    #[test]
+    fn f10_certificate_sources_are_validated_fail_closed() {
+        let mut cfg = valid();
+        cfg.allow = vec!["tls:cn:allowed-client".into()];
+        cfg.deny = vec!["tls:san:*.svc.example".into()];
+        cfg.rules.clear();
+        cfg.validate("site").expect("valid certificate sources");
+        // Colon-separated fingerprints are canonicalized for duplicate checks.
+        let fp = "AB:".repeat(31) + "AB";
+        cfg.allow = vec![format!("tls:fp:{fp}")];
+        cfg.deny.clear();
+        cfg.validate("site")
+            .expect("openssl-style fingerprint accepted");
+        cfg.allow = vec![
+            format!("tls:fingerprint:{}", "ab".repeat(32)),
+            format!("tls:fp:{}", "AB".repeat(32)),
+        ];
+        cfg.deny.clear();
+        assert!(
+            cfg.validate("site").is_err(),
+            "the same canonical fingerprint twice in allow is a duplicate"
+        );
+        for bad in [
+            "tls:cn:",
+            "tls:san:",
+            "tls:fp:",
+            "tls:fp:xyz",
+            "tls:fingerprint:00",
+        ] {
+            cfg.allow = vec![bad.into()];
+            cfg.deny.clear();
+            assert!(cfg.validate("site").is_err(), "`{bad}` must be rejected");
+        }
+        // Ordered rules accept certificate sources with their normal effect.
+        let mut cfg = valid();
+        cfg.allow.clear();
+        cfg.deny.clear();
+        cfg.rules = vec![
+            RouteAccessRule {
+                effect: RouteAccessEffect::Deny,
+                source: "tls:cn:blocked".into(),
+            },
+            RouteAccessRule {
+                effect: RouteAccessEffect::Allow,
+                source: "all".into(),
+            },
+        ];
+        cfg.validate("site").expect("certificate rule source");
     }
 }

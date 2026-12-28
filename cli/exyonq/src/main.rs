@@ -343,6 +343,12 @@ async fn async_main() -> anyhow::Result<()> {
             exyonq_module_api::register_prometheus_appender(exyonq_core::append_waf_prometheus);
             // NG-18: mirror subrequest lifecycle counters on /metrics.
             exyonq_module_api::register_prometheus_appender(exyonq_core::append_mirror_prometheus);
+            // #132: TLS handshakes by negotiated group + PQ state, and failures.
+            exyonq_module_api::register_prometheus_appender(exyonq_core::append_tls_prometheus);
+            // FIX-11: global connection/stream admission limits.
+            exyonq_module_api::register_prometheus_appender(
+                exyonq_core::append_global_limits_prometheus,
+            );
             exyonq_reload_runtime::register_reload_runtime()
                 .map_err(|_| anyhow::anyhow!("reload runtime already registered"))?;
             l2_coord_lab::maybe_install_l2_coord_lab(&app_config)?;

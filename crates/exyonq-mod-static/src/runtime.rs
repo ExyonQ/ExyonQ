@@ -16,8 +16,8 @@
 //! KD2.2 — `StaticDispatchService` runtime (resolution + outcome ownership).
 
 use crate::conditional::{
-    decide_conditional, not_modified_headers, single_header_value, ConditionalDecision,
-    StaticValidators,
+    decide_conditional, if_range_permits_range, not_modified_headers, single_header_value,
+    ConditionalDecision, StaticValidators,
 };
 use crate::identity::StaticResourceIdentity;
 #[cfg(target_os = "linux")]
@@ -25,8 +25,8 @@ use crate::outcome::try_sendfile_outcome;
 use crate::outcome::{identity_to_snapshot, static_error_outcome};
 use crate::sendfile_handle::SendfileHandleRegistry;
 use crate::{
-    decide_range, range_header_value, range_response_headers, PreloadLimits, RangeDecision,
-    StaticError, StaticRoot,
+    decide_range, range_header_value, range_response_headers, MultipartRanges, PreloadLimits,
+    RangeDecision, StaticError, StaticRoot,
 };
 use async_trait::async_trait;
 use exyonq_module_api::fcgi_dispatch::MaterializedBackendOutcome;
@@ -385,6 +385,7 @@ impl StaticDispatchService for StaticRuntime {
         let range_raw = range_header_value(&request.headers);
         let inm = single_header_value(&request.headers, "if-none-match");
         let ims = single_header_value(&request.headers, "if-modified-since");
+        let if_range = single_header_value(&request.headers, "if-range");
 
         // Cap004 authorize → Cap020 validators → Cap019 Range (shared live-path gate).
         if let Ok(path) = root.resolve_live_file_path(request_path) {
@@ -393,6 +394,7 @@ impl StaticDispatchService for StaticRuntime {
                 &path,
                 inm,
                 ims,
+                if_range,
                 range_raw,
                 budget,
             ) {
@@ -678,11 +680,13 @@ enum CondRangeGate {
 }
 
 /// Cap020 then Cap019 on an already Cap004-authorized filesystem path.
+#[allow(clippy::too_many_arguments)] // one gate = one metadata snapshot; splitting hides the precedence
 fn serve_authorized_path_conditional_range(
     method: StaticMethod,
     path: &std::path::Path,
     if_none_match: Option<&str>,
     if_modified_since: Option<&str>,
+    if_range: Option<&str>,
     range_raw: Option<&str>,
     budget: Option<u64>,
 ) -> Result<CondRangeGate, StaticError> {
@@ -706,10 +710,14 @@ fn serve_authorized_path_conditional_range(
 
     let full_length = meta.len();
     let content_type = crate::content_type_for(path);
-    let decision = decide_range(range_raw, full_length);
+    // RFC 9110 §13.1.5: a non-matching If-Range makes the Range header inert.
+    let decision = if if_range_permits_range(range_raw, if_range, &validators) {
+        decide_range(range_raw, full_length)
+    } else {
+        RangeDecision::Ignore
+    };
     let head_only = method == StaticMethod::Head;
-    let Some((status, mut headers, selected_len)) =
-        range_response_headers(content_type, decision, head_only)
+    let Some((status, mut headers, selected_len)) = range_response_headers(content_type, &decision)
     else {
         // Cap019 Ignore — full entity; keep Cap020 validators from this metadata.
         return Ok(CondRangeGate::ServeFull { validators });
@@ -725,7 +733,8 @@ fn serve_authorized_path_conditional_range(
         }));
     }
 
-    // 206
+    // 206 — HEAD carries the exact headers (including multipart Content-Length)
+    // and no body.
     if head_only {
         return Ok(CondRangeGate::Handled(StaticDispatchOutcome {
             status: 206,
@@ -734,42 +743,97 @@ fn serve_authorized_path_conditional_range(
         }));
     }
 
-    let RangeDecision::Satisfied(sel) = decision else {
-        return Ok(CondRangeGate::ServeFull { validators });
-    };
-    if let Some(limit) = budget {
-        if selected_len > limit {
-            return Err(StaticError::BudgetExceeded);
+    match &decision {
+        RangeDecision::Satisfied(sel) => {
+            if let Some(limit) = budget {
+                if selected_len > limit {
+                    return Err(StaticError::BudgetExceeded);
+                }
+            }
+            let (bytes, _) = match crate::read_file_range(path, sel.start, selected_len) {
+                Ok(v) => v,
+                Err(StaticError::Io(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Ok(range_unexpected_eof_416(
+                        &validators,
+                        content_type,
+                        full_length,
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
+            let body = if bytes.is_empty() {
+                StaticDispatchBody::Empty
+            } else {
+                StaticDispatchBody::Inline(bytes)
+            };
+            Ok(CondRangeGate::Handled(StaticDispatchOutcome {
+                status: 206,
+                headers,
+                body,
+            }))
+        }
+        RangeDecision::Multipart(multipart) => {
+            if let Some(limit) = budget {
+                if selected_len > limit {
+                    return Err(StaticError::BudgetExceeded);
+                }
+            }
+            let body = match read_multipart_body(path, multipart, content_type) {
+                Ok(body) => body,
+                Err(StaticError::Io(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Ok(range_unexpected_eof_416(
+                        &validators,
+                        content_type,
+                        full_length,
+                    ));
+                }
+                Err(err) => return Err(err),
+            };
+            Ok(CondRangeGate::Handled(StaticDispatchOutcome {
+                status: 206,
+                headers,
+                body: StaticDispatchBody::Inline(body),
+            }))
+        }
+        RangeDecision::Ignore | RangeDecision::Unsatisfiable { .. } => {
+            // Unreachable after the 416 return above; serve the full entity
+            // rather than inventing a response.
+            Ok(CondRangeGate::ServeFull { validators })
         }
     }
-    let (bytes, _) = match crate::read_file_range(path, sel.start, selected_len) {
-        Ok(v) => v,
-        Err(StaticError::Io(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
-            let mut headers = vec![
-                ("accept-ranges".into(), "bytes".into()),
-                ("content-range".into(), format!("bytes */{full_length}")),
-                ("content-length".into(), "0".into()),
-                ("content-type".into(), content_type.to_string()),
-            ];
-            validators.append_to_headers(&mut headers);
-            return Ok(CondRangeGate::Handled(StaticDispatchOutcome {
-                status: 416,
-                headers,
-                body: StaticDispatchBody::Empty,
-            }));
-        }
-        Err(err) => return Err(err),
-    };
-    let body = if bytes.is_empty() {
-        StaticDispatchBody::Empty
-    } else {
-        StaticDispatchBody::Inline(bytes)
-    };
-    Ok(CondRangeGate::Handled(StaticDispatchOutcome {
-        status: 206,
+}
+
+/// Read every satisfiable range and encode the `multipart/byteranges` body.
+fn read_multipart_body(
+    path: &std::path::Path,
+    multipart: &MultipartRanges,
+    content_type: &str,
+) -> Result<Vec<u8>, StaticError> {
+    let payloads = crate::read_file_ranges(path, &multipart.ranges)?;
+    multipart.encode(content_type, &payloads).ok_or_else(|| {
+        StaticError::Io(std::io::Error::other(
+            "multipart/byteranges encoding invariant violated",
+        ))
+    })
+}
+
+fn range_unexpected_eof_416(
+    validators: &StaticValidators,
+    content_type: &str,
+    full_length: u64,
+) -> CondRangeGate {
+    let mut headers = vec![
+        ("accept-ranges".into(), "bytes".into()),
+        ("content-range".into(), format!("bytes */{full_length}")),
+        ("content-length".into(), "0".into()),
+        ("content-type".into(), content_type.to_string()),
+    ];
+    validators.append_to_headers(&mut headers);
+    CondRangeGate::Handled(StaticDispatchOutcome {
+        status: 416,
         headers,
-        body,
-    }))
+        body: StaticDispatchBody::Empty,
+    })
 }
 
 fn attach_validators(outcome: &mut StaticDispatchOutcome, validators: &StaticValidators) {

@@ -25,12 +25,12 @@ cargo xtask security pre-release --version X.Y.Z
 Until a release audit is owner-authorized and signed off for a given version, that version remains unpublished.
 
 <!-- BEGIN RELEASE_STATUS (generated from RELEASE_STATUS; do not edit) -->
-VERSION = 0.9.3
-PUBLICATION_STATUS = PUBLISHED
-PREVIOUS_PUBLIC_VERSION = 0.9.2
+VERSION = 0.9.4
+PUBLICATION_STATUS = NOT_PUBLISHED
+PREVIOUS_PUBLIC_VERSION = 0.9.3
 PUBLIC_RELEASE = v0.9.3
-RELEASE_NOTE = docs/release/v0.9.3.md
-AUDIT_NOTE = docs/security/audit-v0.9.3.md
+RELEASE_NOTE = docs/release/v0.9.4.md
+AUDIT_NOTE = docs/security/audit-v0.9.4.md
 <!-- END RELEASE_STATUS -->
 
 The block above is generated from [`RELEASE_STATUS`](RELEASE_STATUS); the

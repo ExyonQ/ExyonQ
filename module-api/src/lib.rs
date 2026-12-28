@@ -53,6 +53,7 @@ pub mod static_dispatch;
 pub mod static_epoll;
 pub mod static_paths;
 pub mod static_wire;
+pub mod tls_identity;
 pub mod tls_runtime;
 pub mod websocket_lifecycle;
 pub mod wire_module_hooks;
@@ -94,7 +95,10 @@ pub use cache_coordination::{
     UrlTarget, COORDINATION_PROTOCOL_VERSION, DEFAULT_DEDUP_CAPACITY, DEFAULT_DEDUP_TTL_MS,
     DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_PENDING_EVENTS, MAX_NODE_ID_BYTES, MAX_URL_FIELD_BYTES,
 };
-pub use cache_purge::{CachePurgeOp, CachePurgeOutcome, CachePurgePort, CachePurgeSocketConfig};
+pub use cache_purge::{
+    CacheAdminPort, CachePurgeOp, CachePurgeOutcome, CachePurgePort, CachePurgeSocketConfig,
+    CACHE_NAMESPACE_FCGI, CACHE_NAMESPACE_PROXY, CACHE_NAMESPACE_STATIC,
+};
 pub use cross_cutting_pipeline::{
     CompiledPipelineFlags, FROZEN_PIPELINE_AROUND_CORE_ORDER, PIPELINE_STAGE_CORE_DISPATCH,
     PIPELINE_STAGE_REQUEST_FILTERS, PIPELINE_STAGE_RESPONSE_FILTERS,
@@ -174,6 +178,11 @@ pub use route_rules::{
     evaluate_structural_route_rules, RouteRuleInput, RouteRuleOutcome, DISPATCH_STAGE_BACKEND,
     DISPATCH_STAGE_HTACCESS_OVERLAY, DISPATCH_STAGE_ROUTE_LOOKUP, DISPATCH_STAGE_STRUCTURAL_RULES,
     FROZEN_DISPATCH_STAGE_ORDER,
+};
+pub use tls_identity::{
+    TlsPeerIdentity, VerifiedTlsIdentity, TLS_IDENTITY_MAX_CN_LEN,
+    TLS_IDENTITY_MAX_FINGERPRINT_LEN, TLS_IDENTITY_MAX_SAN_ENTRIES, TLS_IDENTITY_MAX_SAN_LEN,
+    TLS_IDENTITY_MAX_SUBJECT_LEN,
 };
 pub use tls_runtime::{TlsAlpnProfile, TlsListenerBinding};
 pub use wire_module_hooks::{

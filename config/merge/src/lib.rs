@@ -86,6 +86,8 @@ struct RawRoot {
     #[serde(default)]
     tuning: TuningConfig,
     #[serde(default)]
+    control_api: exyonq_config_ir::ControlApiConfig,
+    #[serde(default)]
     stream: Vec<StreamConfig>,
 }
 
@@ -241,6 +243,7 @@ fn raw_to_ir(raw: RawRoot) -> RawConfigInput {
         geoip: raw.geoip,
         logging: raw.logging,
         tuning: raw.tuning,
+        control_api: raw.control_api,
         stream: raw.stream,
     }
 }

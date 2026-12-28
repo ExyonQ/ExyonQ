@@ -60,6 +60,9 @@ fn target(port: u16) -> UpstreamTarget {
         cluster_id: 0,
         upstream_name: "peer".into(),
         target: format!("http://127.0.0.1:{port}"),
+        retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+            std::time::Duration::ZERO,
+        ),
         timeout: Duration::from_secs(2),
         host: Some("127.0.0.1".into()),
         max_connect_retries: 1,

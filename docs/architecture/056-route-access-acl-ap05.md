@@ -36,12 +36,36 @@ TOML inline tables must stay on one line; spreading `access` over several lines 
 config unparseable (`invalid inline table`). Use `[route.access]` only when the route is not
 an inline `[[route]]` element you also want to keep short.
 
-- `allow` and `deny` accept IPv4/IPv6 addresses, CIDRs, or `all`.
+- `allow` and `deny` accept IPv4/IPv6 addresses, CIDRs, `all`,
+  `country:XX` (ADR-084; country entries require a GeoIP database) or a FIX-10
+  verified-client-certificate source: `tls:cn:<cn>`, `tls:san:<san>`,
+  `tls:fp:<sha256>` (alias `tls:fingerprint:`). Certificate sources are
+  fail-closed without a verified client certificate: they never match, so an
+  `allow` list made only of certificate entries denies every certificate-less
+  request and a `deny` entry only fires on a real match. CN matching is exact
+  (case-insensitive, no wildcard); SAN matching is exact for DNS/e-mail/URI/IP
+  plus the single DNS form `*.suffix`; fingerprints accept 64 hex characters
+  with `:` separators and uppercase. Mapping and limits:
+  `docs/security/tls-hardening.md` §"Client certificate identity — FIX-10".
 - `rules` is an ordered first-match list of `{ effect = "allow"|"deny", source
   = "IP/CIDR/all" }` entries. It is mutually exclusive with `allow`/`deny` and
   is used by the nginx importer to preserve source order.
-- Each list is capped at 64 entries. Duplicates and invalid CIDRs are rejected
-  during config validation; no CIDR text is parsed on the request path.
+- Each list caps IP/CIDR entries at 64 (`MAX_ACCESS_NETWORKS`); `all` and
+  `country:XX` entries are exempt from that ceiling, as recorded in ADR-084
+  (a country list is at most a few hundred ISO codes and is not a CIDR
+  expansion). The exported JSON Schema is draft 2020-12 and encodes exactly
+  that rule: `contains` + `minContains: 0` + `maxContains:
+  MAX_ACCESS_NETWORKS` over an IP/CIDR-only subschema, plus a shared entry
+  pattern for the `all`/`country:XX`/`tls:`/IP/CIDR vocabulary (`config/schema`,
+  FIX-08). The same vocabulary is shared by `[[stream]].access`, which also
+  rejects `methods` because an L4 listener has no HTTP method. The
+  `config/schema` tests feed one TOML document to both surfaces: the converted
+  JSON is validated with the exported schema through the `jsonschema`
+  dev-dependency (a real draft-2020-12 validator) and the same TOML goes to
+  `AppConfig::parse_str`, so 64 vs. 65 CIDRs, country exemptions and the
+  methods/rules/stream caps are asserted on both sides. Duplicates and
+  invalid CIDRs are rejected during config validation; no CIDR text is parsed
+  on the request path.
 - `methods` is an HTTP-method allowlist, capped at 16 entries. Matching is
   case-insensitive; configured duplicates are rejected.
 - `schedule.days` accepts short or full English weekday names. An empty list

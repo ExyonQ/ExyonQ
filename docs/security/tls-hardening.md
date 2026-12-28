@@ -37,6 +37,11 @@ ciphers = [
 # ECDHE groups in preference order.
 curves = ["X25519", "secp256r1"]
 
+# #132: post-quantum policy and an ordered IANA group list. `groups` replaces
+# `curves` when set (both at once is rejected). `require` needs TLS 1.3 only.
+# pqc    = "prefer"   # off | prefer | require
+# groups = ["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"]
+
 # Reject handshakes whose SNI matches no configured server_name.
 strict_sni = true
 
@@ -57,9 +62,19 @@ value = "max-age=31536000; includeSubDomains"
 
 ## Protocol versions and cipher suites
 
-`[server.tls] protocols`, `ciphers`, `curves` apply to the TLS listener that
-owns the socket (the first `[[server]]` on that `listen`). The values are
+`[server.tls] protocols`, `ciphers`, `curves`/`groups` and `pqc` apply to the
+TLS listener that owns the socket (the first `[[server]]` on that `listen`). The values are
 validated fail-closed:
+
+`pqc = "prefer"` keeps the hybrid `X25519MLKEM768` group first and a classic
+fallback; `require` admits only hybrid/PQ groups and is enforced on the group
+the backend actually negotiated before request data. `groups` is an ordered
+list of IANA names (aliases normalized); `curves` is the older classic-only
+spelling and cannot be combined with it. With HTTP/3 the explicit list needs
+`[http3].provider = "quiche"`; the default s2n provider only exposes named
+policies and rejects `groups` instead of ignoring it. See
+`docs/architecture/102-tls-pq-groups.md` for effective lists per backend,
+HelloRetryRequest, resumption/ticket binding and limitations.
 
 - unknown protocol / suite / group → config rejected (`exyonq validate`)
 - a cipher list that leaves no usable suite for the enabled versions → rejected
@@ -136,6 +151,172 @@ closed at startup/reload. `client_auth` without `client_ca`, or `client_ca`/
 `crl` without `client_auth`, is a configuration error. `min_version` is a
 floor: `TLSv1.3` combined with an explicit `protocols` list containing
 `TLSv1.2` is rejected.
+
+## Client certificate identity — FIX-10
+
+After the rustls handshake, ExyonQ extracts **only the verified peer
+certificate** of the client and carries it per connection. The design and the
+alternatives are in [ADR-047](../adr/047-mtls-client-identity.md); this section
+is the normative mapping and limit table.
+
+### What is extracted
+
+The chain comes from `rustls::ServerConnection::peer_certificates()`, i.e. the
+chain rustls validated against `client_ca`/`crl`; an untrusted, expired or
+revoked certificate aborts the handshake, so no request exists for it. Only the
+leaf certificate is parsed, and only public fields are kept:
+
+| Field | Source | Limit | Notes |
+| --- | --- | --- | --- |
+| `subject` | RFC 4514 subject DN | 1024 bytes | `CN=client,O=Acme,...`; UTF-8-safe truncation |
+| `common_name` | subject OID 2.5.4.3 (first) | 255 bytes | absence = `None` |
+| `san_dns` | `dNSName` SANs, certificate order | 32 SAN entries total across all kinds, 255 bytes each | |
+| `san_ip` | `iPAddress` SANs | same shared 32/255 caps | IPv4/IPv6 canonical text |
+| `san_email` | `rfc822Name` SANs | same | |
+| `san_uri` | `uniformResourceIdentifier` SANs | same | |
+| `fingerprint_sha256` | SHA-256 of the DER leaf | exactly 64 hex chars, lowercase | never of the key |
+
+No private key, no key material, no chain beyond the leaf and no raw DER bytes
+are retained or logged. Parsing is `x509-parser` (already a TLS-crate
+dependency), not a new parser.
+
+### Absence semantics (explicit)
+
+`None` means "no verified client certificate" and is the only absence value.
+The concrete cases:
+
+| Situation | Handshake | Identity | Observables |
+| --- | --- | --- | --- |
+| `client_auth = false` | no certificate requested | `None` | WAF TLS targets never match; certificate ACL entries never match; log `tls_identity=none` |
+| `client_auth = true`, client sends no cert | rustls aborts | no request | handshake failure, no access log for an HTTP request |
+| `client_auth = true`, cert not signed by `client_ca` or revoked/expired | rustls aborts | no request | same |
+| `client_auth = true`, valid cert | completes | `Some(...)` | WAF/ACL/log see the fields above |
+| resumed TLS session | completes | identity from the resumed session | see "Isolation guarantees" |
+| HTTP/3 (`http3_listen`) | `client_auth` is rejected by config validation | `None` | no mTLS identity over QUIC |
+
+There is no "untrusted-but-present" state: the request never reaches the HTTP
+layer, so it cannot reach WAF, ACL or the access log.
+
+### WAF custom-rule targets
+
+`[[waf.ruleset.rule]]` accepts these `target` spellings (aliases in the second
+column are identical):
+
+| Primary | Alias | Compared value | Allowed operators |
+| --- | --- | --- | --- |
+| `tls.cn` | `request.auth.tls.cn` | `common_name` | `contains`, `equals`, `begins_with`, `ends_with`, `regex` |
+| `tls.san` | `request.auth.tls.san` | any DNS/e-mail/URI/IP SAN (any hit matches) | same |
+| `tls.subject` | `request.auth.tls.subject` | full RFC 4514 subject | same |
+| `tls.fingerprint` | `request.auth.tls.fingerprint` | lowercase hex SHA-256 | `equals` only |
+
+Rules with a TLS target are accepted in every phase that has a request view:
+`request_headers`, `request_body_chunk`, `request_body_complete` and the
+response phases (`response_headers`, `response_body_chunk`) through the
+request view the host carries into response inspection. The `connection` phase
+has no HTTP request and rejects TLS targets fail-closed. `ipmatch` is rejected
+on every TLS target. A missing identity never matches, including for
+`action = "allow"` rules: a certificate rule cannot become an allow-all when
+the listener has no client auth. As with every custom rule, `action = "allow"`
+exempts the rest of the ruleset from source order; put the certificate allow
+rule before the rules it should exempt.
+
+```toml
+[[waf.ruleset]]
+id = "mtls"
+
+[[waf.ruleset.rule]]
+id = "payments-cn"
+target = "tls.cn"        # or "request.auth.tls.cn"
+operator = "equals"
+pattern = "payments-client"
+action = "allow"
+phases = ["request_headers"]
+
+[[waf.ruleset.rule]]
+id = "old-fingerprint"
+target = "tls.fingerprint"
+operator = "equals"
+pattern = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+action = "block"
+phases = ["request_headers"]
+```
+
+### Route ACL sources (CN/SAN/fingerprint rule)
+
+`access.rules` (first match wins) and `access.allow`/`access.deny` accept:
+
+```toml
+[[route]]
+name = "internal"
+match = { path = "/internal" }
+root = "/srv/internal"
+access = { rules = [
+  { effect = "deny",  source = "tls:cn:blocked-client" },
+  { effect = "deny",  source = "tls:fp:00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff" },
+  { effect = "allow", source = "tls:cn:payments-client" },
+  { effect = "allow", source = "tls:san:*.svc.example" },
+] }
+```
+
+- `tls:cn:<cn>` — exact, ASCII case-insensitive, surrounding whitespace
+  ignored. No wildcard: `*` is a literal byte in a CN.
+- `tls:san:<san>` — exact match against DNS/e-mail/URI/IP SANs, plus the single
+  DNS form `*.suffix` (one or more leading labels, case-insensitive, trailing
+  dot ignored). No other wildcard form.
+- `tls:fp:<sha256>` / `tls:fingerprint:<sha256>` — 64 hex characters; `:`
+  separators and uppercase accepted, canonicalized to lowercase.
+- An empty value, an over-long value, an embedded NUL or a malformed
+  fingerprint is a configuration error (`exyonq validate`), never an ignored
+  entry.
+- Certificate entries are fail-closed without an identity: a policy whose only
+  allow entries are certificate sources denies every certificate-less request.
+
+`access.allow` with any certificate entry remains an allowlist; `access.deny`
+only fires on a real certificate match. Certificate entries do not participate
+in the IP/CIDR count cap (that cap is 64 IP/CIDR entries) but are still bounded
+per route by `MAX_ACCESS_RULES` (128 ordered rules).
+
+### Access log fields
+
+Terminal access events (`event="access"`) always carry an explicit identity
+state and, when verified, the public fields:
+
+| Key | Value |
+| --- | --- |
+| `tls_identity` | `verified` or `none` (always present) |
+| `tls_subject` | RFC 4514 subject, control characters escaped, capped 512 |
+| `tls_cn` | common name, control characters escaped, capped 255 |
+| `tls_fingerprint_sha256` | lowercase hex leaf SHA-256 |
+| `tls_san` | comma-joined SANs, control characters escaped, capped 512 |
+
+Certificate attributes are attacker-chosen, so rendering escapes control
+characters (a CN cannot forge a log line) and caps length. Wire-path access
+events always carry `tls_identity=none`: a connection with a verified identity
+is dispatched through Hyper so every mTLS request is attributed on one path.
+
+### Isolation guarantees
+
+- **Per connection.** The identity is captured once, after this connection's
+  handshake, and scoped to the connection task. It is not global state and is
+  not inherited by tasks spawned from the connection.
+- **Keep-alive.** Every request on the connection sees the handshake identity;
+  later requests cannot change it.
+- **HTTP/2.** All streams of one connection share that connection's identity —
+  the TLS semantic, not a leak between connections.
+- **Reload.** A reload swaps configuration for **new** connections. Live
+  connections keep the identity they were admitted with. New connections
+  verify against the new `client_ca`/`crl`.
+- **Resumption.** Rustls does not re-run the client-certificate verifier on a
+  resumed handshake, so the session/ticket bucket is bound to a SHA-256 of the
+  configured `client_ca` and `crl` file contents (plus the existing policy
+  bucket). A reload that changes trust material rotates the bucket and ticket
+  key: a session accepted under the old CA cannot resume and bypass the new
+  verifier.
+- **Headers.** No request header can add, replace or clear the identity. A
+  header named like an identity field is an ordinary header.
+- **Internal lanes.** HTTP/3 (`client_auth` is rejected for `http3_listen`) and
+  internal mirror replicas (spawned tasks) carry no client identity. They never
+  inherit another connection's identity.
 
 ## OCSP stapling
 

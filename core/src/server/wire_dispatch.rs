@@ -113,6 +113,7 @@ fn emit_wire_reject_access(
         upstream: None,
         error_class,
         outcome: Some(outcome),
+        tls: None,
     });
 }
 
@@ -211,6 +212,7 @@ fn emit_wire_access_with_id(
         upstream: None,
         error_class: None,
         outcome: Some(outcome),
+        tls: None,
     });
     Some(internal)
 }
@@ -548,6 +550,7 @@ pub(crate) fn evaluate_wire_waf(
     x_forwarded_for: &HeaderValue,
     skip_abuse: bool,
     request_id: Option<&str>,
+    route_id: Option<&str>,
 ) -> crate::waf::WafHookResult {
     // ARCH-002: skip parse_wire_header_pairs / owned Strings / engine inspect when WAF is off.
     if !waf_wire_materialization_active(state) {
@@ -584,6 +587,10 @@ pub(crate) fn evaluate_wire_waf(
             "abuse judgement site"
         );
     }
+    // FIX-02: one transaction for this wire request so a header-phase `allow`
+    // exempts the same ruleset's body-phase rules. It is local to the request
+    // and dropped before the next keepalive head is inspected.
+    let mut transaction = exyonq_waf_api::WafTransactionState::default();
     let decision = crate::waf::inspect_request_headers_with_id(
         state.waf.as_ref(),
         parse_wire_method(head),
@@ -592,7 +599,7 @@ pub(crate) fn evaluate_wire_waf(
         query,
         &header_view,
         client_ip,
-        None,
+        route_id,
         generation,
         skip_abuse,
         state.waf_enforce,
@@ -603,6 +610,7 @@ pub(crate) fn evaluate_wire_waf(
             .geoip_country(client_ip)
             .map(|c| c.iso_code)
             .as_deref(),
+        &mut transaction,
     );
     if matches!(decision, crate::waf::WafHookResult::Continue) {
         // CRS phase 2 must run for bodyless methods too (the Hyper path does the
@@ -618,11 +626,12 @@ pub(crate) fn evaluate_wire_waf(
                 query,
                 &header_view,
                 client_ip,
-                None,
+                route_id,
                 b"",
                 generation,
                 state.waf_enforce,
                 state.waf_abuse.as_deref(),
+                &mut transaction,
             );
             return hook;
         }
@@ -635,6 +644,22 @@ fn wire_host_from_pairs(headers: &[(String, String)]) -> Option<&str> {
         .iter()
         .find(|(n, _)| n == "host")
         .map(|(_, v)| v.as_str())
+}
+
+/// Effective route for a raw HTTP/1.1 wire head using the shared RouteIndex.
+pub(crate) fn wire_route_id_for_head<'a>(
+    state: &'a ServerState,
+    head: &[u8],
+    local_port: Option<u16>,
+) -> Option<&'a str> {
+    let target = parse_wire_request_target_lossy(head).unwrap_or_default();
+    let path = target.split('?').next().unwrap_or(target.as_str());
+    let headers = parse_wire_header_pairs(head);
+    let host = wire_host_from_pairs(&headers).map(strip_host_port);
+    state
+        .route_index
+        .match_route_index_with_host_port(path, host, local_port)
+        .map(|(idx, _)| state.config.routes[idx].name.as_str())
 }
 
 pub(crate) fn format_waf_reject_http(reject: &crate::waf::WafReject) -> Vec<u8> {
@@ -653,6 +678,13 @@ pub(crate) fn format_waf_reject_http(reject: &crate::waf::WafReject) -> Vec<u8> 
     }
     if let Some(loc) = reject.location.as_deref() {
         resp.push_str(&format!("location: {loc}\r\n"));
+    }
+    if let Some(rule) = reject.rule_id.as_deref() {
+        // Rule ids are config-authored but still header-unsafe if they contain
+        // CTL; only emit the attribution header when it is a safe token value.
+        if rule.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+            resp.push_str(&format!("x-waf-rule: {rule}\r\n"));
+        }
     }
     resp.push_str("\r\n");
     let mut out = resp.into_bytes();
@@ -704,6 +736,21 @@ async fn complete_waf_reject_wire<S>(
 ) where
     S: AsyncWrite + Unpin,
 {
+    if reject.close_without_response {
+        let _ = stream.shutdown().await;
+        emit_wire_access_with_id(
+            head,
+            0,
+            "waf_close",
+            client_ip,
+            observability::duration_ms(started),
+            request_id,
+            scheme,
+            country,
+            continent,
+        );
+        return;
+    }
     match write_waf_reject_wire(stream, reject).await {
         Ok(()) => {
             exyonq_module_api::wire_record_response(reject.status.as_u16());
@@ -747,6 +794,7 @@ struct WireWafReject {
     status: u16,
     outcome: &'static str,
     request_id: Option<String>,
+    close_without_response: bool,
 }
 
 /// Wire proxy fast path; returns `Fallback` when Hyper must complete the request.
@@ -766,6 +814,7 @@ fn wire_waf_reject_bytes(ctx: &WireDispatchContext, head: &[u8]) -> Option<WireW
         .find(|(n, _)| n.eq_ignore_ascii_case("x-request-id"))
         .map(|(_, v)| v.as_str());
     let identity = observability::resolve_request_identity(raw_xid);
+    let wire_route = wire_route_id_for_head(&ctx.state, head, ctx.local_port);
     match evaluate_wire_waf(
         &ctx.state,
         ctx.pinned_generation,
@@ -773,13 +822,30 @@ fn wire_waf_reject_bytes(ctx: &WireDispatchContext, head: &[u8]) -> Option<WireW
         &ctx.x_forwarded_for,
         true,
         Some(identity.internal_request_id.as_str()),
+        wire_route,
     ) {
-        crate::waf::WafHookResult::Reject(reject) => Some(WireWafReject {
-            bytes: format_waf_reject_http(&reject),
-            status: reject.status.as_u16(),
-            outcome: waf_reject_access_outcome(&reject),
-            request_id: Some(identity.internal_request_id),
-        }),
+        crate::waf::WafHookResult::Reject(reject) => {
+            let close_without_response = reject.close_without_response;
+            Some(WireWafReject {
+                bytes: if close_without_response {
+                    Vec::new()
+                } else {
+                    format_waf_reject_http(&reject)
+                },
+                status: if close_without_response {
+                    0
+                } else {
+                    reject.status.as_u16()
+                },
+                outcome: if close_without_response {
+                    "waf_close"
+                } else {
+                    waf_reject_access_outcome(&reject)
+                },
+                request_id: Some(identity.internal_request_id),
+                close_without_response,
+            })
+        }
         crate::waf::WafHookResult::Continue => None,
     }
 }
@@ -868,6 +934,7 @@ where
         .find(|(n, _)| n.eq_ignore_ascii_case("x-request-id"))
         .map(|(_, v)| v.as_str());
     let identity = observability::resolve_request_identity(raw_xid);
+    let wire_route = state.config.routes.get(route_idx).map(|r| r.name.as_str());
     match evaluate_wire_waf(
         state,
         generation,
@@ -875,6 +942,7 @@ where
         &x_forwarded_for,
         false,
         Some(identity.internal_request_id.as_str()),
+        wire_route,
     ) {
         crate::waf::WafHookResult::Reject(reject) => {
             let started = Instant::now();
@@ -1295,6 +1363,9 @@ pub(crate) async fn dispatch_tcp_prefixed_inner(
             ctx.scheme,
             ctx.local_port,
             ctx.client_guard,
+            // Plain-wire handoff: a connection with a verified mTLS identity
+            // never reaches this path (it is dispatched through Hyper).
+            None,
         )
         .await;
         return;
@@ -1387,6 +1458,21 @@ where
             .as_ref()
             .and_then(|country| country.continent_code.as_deref());
         let mut stream = stream;
+        if reject.close_without_response {
+            let _ = stream.shutdown().await;
+            emit_wire_access_with_id(
+                head.as_ref(),
+                0,
+                "waf_close",
+                client_ip,
+                observability::duration_ms(started),
+                reject.request_id.as_deref(),
+                ctx.scheme,
+                country,
+                continent,
+            );
+            return;
+        }
         match stream.write_all(&reject.bytes).await {
             Ok(()) => {
                 exyonq_module_api::wire_record_response(reject.status);
@@ -1430,6 +1516,8 @@ where
         ctx.scheme,
         ctx.local_port,
         ctx.client_guard,
+        // Plain-wire handoff: no client certificate on this path.
+        None,
     )
     .await;
 }
@@ -1462,6 +1550,9 @@ pub(crate) async fn dispatch_tcp_inner(stream: TcpStream, mut ctx: WireDispatchC
             ctx.scheme,
             ctx.local_port,
             ctx.client_guard,
+            // Plain-wire handoff: a connection with a verified mTLS identity
+            // never reaches this path (it is dispatched through Hyper).
+            None,
         )
         .await;
         return;
@@ -1505,6 +1596,9 @@ where
             ctx.scheme,
             ctx.local_port,
             ctx.client_guard,
+            // Plain-wire handoff: a connection with a verified mTLS identity
+            // never reaches this path (it is dispatched through Hyper).
+            None,
         )
         .await;
         return;
@@ -1826,6 +1920,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -2805,6 +2900,7 @@ mod ws_tunnel_tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             streams: Vec::new(),
             servers: vec![ServerConfig {
                 listen: format!("127.0.0.1:{listen_port}"),
@@ -3310,6 +3406,7 @@ mod proxy_protocol_e2e_tests {
         let (port, _) = spawn_server(Some(ProxyProtocolConfig {
             enabled: true,
             trusted: Vec::new(),
+            allow_any: true,
         }))
         .await;
 
@@ -3332,6 +3429,7 @@ mod proxy_protocol_e2e_tests {
         let (port, _) = spawn_server(Some(ProxyProtocolConfig {
             enabled: true,
             trusted: Vec::new(),
+            allow_any: true,
         }))
         .await;
 
@@ -3362,6 +3460,7 @@ mod proxy_protocol_e2e_tests {
         let (port, _) = spawn_server(Some(ProxyProtocolConfig {
             enabled: true,
             trusted: Vec::new(),
+            allow_any: true,
         }))
         .await;
 
@@ -3378,6 +3477,7 @@ mod proxy_protocol_e2e_tests {
         let (port, _) = spawn_server(Some(ProxyProtocolConfig {
             enabled: true,
             trusted: vec!["10.9.9.0/24".into()],
+            allow_any: false,
         }))
         .await;
 
@@ -3398,6 +3498,7 @@ mod proxy_protocol_e2e_tests {
         let (port, _) = spawn_server(Some(ProxyProtocolConfig {
             enabled: true,
             trusted: Vec::new(),
+            allow_any: true,
         }))
         .await;
 

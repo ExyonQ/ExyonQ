@@ -168,6 +168,20 @@ pub async fn serve_http3_request<B: Http3RequestBody>(
     ctx: ConnectionContext,
     mut req: Request<B>,
 ) -> H3Response {
+    // FIX-11: process-wide in-flight request/stream budget, matching H1/H2.
+    // The permit rides on the response body so it covers handler execution and
+    // H3 response materialization (the body is dropped when collected). Known
+    // limit: it does NOT cover the post-dispatch QUIC write, because the H3
+    // dispatch contract returns a materialized response. An exhausted budget
+    // answers the same `503` + `Retry-After: 1` overload response as H1/H2.
+    let stream_limit = ctx.state.config.tuning.max_concurrent_streams;
+    let Some(stream_permit) = crate::server::global_limits::try_acquire_stream(stream_limit) else {
+        tracing::warn!(
+            limit = "max_concurrent_streams",
+            "global stream limit reached; answering 503"
+        );
+        return overloaded_response();
+    };
     let path = req.uri().path().to_string();
     let host = request_host_from_parts(req.uri(), req.headers());
     let accept_encoding = req
@@ -198,7 +212,23 @@ pub async fn serve_http3_request<B: Http3RequestBody>(
     }
     let req = Request::from_parts(parts, body);
     let local_port = ctx.local_port;
-    let response = serve_http3_request_bytes(ctx, req).await;
+    let mut transaction = exyonq_waf_api::WafTransactionState::default();
+    let response = serve_http3_request_bytes(ctx, req, &mut transaction).await;
+    // FIX-04: HTTP/3 responses take the same response-phase gate as H1/H2, so a
+    // configured response rule is enforced (403 before commit) on this path too.
+    let waf_request_view = crate::waf::PairsHeaderView(&waf_request_headers);
+    let response = waf_response_gate(
+        &state,
+        &method,
+        host.as_deref(),
+        &path,
+        query.as_deref().unwrap_or(""),
+        &waf_request_view,
+        client_ip,
+        response,
+        &mut transaction,
+    )
+    .await;
     let mut response: Response<FinalBoxBody> = response.map(|body| {
         body.map_err(|err| -> exyonq_module_api::BoxError { Box::new(err) })
             .boxed()
@@ -214,6 +244,7 @@ pub async fn serve_http3_request<B: Http3RequestBody>(
         &mut response,
     );
     maybe_sub_filter_response(&state, &path, host.as_deref(), local_port, &mut response);
+    let waf_route = waf_route_id(&state, host.as_deref(), &path, local_port);
     crate::waf_body::maybe_wrap_response(
         Arc::clone(&state.waf),
         method.as_str(),
@@ -222,16 +253,20 @@ pub async fn serve_http3_request<B: Http3RequestBody>(
         query.as_deref(),
         &waf_request_headers,
         client_ip,
-        None,
+        waf_route,
         state.config.waf.max_inspection_body_bytes as usize,
         &mut response,
     );
-    response.map(|body| crate::client_throttle::wrap_body(body, None, client_ip, &throttle_cfg))
+    response.map(move |body| {
+        let body = crate::client_throttle::wrap_body(body, None, client_ip, &throttle_cfg);
+        crate::server::global_limits::wrap_stream_body(body, stream_permit).boxed()
+    })
 }
 
 async fn serve_http3_request_bytes(
     ctx: ConnectionContext,
     req: Request<bytes::Bytes>,
+    transaction: &mut exyonq_waf_api::WafTransactionState,
 ) -> HandlerResponse {
     // F-13: HTTP/3 normally carries :authority, but a peer can still send a
     // literal Host; two values are ambiguous and must not reach the upstream.
@@ -320,7 +355,7 @@ async fn serve_http3_request_bytes(
             || ctx.state.gunzip_configured()
             || ctx.state.path_requires_module_pipeline(req.uri().path())
         {
-            return serve_http3_with_modules(ctx, req).await;
+            return serve_http3_with_modules(ctx, req, transaction).await;
         }
         if ctx.state.wire_cheap_modules_active() {
             match exyonq_module_api::wire_admit(client_ip.as_str()) {
@@ -365,7 +400,7 @@ async fn serve_http3_request_bytes(
                     .expect("valid 413");
             }
         }
-        let dispatch = dispatch_core(
+        let dispatch = dispatch_core_with_state(
             &ctx.state,
             ctx.scheme,
             ctx.local_port,
@@ -378,6 +413,7 @@ async fn serve_http3_request_bytes(
             budget,
             post_body.map(DispatchBody::Memory),
             &ctx.ops,
+            transaction,
         );
         let response = match identity.as_ref() {
             Some(id) => {
@@ -447,6 +483,7 @@ fn method_not_allowed_h3() -> HandlerResponse {
 async fn serve_http3_with_modules(
     ctx: ConnectionContext,
     req: Request<bytes::Bytes>,
+    transaction: &mut exyonq_waf_api::WafTransactionState,
 ) -> HandlerResponse {
     let xff = effective_xff(&ctx.state, &ctx.x_forwarded_for, req.headers());
     let client_ip = xff.to_str().unwrap_or("unknown");
@@ -493,7 +530,7 @@ async fn serve_http3_with_modules(
             }
         }
         let host = request_host_from_parts(&uri, &parts.headers);
-        let response = dispatch_core(
+        let response = dispatch_core_with_state(
             &ctx.state,
             ctx.scheme,
             ctx.local_port,
@@ -506,6 +543,7 @@ async fn serve_http3_with_modules(
             budget,
             post_body.map(DispatchBody::Memory),
             &ctx.ops,
+            transaction,
         )
         .await;
         let mut response = maybe_error_page(
@@ -530,12 +568,36 @@ async fn serve_http3_with_modules(
     .await
 }
 
+/// Concrete service error for the Hyper H1/H2 boundary. A WAF `444` returns
+/// this error so Hyper aborts H1 / resets the H2 stream without a response.
+#[derive(Debug, Clone, Copy)]
+pub struct WafHandlerError;
+
+impl std::fmt::Display for WafHandlerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("waf action 444 closed connection without response")
+    }
+}
+
+impl std::error::Error for WafHandlerError {}
+
 /// Final H1/H2 boundary: convert the internal body error to `BoxError` so the
 /// `gunzip` filter can abort the stream on an invalid gzip (Hyper closes it).
 pub async fn serve_connection(
     ctx: ConnectionContext,
     mut req: Request<Incoming>,
-) -> Result<Response<FinalBoxBody>, Infallible> {
+) -> Result<Response<FinalBoxBody>, WafHandlerError> {
+    // FIX-11: process-wide in-flight request/stream budget. HTTP/2 streams from
+    // one connection each take a permit; the guard rides on the response body so
+    // success, upstream error and client cancellation all release it exactly once.
+    let stream_limit = ctx.state.config.tuning.max_concurrent_streams;
+    let Some(stream_permit) = crate::server::global_limits::try_acquire_stream(stream_limit) else {
+        tracing::warn!(
+            limit = "max_concurrent_streams",
+            "global stream limit reached; answering 503"
+        );
+        return Ok(overloaded_response());
+    };
     let path = req.uri().path().to_string();
     let host = request_host(&req);
     let accept_encoding = req
@@ -558,7 +620,19 @@ pub async fn serve_connection(
     let state = Arc::clone(&ctx.state);
     let throttle_cfg = state.config.modules.ratelimit.client.clone();
     let local_port = ctx.local_port;
-    let response = serve_connection_inner(ctx, req).await?;
+    let response = match serve_connection_inner(ctx, req).await {
+        Ok(response) => response,
+        Err(never) => match never {},
+    };
+    if response
+        .extensions()
+        .get::<crate::waf::WafCloseConnection>()
+        .is_some()
+    {
+        // Hyper aborts the H1 connection / resets the H2 stream when the
+        // service returns Err; no response bytes or HEADERS are emitted.
+        return Err(WafHandlerError);
+    }
     let mut response: Response<FinalBoxBody> = response.map(|body| {
         body.map_err(|err| -> exyonq_module_api::BoxError { Box::new(err) })
             .boxed()
@@ -574,6 +648,7 @@ pub async fn serve_connection(
         &mut response,
     );
     maybe_sub_filter_response(&state, &path, host.as_deref(), local_port, &mut response);
+    let waf_route = waf_route_id(&state, host.as_deref(), &path, local_port);
     crate::waf_body::maybe_wrap_response(
         Arc::clone(&state.waf),
         method.as_str(),
@@ -582,14 +657,28 @@ pub async fn serve_connection(
         query.as_deref(),
         &waf_request_headers,
         client_ip,
-        None,
+        waf_route,
         state.config.waf.max_inspection_body_bytes as usize,
         &mut response,
     );
-    Ok(
-        response
-            .map(|body| crate::client_throttle::wrap_body(body, None, client_ip, &throttle_cfg)),
-    )
+    Ok(response.map(|body| {
+        let body = crate::client_throttle::wrap_body(body, None, client_ip, &throttle_cfg);
+        crate::server::global_limits::wrap_stream_body(body, stream_permit).boxed()
+    }))
+}
+
+/// FIX-11: observable refusal when the global stream budget is exhausted.
+fn overloaded_response() -> Response<FinalBoxBody> {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header("content-type", "text/plain; charset=utf-8")
+        .header("retry-after", "1")
+        .body(
+            Full::from(bytes::Bytes::from_static(b"overloaded"))
+                .map_err(|never| match never {})
+                .boxed(),
+        )
+        .expect("valid 503")
 }
 
 /// EXQ-11 / EXQ-12: HTTP/1 head contract, enforced before any dispatch.
@@ -817,6 +906,10 @@ async fn serve_connection_inner(
                         let headers = header_pairs_from_map(req.headers());
                         let header_view = crate::waf::PairsHeaderView(&headers);
                         let client_ip_addr = client_ip_from_xff(Some(&xff));
+                        let waf_route =
+                            waf_route_id(&ctx.state, host.as_deref(), path, ctx.local_port);
+                        let mut waf_transaction =
+                            exyonq_waf_api::WafTransactionState::default();
                         if let Some(reject) = waf_header_gate(
                             &ctx.state,
                             req.method(),
@@ -829,6 +922,8 @@ async fn serve_connection_inner(
                             identity
                                 .as_ref()
                                 .map(|id| id.internal_request_id.as_str()),
+                            waf_route,
+                            &mut waf_transaction,
                         ) {
                             let reject = maybe_error_page(
                                 &ctx.state,
@@ -1079,6 +1174,7 @@ fn finish_hyper(
                 upstream: None,
                 error_class: None,
                 outcome,
+                tls: crate::tls_identity_context::current().as_deref(),
             });
         }
     }
@@ -1110,10 +1206,14 @@ fn access_allows(
     method: &str,
     country: Option<&str>,
 ) -> bool {
+    // FIX-10: the verified mTLS identity of this connection, if any. A policy
+    // with `tls:cn:`/`tls:san:`/`tls:fp:` sources is fail-closed without it:
+    // certificate entries simply do not match.
+    let identity = crate::tls_identity_context::current();
     if country.is_none() && state.snapshot.geoip_fail_open() {
-        policy.allows_ignoring_country(client_ip, method)
+        policy.allows_ignoring_country_with_identity(client_ip, method, identity.as_deref())
     } else {
-        policy.allows_with_country(client_ip, method, country)
+        policy.allows_with_identity(client_ip, method, country, identity.as_deref())
     }
 }
 
@@ -1194,6 +1294,8 @@ async fn fast_bench_request(ctx: &ConnectionContext, req: Request<Incoming>) -> 
                     let headers = header_pairs_from_map(req.headers());
                     let header_view = crate::waf::PairsHeaderView(&headers);
                     let client_ip = client_ip_from_xff(Some(&xff));
+                    let waf_route = waf_route_id(&ctx.state, host.as_deref(), path, ctx.local_port);
+                    let mut waf_transaction = exyonq_waf_api::WafTransactionState::default();
                     if let Some(reject) = waf_header_gate(
                         &ctx.state,
                         req.method(),
@@ -1204,6 +1306,8 @@ async fn fast_bench_request(ctx: &ConnectionContext, req: Request<Incoming>) -> 
                         client_ip,
                         false,
                         None,
+                        waf_route,
+                        &mut waf_transaction,
                     ) {
                         return maybe_error_page(
                             &ctx.state,
@@ -1559,6 +1663,170 @@ fn maybe_sub_filter_response(
     crate::sub_filter::maybe_sub_filter(&state.config.modules.sub_filter, &route.name, response);
 }
 
+/// NG-22: evaluate nginx-compatible SSI on a static response body inside the
+/// core dispatch, so the module pipeline compresses the processed bytes (SSI is
+/// a content filter that precedes compression).
+#[allow(clippy::too_many_arguments)]
+async fn maybe_ssi_core_response(
+    state: &ServerState,
+    method: &Method,
+    path: &str,
+    query: &str,
+    host: Option<&str>,
+    local_port: Option<u16>,
+    headers: &[(String, String)],
+    client_ip: std::net::IpAddr,
+    response: Response<BoxBody>,
+) -> Response<BoxBody> {
+    let Some((_, route)) = state
+        .route_index
+        .match_route_index_with_host_port(path, host, local_port)
+    else {
+        return response;
+    };
+    let Some(config) = state.config.modules.ssi.routes.get(&route.name).cloned() else {
+        return response;
+    };
+    if response.status() != StatusCode::OK {
+        return response;
+    }
+    let Some(root) = route.root.clone() else {
+        return response;
+    };
+    if !ssi_content_type_allowed(response.headers(), &config.types) {
+        return response;
+    }
+    if response
+        .headers()
+        .get(hyper::header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| !value.eq_ignore_ascii_case("identity"))
+    {
+        return response;
+    }
+
+    let limit = state.config.modules.response_body_limit_bytes();
+    let (mut parts, mut body) = response.into_parts();
+    let mut collected = bytes::BytesMut::new();
+    while let Some(frame) = body.frame().await {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(_) => {
+                return text_response(StatusCode::INTERNAL_SERVER_ERROR, "ssi body unreadable")
+            }
+        };
+        if let Ok(data) = frame.into_data() {
+            if collected.len().saturating_add(data.len()) > limit {
+                return text_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "ssi response body exceeds module limit",
+                );
+            }
+            collected.extend_from_slice(&data);
+        }
+    }
+    let collected = collected.freeze();
+
+    // `SERVER_NAME` is intentionally empty when the matched server does not
+    // configure a name (nginx behaviour when no name matches).
+    let server_name = state
+        .config
+        .servers
+        .iter()
+        .find(|server| {
+            server
+                .routes
+                .iter()
+                .any(|candidate| candidate == &route.name)
+        })
+        .and_then(|server| server.server_name.to_vec().into_iter().next())
+        .unwrap_or_else(String::new);
+    let index = route.index.clone();
+    let path = path.to_string();
+    let query = query.to_string();
+    let method = method.as_str().to_string();
+    let remote_addr = client_ip.to_string();
+    let headers = headers.to_vec();
+    let port = local_port.unwrap_or(80);
+    let document_root = root;
+    // All filesystem work (include resolution, mtime, reads) stays off the
+    // async runtime.
+    let processed = tokio::task::spawn_blocking(move || {
+        let file_path = ssi_file_path(&document_root, &path, index.as_deref());
+        // `LAST_MODIFIED` is optional: an unreadable mtime must not fail SSI.
+        let last_modified = std::fs::metadata(&file_path)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        let request = crate::ssi::SsiRequest {
+            document_root,
+            file_path,
+            uri: path,
+            query,
+            method,
+            server_name,
+            server_port: port,
+            remote_addr,
+            headers,
+            last_modified,
+        };
+        crate::ssi::process(&config, &request, &collected)
+    })
+    .await;
+    let processed = match processed {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(crate::ssi::SsiFailure::OutputLimit)) => {
+            return text_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "ssi output limit exceeded",
+            )
+        }
+        Ok(Err(crate::ssi::SsiFailure::Internal(error))) => {
+            tracing::warn!(%error, "ssi processing failed");
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "ssi processing failed");
+        }
+        Err(error) => {
+            tracing::warn!(%error, "ssi blocking task failed");
+            return text_response(StatusCode::INTERNAL_SERVER_ERROR, "ssi processing failed");
+        }
+    };
+    parts.headers.remove(hyper::header::CONTENT_LENGTH);
+    parts.headers.remove(hyper::header::LAST_MODIFIED);
+    parts.headers.remove(hyper::header::ETAG);
+    Response::from_parts(parts, hyper_ssi_body(processed))
+}
+
+fn hyper_ssi_body(bytes: Vec<u8>) -> BoxBody {
+    Full::new(bytes::Bytes::from(bytes))
+        .map_err(|never| match never {})
+        .boxed()
+}
+
+fn ssi_content_type_allowed(headers: &hyper::HeaderMap, types: &[String]) -> bool {
+    let Some(content_type) = headers
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim();
+    types.iter().any(|allowed| {
+        let allowed = allowed.trim();
+        allowed == "*" || allowed.eq_ignore_ascii_case(mime)
+    })
+}
+
+fn ssi_file_path(root: &std::path::Path, uri: &str, index: Option<&str>) -> std::path::PathBuf {
+    let relative = uri.trim_start_matches('/');
+    if relative.is_empty() || uri.ends_with('/') {
+        return root.join(index.unwrap_or("index.html"));
+    }
+    root.join(relative)
+}
+
 /// Match the route again for paths that bypass [`apply_route_response_headers`]
 /// (HTTP/3 dispatch closure).
 fn attach_route_labels<B>(
@@ -1610,6 +1878,11 @@ async fn handle_core_request(
             .collect(),
     );
     let client_ip = client_ip_from_xff(x_forwarded_for);
+    // FIX-02/FIX-05: one transaction per request. It carries `allow`
+    // exemptions and the once-resolved GeoIP context across header, body and
+    // response phases; it never outlives the request, so keepalive requests and
+    // HTTP/2 streams cannot observe each other's state.
+    let mut transaction = exyonq_waf_api::WafTransactionState::default();
     let response = handle_core_request_inner(
         state,
         scheme,
@@ -1618,6 +1891,7 @@ async fn handle_core_request(
         req,
         x_forwarded_for,
         ops,
+        &mut transaction,
     )
     .await;
     let response = maybe_error_page(
@@ -1639,6 +1913,7 @@ async fn handle_core_request(
         &request_view,
         client_ip,
         response,
+        &mut transaction,
     )
     .await;
     // EXQ-028: a response-phase WAF reject is synthesized after the first
@@ -1673,6 +1948,7 @@ fn request_has_body_headers(headers: &hyper::HeaderMap) -> bool {
         || headers.contains_key(hyper::header::TRANSFER_ENCODING)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_core_request_inner(
     state: &Arc<ServerState>,
     scheme: &'static str,
@@ -1681,6 +1957,7 @@ async fn handle_core_request_inner(
     req: Request<Incoming>,
     x_forwarded_for: Option<&HeaderValue>,
     ops: &Arc<crate::lifecycle::LifecycleState>,
+    transaction: &mut exyonq_waf_api::WafTransactionState,
 ) -> Response<BoxBody> {
     if is_websocket_upgrade(req.headers()) {
         return handle_core_request_with_body(
@@ -1691,6 +1968,7 @@ async fn handle_core_request_inner(
             req,
             x_forwarded_for,
             ops,
+            transaction,
         )
         .await;
     }
@@ -1704,12 +1982,13 @@ async fn handle_core_request_inner(
             req,
             x_forwarded_for,
             ops,
+            transaction,
         )
         .await;
     }
 
     let request_headers = header_pairs_from_map(req.headers());
-    dispatch_core(
+    dispatch_core_with_state(
         state,
         scheme,
         local_port,
@@ -1722,10 +2001,12 @@ async fn handle_core_request_inner(
         Some(exyonq_module_api::static_dispatch::DEFAULT_STATIC_MATERIALIZATION_BUDGET_BYTES),
         None,
         ops,
+        transaction,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_core_request_with_body(
     state: &Arc<ServerState>,
     scheme: &'static str,
@@ -1734,6 +2015,7 @@ async fn handle_core_request_with_body(
     req: Request<Incoming>,
     x_forwarded_for: Option<&HeaderValue>,
     ops: &Arc<crate::lifecycle::LifecycleState>,
+    transaction: &mut exyonq_waf_api::WafTransactionState,
 ) -> Response<BoxBody> {
     let path = req.uri().path().to_string();
     let host = request_host(&req);
@@ -1781,6 +2063,7 @@ async fn handle_core_request_with_body(
         );
     }
 
+    let waf_route = waf_route_id(state, host.as_deref(), &path, local_port);
     if let Some(reject) = waf_header_gate(
         state,
         &method,
@@ -1791,6 +2074,8 @@ async fn handle_core_request_with_body(
         client_ip,
         false,
         None,
+        waf_route,
+        transaction,
     ) {
         return reject;
     }
@@ -1813,6 +2098,7 @@ async fn handle_core_request_with_body(
                 cluster_id,
                 req,
                 x_forwarded_for,
+                transaction,
             )
             .await;
         }
@@ -1910,6 +2196,7 @@ async fn handle_core_request_with_body(
             Some(exyonq_module_api::static_dispatch::DEFAULT_STATIC_MATERIALIZATION_BUDGET_BYTES),
             Some(DispatchBody::Proxy(collected.body)),
             ops,
+            transaction,
             false,
             // The header gate ran above (abuse charged); the proxy body is
             // inspected inside the dispatcher.
@@ -1943,6 +2230,7 @@ async fn handle_core_request_with_body(
         &header_view,
         client_ip,
         &body,
+        transaction,
     ) {
         WafBodyGate::Reject(reject) => return reject,
         WafBodyGate::Continue { inspection_limited } => inspection_limited,
@@ -1961,6 +2249,7 @@ async fn handle_core_request_with_body(
         Some(exyonq_module_api::static_dispatch::DEFAULT_STATIC_MATERIALIZATION_BUDGET_BYTES),
         Some(DispatchBody::Memory(bytes::Bytes::from(body))),
         ops,
+        transaction,
         waf_body_limited,
         // Header gate above charged abuse and this entrypoint inspected the
         // body itself: do not judge or inspect the same request twice.
@@ -2025,6 +2314,7 @@ impl From<Bytes> for DispatchBody {
 // Pre-existing dispatch boundary arity; structural packing deferred beyond v0.4.3.
 // Behavioral refactor avoided during release qualification (OD-1).
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 async fn dispatch_core(
     state: &Arc<ServerState>,
     scheme: &'static str,
@@ -2039,6 +2329,43 @@ async fn dispatch_core(
     request_body: Option<DispatchBody>,
     ops: &Arc<crate::lifecycle::LifecycleState>,
 ) -> Response<BoxBody> {
+    let mut transaction = exyonq_waf_api::WafTransactionState::default();
+    dispatch_core_with_state(
+        state,
+        scheme,
+        local_port,
+        proxy_client,
+        method,
+        uri,
+        host,
+        x_forwarded_for,
+        request_headers,
+        materialization_budget_bytes,
+        request_body,
+        ops,
+        &mut transaction,
+    )
+    .await
+}
+
+/// Stateful dispatch: the caller owns the request's WAF transaction so
+/// header-phase `allow` exemptions and GeoIP context reach the response gate.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_core_with_state(
+    state: &Arc<ServerState>,
+    scheme: &'static str,
+    local_port: Option<u16>,
+    proxy_client: &ProxyClient,
+    method: &Method,
+    uri: &hyper::Uri,
+    host: Option<String>,
+    x_forwarded_for: Option<&HeaderValue>,
+    request_headers: &[(String, String)],
+    materialization_budget_bytes: Option<u64>,
+    request_body: Option<DispatchBody>,
+    ops: &Arc<crate::lifecycle::LifecycleState>,
+    transaction: &mut exyonq_waf_api::WafTransactionState,
+) -> Response<BoxBody> {
     dispatch_core_with_limit(
         state,
         scheme,
@@ -2052,6 +2379,7 @@ async fn dispatch_core(
         materialization_budget_bytes,
         request_body,
         ops,
+        transaction,
         false,
         false,
         false,
@@ -2079,6 +2407,7 @@ async fn dispatch_core_with_limit(
     materialization_budget_bytes: Option<u64>,
     request_body: Option<DispatchBody>,
     ops: &Arc<crate::lifecycle::LifecycleState>,
+    transaction: &mut exyonq_waf_api::WafTransactionState,
     waf_body_limited: bool,
     // EXQ-02: the caller already ran the authoritative abuse gate and/or the
     // request-body inspection for this request (the POST/body entrypoint does).
@@ -2094,6 +2423,7 @@ async fn dispatch_core_with_limit(
         return text_response(StatusCode::BAD_REQUEST, "Host header required");
     }
     let mut limited = waf_body_limited;
+    let ssi_host = host.clone();
     let response = dispatch_core_inner(
         state,
         scheme,
@@ -2110,6 +2440,19 @@ async fn dispatch_core_with_limit(
         &mut limited,
         abuse_checked,
         body_inspected,
+        transaction,
+    )
+    .await;
+    let response = maybe_ssi_core_response(
+        state,
+        method,
+        uri.path(),
+        uri.query().unwrap_or(""),
+        ssi_host.as_deref(),
+        local_port,
+        request_headers,
+        client_ip_from_xff(x_forwarded_for),
+        response,
     )
     .await;
     if limited {
@@ -2136,6 +2479,7 @@ async fn dispatch_core_inner(
     waf_body_limited: &mut bool,
     abuse_checked: bool,
     body_inspected: bool,
+    transaction: &mut exyonq_waf_api::WafTransactionState,
 ) -> Response<BoxBody> {
     let path = uri.path();
     let client_ip = client_ip_from_xff(x_forwarded_for);
@@ -2210,6 +2554,7 @@ async fn dispatch_core_inner(
                 // The gate runs only for a path this branch actually serves;
                 // otherwise the full-dispatch gate below is the authoritative
                 // one and must not be pre-empted by a second judgement.
+                let waf_route = waf_route_id(state, host.as_deref(), path, local_port);
                 if let Some(reject) = waf_header_gate(
                     state,
                     method,
@@ -2220,6 +2565,8 @@ async fn dispatch_core_inner(
                     client_ip,
                     false,
                     None,
+                    waf_route,
+                    transaction,
                 ) {
                     return reject;
                 }
@@ -2406,6 +2753,7 @@ async fn dispatch_core_inner(
     // authoritative one for GET/HEAD full dispatch (respond/redirect/rewrite
     // routes forced past the static shortcut); the body entrypoint already
     // charged it, so only the signature inspection runs for those.
+    let waf_route = waf_route_id(state, host.as_deref(), path, local_port);
     if let Some(reject) = waf_header_gate(
         state,
         method,
@@ -2416,6 +2764,8 @@ async fn dispatch_core_inner(
         client_ip,
         abuse_checked,
         None,
+        waf_route,
+        transaction,
     ) {
         return reject;
     }
@@ -2433,6 +2783,7 @@ async fn dispatch_core_inner(
                     &header_view,
                     client_ip,
                     bytes.as_ref(),
+                    transaction,
                 ),
                 DispatchBody::Proxy(body) => {
                     waf_body_gate_proxy(
@@ -2444,6 +2795,7 @@ async fn dispatch_core_inner(
                         &header_view,
                         client_ip,
                         body,
+                        transaction,
                     )
                     .await
                 }
@@ -3336,11 +3688,12 @@ async fn fastcgi_dispatch_maybe_cached(
         return Some(response);
     }
 
+    let (cache_site_id, cache_route_tags) = route_cache_scope(state, route_idx);
     let scheme = conn_scheme(state);
-    let key = build_storage_cache_key(CacheKeyParts {
+    let cache_parts = CacheKeyParts {
         range: String::new(),
-        site_id: 0,
-        namespace: 0,
+        site_id: cache_site_id,
+        namespace: exyonq_module_api::CACHE_NAMESPACE_FCGI,
         backend_id: 0,
         runtime_generation: state.generation,
         policy_generation: policy.policy_generation,
@@ -3352,7 +3705,9 @@ async fn fastcgi_dispatch_maybe_cached(
         query: uri.query().unwrap_or("").to_string(),
         content_encoding: "identity".into(),
         vary: String::new(),
-    });
+    };
+    let cache_url_group = Some(exyonq_cache::url_group(&cache_parts));
+    let key = build_storage_cache_key(cache_parts);
 
     let max_bytes = policy.max_object_bytes;
     let request_headers = headers.clone();
@@ -3388,6 +3743,9 @@ async fn fastcgi_dispatch_maybe_cached(
             state_gen,
             method,
             policy,
+            cache_site_id,
+            cache_route_tags,
+            cache_url_group,
             move || {
                 let uri = uri_owned.clone();
                 let method = method_owned.clone();
@@ -3485,6 +3843,22 @@ async fn fastcgi_dispatch_maybe_cached(
     })
 }
 
+/// FIX-11: tenant scope + configured invalidation tags for a route cache entry.
+///
+/// Proxy/static/FastCGI microcache entries are stored in the process-wide
+/// `ResponseCache` next to FPC, so they must carry the same stable route site id
+/// and the same `[[route]] cache_tags` the control plane purges by.
+fn route_cache_scope(state: &ServerState, route_idx: usize) -> (u64, std::sync::Arc<[String]>) {
+    let fpc = &state.snapshot.full_page_cache;
+    let site_id = fpc.route_site_ids.get(route_idx).copied().unwrap_or(0);
+    let tags: Vec<String> = fpc
+        .route_cache_tags
+        .get(route_idx)
+        .map(|tags| tags.to_vec())
+        .unwrap_or_default();
+    (site_id, std::sync::Arc::from(tags))
+}
+
 fn header_pairs_from_map(headers: &hyper::HeaderMap) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(headers.len());
     for (name, value) in headers.iter() {
@@ -3512,6 +3886,11 @@ fn static_dispatch_range_headers(headers: &hyper::HeaderMap) -> Vec<(String, Str
         let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
         out.push(("if-modified-since".to_string(), value));
     }
+    // FIX-12: If-Range gates the Range header on the static path.
+    for value in headers.get_all(hyper::header::IF_RANGE) {
+        let value = String::from_utf8_lossy(value.as_bytes()).into_owned();
+        out.push(("if-range".to_string(), value));
+    }
     out
 }
 
@@ -3522,6 +3901,7 @@ fn static_dispatch_range_headers_from_pairs(headers: &[(String, String)]) -> Vec
             name.eq_ignore_ascii_case("range")
                 || name.eq_ignore_ascii_case("if-none-match")
                 || name.eq_ignore_ascii_case("if-modified-since")
+                || name.eq_ignore_ascii_case("if-range")
         })
         .cloned()
         .collect()
@@ -4057,11 +4437,12 @@ async fn static_dispatch_maybe_cached(
         return response;
     }
 
+    let (cache_site_id, cache_route_tags) = route_cache_scope(state, route_idx);
     let scheme = conn_scheme(state);
-    let key = build_storage_cache_key(CacheKeyParts {
+    let cache_parts = CacheKeyParts {
         range: String::new(),
-        site_id: 0,
-        namespace: 0,
+        site_id: cache_site_id,
+        namespace: exyonq_module_api::CACHE_NAMESPACE_STATIC,
         backend_id: 0,
         runtime_generation: state.generation,
         policy_generation: policy.policy_generation,
@@ -4073,7 +4454,9 @@ async fn static_dispatch_maybe_cached(
         query: uri.query().unwrap_or("").to_string(),
         content_encoding: "identity".into(),
         vary: String::new(),
-    });
+    };
+    let cache_url_group = Some(exyonq_cache::url_group(&cache_parts));
+    let key = build_storage_cache_key(cache_parts);
 
     let req_headers = request_headers.to_vec();
     let method_owned = method.clone();
@@ -4087,6 +4470,9 @@ async fn static_dispatch_maybe_cached(
         state.generation,
         method,
         policy,
+        cache_site_id,
+        cache_route_tags,
+        cache_url_group,
         move || {
             let method = method_owned.clone();
             let path = path_owned.clone();
@@ -4168,11 +4554,12 @@ async fn proxy_dispatch_maybe_cached(
         .await;
     }
 
+    let (cache_site_id, cache_route_tags) = route_cache_scope(state, route_idx);
     let scheme = conn_scheme(state);
-    let key = build_storage_cache_key(CacheKeyParts {
+    let cache_parts = CacheKeyParts {
         range: String::new(),
-        site_id: 0,
-        namespace: 0,
+        site_id: cache_site_id,
+        namespace: exyonq_module_api::CACHE_NAMESPACE_PROXY,
         backend_id: 0,
         runtime_generation: state.generation,
         policy_generation: policy.policy_generation,
@@ -4184,7 +4571,9 @@ async fn proxy_dispatch_maybe_cached(
         query: uri.query().unwrap_or("").to_string(),
         content_encoding: "identity".into(),
         vary: String::new(),
-    });
+    };
+    let cache_url_group = Some(exyonq_cache::url_group(&cache_parts));
+    let key = build_storage_cache_key(cache_parts);
 
     let path_and_query = path_and_query.to_string();
     let xff = x_forwarded_for.cloned();
@@ -4235,6 +4624,9 @@ async fn proxy_dispatch_maybe_cached(
         state.generation,
         method,
         policy,
+        cache_site_id,
+        cache_route_tags,
+        cache_url_group,
         || async move {
             let (load, cookie) = load_get_for_cache_by_cluster(
                 cluster_id,
@@ -4805,6 +5197,7 @@ async fn proxy_route_target(
     cluster_id: u32,
     req: Request<Incoming>,
     x_forwarded_for: Option<&HeaderValue>,
+    transaction: &mut exyonq_waf_api::WafTransactionState,
 ) -> Response<BoxBody> {
     use exyonq_module_api::proxy_dispatch::{ProxyDispatchOutcome, ProxyMethod};
 
@@ -4826,6 +5219,7 @@ async fn proxy_route_target(
     let http_method = req.method().clone();
 
     // H4: WAF headers before websocket upgrade forward.
+    let waf_route = state.config.routes.get(route_idx).map(|r| r.name.as_str());
     if let Some(reject) = waf_header_gate(
         state,
         &http_method,
@@ -4836,6 +5230,8 @@ async fn proxy_route_target(
         client_ip,
         false,
         None,
+        waf_route,
+        transaction,
     ) {
         return reject;
     }
@@ -4953,6 +5349,7 @@ async fn proxy_route_target(
             &header_view,
             client_ip,
             body,
+            transaction,
         )
         .await
         {
@@ -5257,6 +5654,7 @@ async fn maybe_error_page(
     if !metadata.is_file() || metadata.len() > 1_048_576 {
         return response;
     }
+    let outcome_hint = crate::observability::outcome_hint(&response);
     let Ok(bytes) = tokio::fs::read(&path).await else {
         return response;
     };
@@ -5270,13 +5668,17 @@ async fn maybe_error_page(
     } else {
         body.len() as u64
     };
-    Response::builder()
+    let rebuilt = Response::builder()
         .status(response.status())
         .header("content-type", "text/html; charset=utf-8")
         .header("cache-control", "no-cache")
         .header("content-length", content_length.to_string())
         .body(Full::from(body).map_err(|never| match never {}).boxed())
-        .unwrap_or(response)
+        .unwrap_or(response);
+    match outcome_hint {
+        Some(hint) => crate::observability::attach_outcome_hint(rebuilt, hint),
+        None => rebuilt,
+    }
 }
 
 /// Cap055 / Cap067 wire-cheap 429 (Connection: close — fail closed).
@@ -5368,14 +5770,24 @@ fn waf_reject_response(reject: crate::waf::WafReject) -> Response<BoxBody> {
         crate::waf::WafRejectBody::Static(b) => bytes::Bytes::from_static(b),
         crate::waf::WafRejectBody::Owned(v) => bytes::Bytes::from(v),
     };
+    let close_without_response = reject.close_without_response;
     let mut response = builder
         .body(Full::from(bytes).map_err(|never| match never {}).boxed())
         .expect("valid waf reject response");
     response
         .extensions_mut()
         .insert(crate::waf_body::WafBodyChecked);
+    if close_without_response {
+        // The HTTP boundary consumes this marker before any bytes are written
+        // and closes/resets the connection or stream. It is never an HTTP 444.
+        response
+            .extensions_mut()
+            .insert(crate::waf::WafCloseConnection);
+        return response;
+    }
     response.extensions_mut().insert(WafRejectResponse);
-    response
+    let outcome = waf_outcome_from_status(response.status());
+    crate::observability::attach_outcome_hint(response, outcome)
 }
 
 struct ResponseHeadersView(Vec<(String, Vec<u8>)>);
@@ -5405,7 +5817,13 @@ async fn waf_response_gate(
     headers: &dyn exyonq_waf_api::HeaderView,
     client_ip: std::net::IpAddr,
     response: Response<BoxBody>,
+    transaction: &mut exyonq_waf_api::WafTransactionState,
 ) -> Response<BoxBody> {
+    // FIX-10: response-phase custom rules carry the same request view, so the
+    // verified identity is exposed here too.
+    let identity_view = crate::waf::identity_view(headers);
+    let headers: &dyn exyonq_waf_api::HeaderView = &identity_view;
+    let route_id: Option<String> = transaction.route_id().map(str::to_owned);
     let max = state.config.waf.max_inspection_body_bytes as usize;
     let small = response
         .headers()
@@ -5427,6 +5845,30 @@ async fn waf_response_gate(
             })
             .collect();
         let response_view = ResponseHeadersView(entries);
+        // FIX-04: the buffered body branch must still evaluate native
+        // `response_headers` rules before it decides on the body. CRS keeps its
+        // own phase replay inside `inspect_response_body`, so the extra pass is
+        // only taken when a native header-phase rule exists.
+        if state.waf.has_native_response_header_rules() {
+            match crate::waf::inspect_response_headers(
+                state.waf.as_ref(),
+                method.as_str(),
+                host,
+                path,
+                Some(query),
+                headers,
+                client_ip,
+                route_id.as_deref(),
+                status,
+                &response_view,
+                state.generation,
+                state.waf_enforce,
+                transaction,
+            ) {
+                crate::waf::WafHookResult::Continue => {}
+                crate::waf::WafHookResult::Reject(reject) => return waf_reject_response(reject),
+            }
+        }
         let limited = http_body_util::Limited::new(body, max.max(1));
         let collected = match limited.collect().await {
             Ok(collected) => collected.to_bytes(),
@@ -5445,12 +5887,13 @@ async fn waf_response_gate(
             Some(query),
             headers,
             client_ip,
-            None,
+            route_id.as_deref(),
             status,
             &response_view,
             &collected,
             state.generation,
             state.waf_enforce,
+            transaction,
         ) {
             crate::waf::WafHookResult::Continue => {}
             crate::waf::WafHookResult::Reject(reject) => return waf_reject_response(reject),
@@ -5462,6 +5905,9 @@ async fn waf_response_gate(
         rebuilt
             .extensions_mut()
             .insert(crate::waf_body::WafBodyChecked);
+        rebuilt
+            .extensions_mut()
+            .insert(crate::waf_body::WafResponseTransaction(transaction.clone()));
         return rebuilt;
     }
     let entries = response
@@ -5483,15 +5929,37 @@ async fn waf_response_gate(
         Some(query),
         headers,
         client_ip,
-        None,
+        route_id.as_deref(),
         response.status().as_u16(),
         &response_view,
         state.generation,
         state.waf_enforce,
+        transaction,
     ) {
-        crate::waf::WafHookResult::Continue => response,
+        crate::waf::WafHookResult::Continue => {
+            let mut response = response;
+            response
+                .extensions_mut()
+                .insert(crate::waf_body::WafResponseTransaction(transaction.clone()));
+            response
+        }
         crate::waf::WafHookResult::Reject(reject) => waf_reject_response(reject),
     }
+}
+
+/// Effective route name for WAF route-scoped native rules. Uses the same
+/// `RouteIndex` precedence as dispatch (listen_port, host, path kind, length,
+/// declaration order). Returns `None` when no route matches.
+fn waf_route_id<'a>(
+    state: &'a ServerState,
+    host: Option<&str>,
+    path: &str,
+    local_port: Option<u16>,
+) -> Option<&'a str> {
+    state
+        .route_index
+        .match_route_index_with_host_port(path, host, local_port)
+        .map(|(idx, _)| state.config.routes[idx].name.as_str())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5505,6 +5973,8 @@ fn waf_header_gate(
     client_ip: std::net::IpAddr,
     skip_abuse: bool,
     request_id: Option<&str>,
+    route_id: Option<&str>,
+    transaction: &mut exyonq_waf_api::WafTransactionState,
 ) -> Option<Response<BoxBody>> {
     if crate::waf::abuse_trace_enabled() {
         tracing::warn!(
@@ -5516,7 +5986,27 @@ fn waf_header_gate(
             "abuse judgement site"
         );
     }
-    let country = state.snapshot.geoip_country(client_ip).map(|c| c.iso_code);
+    // FIX-10: expose the connection's verified mTLS identity to TLS targets.
+    // The wrapper is server-derived; headers keep their ordinary meaning.
+    let identity_view = crate::waf::identity_view(headers);
+    let headers: &dyn exyonq_waf_api::HeaderView = &identity_view;
+    // FIX-05: GeoIP is resolved exactly once per request; response phases reuse
+    // this context instead of re-querying the database. `resolved` is true when
+    // GeoIP is configured even if the address has no record, so a missing record
+    // stays distinguishable from "no context was ever resolved".
+    if !transaction.geo_resolved() {
+        let geo = state.snapshot.geoip_country(client_ip);
+        transaction.set_geo(exyonq_waf_api::WafGeoContext {
+            resolved: state.snapshot.geoip.is_some(),
+            country: geo.as_ref().map(|country| country.iso_code.clone()),
+            continent: geo
+                .as_ref()
+                .and_then(|country| country.continent_code.clone()),
+        });
+    }
+    let country = transaction.country().map(str::to_owned);
+    transaction.set_route_id(route_id);
+    let route_id: Option<String> = transaction.route_id().map(str::to_owned);
     match crate::waf::inspect_request_headers_with_id(
         state.waf.as_ref(),
         method.as_str(),
@@ -5525,17 +6015,28 @@ fn waf_header_gate(
         query,
         headers,
         client_ip,
-        None,
+        route_id.as_deref(),
         state.generation,
         skip_abuse,
         state.waf_enforce,
         state.waf_abuse.as_deref(),
         request_id,
         country.as_deref(),
+        transaction,
     ) {
         crate::waf::WafHookResult::Continue => {
             if *method == Method::GET || *method == Method::HEAD {
-                match waf_body_gate(state, method, host, path, query, headers, client_ip, b"") {
+                match waf_body_gate(
+                    state,
+                    method,
+                    host,
+                    path,
+                    query,
+                    headers,
+                    client_ip,
+                    b"",
+                    transaction,
+                ) {
                     WafBodyGate::Reject(reject) => Some(reject),
                     WafBodyGate::Continue { .. } => None,
                 }
@@ -5568,7 +6069,11 @@ fn waf_body_gate(
     headers: &dyn exyonq_waf_api::HeaderView,
     client_ip: std::net::IpAddr,
     body: &[u8],
+    transaction: &mut exyonq_waf_api::WafTransactionState,
 ) -> WafBodyGate {
+    // FIX-10: request-body phases see the same verified identity as headers.
+    let identity_view = crate::waf::identity_view(headers);
+    let headers: &dyn exyonq_waf_api::HeaderView = &identity_view;
     // nginx rejects malformed percent escapes in XML bodies before CRS
     // (920240-t4, `%1G`). Form bodies are URL-decoded by the application and
     // must reach CRS (941110-t6 is a valid XSS block, 920240-t6 is benign).
@@ -5586,6 +6091,7 @@ fn waf_body_gate(
             "malformed percent-encoding in request body",
         ));
     }
+    let route_id: Option<String> = transaction.route_id().map(str::to_owned);
     let (hook, inspection_limited) = crate::waf::inspect_request_body(
         state.waf.as_ref(),
         method.as_str(),
@@ -5594,11 +6100,12 @@ fn waf_body_gate(
         query,
         headers,
         client_ip,
-        None,
+        route_id.as_deref(),
         body,
         state.generation,
         state.waf_enforce,
         state.waf_abuse.as_deref(),
+        transaction,
     );
     match hook {
         crate::waf::WafHookResult::Continue => WafBodyGate::Continue { inspection_limited },
@@ -5620,8 +6127,13 @@ async fn waf_body_gate_proxy(
     headers: &dyn exyonq_waf_api::HeaderView,
     client_ip: std::net::IpAddr,
     body: &exyonq_module_api::proxy_dispatch::ProxyRequestBody,
+    transaction: &mut exyonq_waf_api::WafTransactionState,
 ) -> WafBodyGate {
     use exyonq_module_api::proxy_dispatch::ProxyRequestBody;
+
+    // FIX-10: same verified identity for spooled proxy bodies.
+    let identity_view = crate::waf::identity_view(headers);
+    let headers: &dyn exyonq_waf_api::HeaderView = &identity_view;
 
     let ProxyRequestBody::Spool(spool) = body else {
         return waf_body_gate(
@@ -5633,6 +6145,7 @@ async fn waf_body_gate_proxy(
             headers,
             client_ip,
             body.prefix(),
+            transaction,
         );
     };
 
@@ -5651,6 +6164,7 @@ async fn waf_body_gate_proxy(
         ));
     }
 
+    let proxy_route_id: Option<String> = transaction.route_id().map(str::to_owned);
     let mut inspector = crate::waf::RequestBodyInspector::new(
         state.waf.as_ref(),
         method.as_str(),
@@ -5659,10 +6173,11 @@ async fn waf_body_gate_proxy(
         query,
         headers,
         client_ip,
-        None,
+        proxy_route_id.as_deref(),
         state.generation,
         state.waf_enforce,
         state.waf_abuse.as_deref(),
+        transaction,
     );
     let mut file = match tokio::fs::OpenOptions::new()
         .read(true)
@@ -5980,6 +6495,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -6034,6 +6550,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -6086,6 +6603,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -6153,6 +6671,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -6248,6 +6767,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -6308,6 +6828,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -6377,6 +6898,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -6443,6 +6965,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -6587,6 +7110,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -6645,6 +7169,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -6686,6 +7211,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -6743,6 +7269,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -6844,6 +7371,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -6950,6 +7478,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -7083,6 +7612,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -7137,6 +7667,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -7190,6 +7721,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -7249,6 +7781,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -7350,6 +7883,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -7402,6 +7936,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),
                 server_name: ServerNames::None,
@@ -7640,6 +8175,7 @@ mod tests {
             config_version: 1,
             includes: Vec::new(),
             tuning: Default::default(),
+            control_api: Default::default(),
             streams: Vec::new(),
             servers: vec![ServerConfig {
                 listen: "127.0.0.1:8080".into(),

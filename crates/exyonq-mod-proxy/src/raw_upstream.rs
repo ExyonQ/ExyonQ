@@ -957,6 +957,9 @@ mod tests {
             cluster_id: 0,
             upstream_name: "s1-falsify".into(),
             target: format!("http://127.0.0.1:{port}"),
+            retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+                std::time::Duration::ZERO,
+            ),
             timeout: Duration::from_secs(30),
             host: Some("127.0.0.1".into()),
             max_connect_retries: 1,

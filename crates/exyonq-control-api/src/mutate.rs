@@ -14,8 +14,7 @@
  * limitations under the License.
  */
 use crate::error::CtrlError;
-use crate::types::{VhostCreate, VhostUpstream};
-use std::path::{Path, PathBuf};
+use crate::types::{VhostCreate, VhostPatch, VhostUpstream};
 use toml::value::{Array, Table};
 use toml::Value;
 
@@ -31,36 +30,194 @@ pub struct MutationSummary {
 }
 
 #[derive(Debug, Clone)]
-pub struct StagedMutation {
-    pub backup_path: PathBuf,
-    pub summary: MutationSummary,
+pub struct PreparedMutation {
+    /// Serialized next effective config; it is not on disk until the caller's
+    /// transactional state store writes it.
+    pub config: String,
+    /// Present for vhost mutations; `None` for a whole-config apply/rollback.
+    pub summary: Option<MutationSummary>,
 }
 
-pub fn stage_create(config_path: &Path, input: &VhostCreate) -> Result<StagedMutation, CtrlError> {
-    let original = std::fs::read_to_string(config_path)?;
-    let mut value: Value = toml::from_str(&original)?;
+/// Validate and prepare a complete candidate configuration. The full document
+/// is parsed and validated by the same IR path used by `exyonq validate`; the
+/// runtime reload is the second gate.
+pub fn prepare_config(candidate: &str) -> Result<PreparedMutation, CtrlError> {
+    if candidate.trim().is_empty() {
+        return Err(CtrlError::BadRequest(
+            "candidate configuration is empty".to_owned(),
+        ));
+    }
+    candidate
+        .parse::<exyonq_config_ir::AppConfig>()
+        .map_err(|err| {
+            CtrlError::BadRequest(format!("candidate configuration is invalid: {err}"))
+        })?;
+    Ok(PreparedMutation {
+        config: candidate.to_owned(),
+        summary: None,
+    })
+}
+
+/// Point one `[[server]]` TLS block at new certificate/key material. The
+/// paths are validated as absolute by the caller; the transaction validates
+/// and reloads the whole candidate before committing.
+pub fn prepare_certificate_activation(
+    current_config: &str,
+    server_index: usize,
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> Result<PreparedMutation, CtrlError> {
+    let mut value: Value = toml::from_str(current_config)?;
+    let servers = value
+        .get_mut("server")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| {
+            CtrlError::BadRequest("managed config has no [[server]] blocks".to_owned())
+        })?;
+    let server = servers
+        .get_mut(server_index)
+        .and_then(Value::as_table_mut)
+        .ok_or(CtrlError::NotFound)?;
+    let tls = server
+        .get_mut("tls")
+        .and_then(Value::as_table_mut)
+        .ok_or_else(|| CtrlError::BadRequest("selected server has no [tls] block".to_owned()))?;
+    tls.insert(
+        "cert".to_owned(),
+        Value::String(cert_path.to_string_lossy().into_owned()),
+    );
+    tls.insert(
+        "key".to_owned(),
+        Value::String(key_path.to_string_lossy().into_owned()),
+    );
+    Ok(PreparedMutation {
+        config: toml::to_string_pretty(&value)?,
+        summary: None,
+    })
+}
+
+pub fn prepare_create(
+    current_config: &str,
+    input: &VhostCreate,
+) -> Result<PreparedMutation, CtrlError> {
+    let mut value: Value = toml::from_str(current_config)?;
     let summary = create_vhost_in_value(&mut value, input)?;
-    write_staged(config_path, &original, &value)?;
-    Ok(StagedMutation {
-        backup_path: backup_path(config_path),
-        summary,
+    Ok(PreparedMutation {
+        config: toml::to_string_pretty(&value)?,
+        summary: Some(summary),
     })
 }
 
-pub fn stage_delete(config_path: &Path, domain: &str) -> Result<StagedMutation, CtrlError> {
-    let original = std::fs::read_to_string(config_path)?;
-    let mut value: Value = toml::from_str(&original)?;
+pub fn prepare_update(
+    current_config: &str,
+    domain: &str,
+    patch: &VhostPatch,
+) -> Result<PreparedMutation, CtrlError> {
+    let mut value: Value = toml::from_str(current_config)?;
+    let summary = update_vhost_in_value(&mut value, domain, patch)?;
+    Ok(PreparedMutation {
+        config: toml::to_string_pretty(&value)?,
+        summary: Some(summary),
+    })
+}
+
+pub fn update_vhost_in_value(
+    value: &mut Value,
+    domain: &str,
+    patch: &VhostPatch,
+) -> Result<MutationSummary, CtrlError> {
+    if patch.path.is_none() && patch.root.is_none() && patch.upstream.is_none() {
+        return Err(CtrlError::BadRequest("empty vhost patch".to_owned()));
+    }
+    if patch.root.is_some() && patch.upstream.is_some() {
+        return Err(CtrlError::BadRequest(
+            "a patch may set root or upstream, not both".to_owned(),
+        ));
+    }
+    let route_name = route_name(domain);
+    let primary = primary_listen(value)?.to_owned();
+    if let Some(upstream) = &patch.upstream {
+        let upstream_name = upstream_name(domain);
+        set_upstream(value, &upstream_name, upstream)?;
+    }
+    let routes = value
+        .get_mut("route")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| CtrlError::BadRequest("managed vhost route is missing".to_owned()))?;
+    let route = routes
+        .iter_mut()
+        .filter_map(Value::as_table_mut)
+        .find(|table| table.get("name").and_then(Value::as_str) == Some(route_name.as_str()))
+        .ok_or(CtrlError::NotFound)?;
+    if let Some(path) = &patch.path {
+        if !normalized_path(path).starts_with('/') {
+            return Err(CtrlError::BadRequest(
+                "vhost path must start with '/'".to_owned(),
+            ));
+        }
+        let matcher = route
+            .entry("match")
+            .or_insert_with(|| Value::Table(Table::new()));
+        let matcher = matcher
+            .as_table_mut()
+            .ok_or_else(|| CtrlError::BadRequest("invalid route matcher".to_owned()))?;
+        matcher.insert("path".to_owned(), Value::String(normalized_path(path)));
+    }
+    if let Some(root) = &patch.root {
+        route.insert("root".to_owned(), Value::String(root.clone()));
+        route.remove("upstream");
+    }
+    if patch.upstream.is_some() {
+        let upstream_name = upstream_name(domain);
+        route.insert("upstream".to_owned(), Value::String(upstream_name));
+        route.remove("root");
+    }
+    Ok(MutationSummary {
+        domain: domain.to_owned(),
+        listen: primary,
+        path: route
+            .get("match")
+            .and_then(|m| m.get("path"))
+            .and_then(Value::as_str)
+            .unwrap_or("/")
+            .to_owned(),
+        root: route
+            .get("root")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        upstream: patch.upstream.clone(),
+    })
+}
+
+fn set_upstream(value: &mut Value, name: &str, upstream: &VhostUpstream) -> Result<(), CtrlError> {
+    let upstreams = value.get_mut("upstream").and_then(Value::as_array_mut);
+    let Some(upstreams) = upstreams else {
+        return Err(CtrlError::BadRequest(
+            "managed upstream list is missing".to_owned(),
+        ));
+    };
+    if let Some(table) = upstreams
+        .iter_mut()
+        .filter_map(Value::as_table_mut)
+        .find(|table| table.get("name").and_then(Value::as_str) == Some(name))
+    {
+        table.insert("target".to_owned(), Value::String(upstream.target.clone()));
+        table.insert(
+            "timeout_ms".to_owned(),
+            Value::Integer(upstream.timeout_ms as i64),
+        );
+        return Ok(());
+    }
+    Err(CtrlError::NotFound)
+}
+
+pub fn prepare_delete(current_config: &str, domain: &str) -> Result<PreparedMutation, CtrlError> {
+    let mut value: Value = toml::from_str(current_config)?;
     let summary = delete_vhost_in_value(&mut value, domain)?;
-    write_staged(config_path, &original, &value)?;
-    Ok(StagedMutation {
-        backup_path: backup_path(config_path),
-        summary,
+    Ok(PreparedMutation {
+        config: toml::to_string_pretty(&value)?,
+        summary: Some(summary),
     })
-}
-
-pub fn restore_backup(config_path: &Path, backup_path: &Path) -> Result<(), CtrlError> {
-    std::fs::copy(backup_path, config_path)?;
-    Ok(())
 }
 
 pub fn create_vhost_in_value(
@@ -386,23 +543,6 @@ fn hex_name(domain: &str) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
-}
-
-fn write_staged(config_path: &Path, original: &str, value: &Value) -> Result<(), CtrlError> {
-    let backup = backup_path(config_path);
-    let tmp = tmp_path(config_path);
-    std::fs::write(&backup, original)?;
-    std::fs::write(&tmp, toml::to_string_pretty(value)?)?;
-    std::fs::rename(tmp, config_path)?;
-    Ok(())
-}
-
-fn backup_path(config_path: &Path) -> PathBuf {
-    config_path.with_extension("bak")
-}
-
-fn tmp_path(config_path: &Path) -> PathBuf {
-    config_path.with_extension("tmp")
 }
 
 #[cfg(test)]

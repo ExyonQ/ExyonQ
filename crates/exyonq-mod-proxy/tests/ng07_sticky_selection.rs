@@ -100,6 +100,9 @@ fn slot(
         sticky_header: sticky_header.map(str::to_string),
         dns_refresh_ms: 0,
         location_rewrites: Vec::new(),
+        retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+            std::time::Duration::ZERO,
+        ),
     }
 }
 

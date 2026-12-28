@@ -223,6 +223,7 @@ impl ServerState {
         };
         let name = route.name.as_str();
         self.config.modules.sub_filter.routes.contains_key(name)
+            || self.config.modules.ssi.routes.contains_key(name)
             || self.config.modules.mirror.routes.contains_key(name)
             || self.config.modules.slice.routes.contains_key(name)
     }
@@ -278,6 +279,7 @@ impl ServerState {
                     || modules.ratelimit.client.enabled
                     || modules.ratelimit.routes.contains_key(name)
                     || modules.sub_filter.routes.contains_key(name)
+                    || modules.ssi.routes.contains_key(name)
                     || modules.mirror.routes.contains_key(name)
                     || modules.slice.routes.contains_key(name)
             })

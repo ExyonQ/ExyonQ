@@ -131,6 +131,10 @@ pub(crate) struct CompiledDetectors {
     pub sql: Option<(DetectorToggle, Vec<PatternRule>)>,
     pub xss: Option<(DetectorToggle, Vec<PatternRule>)>,
     pub path: Option<(DetectorToggle, Vec<PatternRule>)>,
+    /// Narrower path signatures for the `body` field: traversal and critical
+    /// system paths remain; low-signal tokens (`.htaccess`, `.env`, `id_rsa`)
+    /// would otherwise fire on authored article titles and analytics payloads.
+    pub path_body: Vec<PatternRule>,
     pub cmd: Option<(DetectorToggle, Vec<PatternRule>)>,
     pub header_anomaly: Option<DetectorToggle>,
     pub bot: Option<(DetectorToggle, Vec<PatternRule>, Vec<&'static str>)>,
@@ -196,6 +200,11 @@ pub(crate) fn compile_detectors(
             Some((input.path_traversal, compile_patterns(PATH_PATTERNS)?))
         } else {
             None
+        },
+        path_body: if input.path_traversal.enabled {
+            compile_patterns(BODY_PATH_PATTERNS)?
+        } else {
+            Vec::new()
         },
         cmd: if input.command_injection.enabled {
             Some((input.command_injection, compile_patterns(CMD_PATTERNS)?))
@@ -408,7 +417,12 @@ impl CompiledDetectors {
                 }
             }
             if let Some((toggle, rules)) = &self.path {
-                if let Some(id) = first_match(rules, hay).or_else(|| first_match(rules, raw)) {
+                let matched = if field == "body" {
+                    first_match(&self.path_body, hay).or_else(|| first_match(&self.path_body, raw))
+                } else {
+                    first_match(rules, hay).or_else(|| first_match(rules, raw))
+                };
+                if let Some(id) = matched {
                     push_hit(
                         hits,
                         exclusions,
@@ -459,7 +473,7 @@ fn push_hit(
     v: WafViolation,
     action: WafAction,
 ) {
-    if exclusions.iter().any(|ex| ex.matches(req, &v.rule_id)) {
+    if exclusions.iter().any(|ex| ex.matches(req, &v)) {
         return;
     }
     // Dedup same rule_id in one evaluate call.
@@ -477,6 +491,7 @@ fn violation(
     transforms: &[WafTransform],
 ) -> WafViolation {
     WafViolation {
+        response_override: None,
         rule_id: WafRuleId::new(id),
         phase,
         message: message.into(),
@@ -682,10 +697,27 @@ const PATH_PATTERNS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Body-field subset of `PATH_PATTERNS`.
+///
+/// A WordPress/Rybbit article title or analytics `page_title` can legitimately
+/// contain `.htaccess` or `.env`; that is not a request for the file. Only
+/// traversal and critical system paths remain high-signal in a body; path,
+/// query and header inspection keep the full sensitive-path signature.
+const BODY_PATH_PATTERNS: &[(&str, &str)] = &[
+    ("EXY-PATH-1001", r"(?i)(\.\./|\.\.\\|%2e%2e%2f|%2e%2e/)"),
+    (
+        "EXY-PATH-1002",
+        r"(?i)(/etc/passwd|/proc/self/(?:environ|cmdline|fd))",
+    ),
+];
+
 const CMD_PATTERNS: &[(&str, &str)] = &[
     (
         "EXY-CMD-1001",
-        r"(?i)(;\s*(ls|cat|id|wget|curl)\b|\|\s*(ls|cat|id)\b|`[^`]+`|\$\([^)]+\))",
+        // Backticks are only a command-injection signal when they enclose a
+        // command-shaped word; bare Markdown/code backticks in WordPress
+        // editor bodies are legitimate text. `$(...)` remains a strong signal.
+        r"(?i)(;\s*(ls|cat|id|wget|curl)\b|\|\s*(ls|cat|id)\b|`[^`]{0,80}\b(?:ls|cat|id|whoami|uname|wget|curl|bash|sh|nc|python|perl|php)\b[^`]{0,80}`|\$\([^)]+\))",
     ),
     ("EXY-CMD-1002", r"(?i)(/bin/(?:ba)?sh|cmd\.exe|powershell)"),
     // Java expression-language / OGNL / Struts2 / WebWork remote-execution
@@ -735,3 +767,58 @@ const GOOD_BOT_IDS: &[&str] = &[
     "facebookexternalhit",
     "twitterbot",
 ];
+
+#[cfg(test)]
+mod pattern_regression_tests {
+    use super::{BODY_PATH_PATTERNS, CMD_PATTERNS, PATH_PATTERNS, SQL_PATTERNS, XSS_PATTERNS};
+    use regex::Regex;
+
+    fn matches(table: &[(&'static str, &'static str)], value: &str) -> bool {
+        table.iter().any(|(_, pattern)| {
+            Regex::new(pattern)
+                .expect("pattern compiles")
+                .is_match(value)
+        })
+    }
+
+    #[test]
+    fn markdown_backticks_are_not_command_injection() {
+        assert!(!matches(
+            CMD_PATTERNS,
+            "Use `code` and `another example` in the post body"
+        ));
+        assert!(!matches(CMD_PATTERNS, "The editor accepts `a; b` text"));
+        assert!(matches(CMD_PATTERNS, "`cat /etc/passwd`"));
+        assert!(matches(CMD_PATTERNS, "`id`"));
+        assert!(matches(CMD_PATTERNS, "; cat /etc/passwd"));
+    }
+
+    #[test]
+    fn body_path_rules_do_not_flag_htaccess_or_dotenv_text() {
+        for text in [
+            "The .htaccess line that removed every ACL — ExyonQ",
+            "Migration notes for .env files",
+            "id_rsa rotation checklist",
+        ] {
+            assert!(
+                matches(PATH_PATTERNS, text),
+                "request paths keep the full rule: {text}"
+            );
+            assert!(
+                !matches(BODY_PATH_PATTERNS, text),
+                "benign body text must not trigger a path rule: {text}"
+            );
+        }
+        assert!(matches(BODY_PATH_PATTERNS, "please read /etc/passwd"));
+        assert!(matches(BODY_PATH_PATTERNS, "GET ../../etc/shadow"));
+        assert!(matches(BODY_PATH_PATTERNS, "/proc/self/environ"));
+    }
+
+    #[test]
+    fn example_html_in_content_is_still_xss_for_the_waf() {
+        // This remains a true positive. Operators that must accept authored
+        // HTML use a body-only, phase-scoped exclusion, not a route-wide one.
+        assert!(matches(XSS_PATTERNS, "example: <script>alert(1)</script>"));
+        assert!(matches(SQL_PATTERNS, "example: ' OR '1'='1"));
+    }
+}

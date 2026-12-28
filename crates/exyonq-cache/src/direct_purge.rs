@@ -136,7 +136,7 @@ impl CachePurgePort for DirectL1PurgePort {
                 // (`invalid_key`) — same as before.
                 let stats = self.cache.invalidate_url_group(crate::url_group(&parts));
                 if stats.purged_entries == 0 {
-                    return CachePurgeOutcome::fail("purge.url", site_id, gen, "not_found");
+                    return CachePurgeOutcome::not_found("purge.url", site_id, gen);
                 }
                 CachePurgeOutcome::success(
                     "purge.url",

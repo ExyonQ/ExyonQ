@@ -71,7 +71,11 @@ target = "http://127.0.0.1:9000"
   when it matches any allowed IP/CIDR **or** its resolved country is listed.
 - The 64-entry `MAX_ACCESS_NETWORKS` ceiling applies to IP/CIDR entries only; a
   country list is at most a few hundred ISO codes and is not a CIDR expansion.
-  `MAX_ACCESS_RULES` (128) still caps ordered rules.
+  `MAX_ACCESS_RULES` (128) still caps ordered rules. The exported JSON Schema
+  (draft 2020-12) mirrors the CIDR-only count with `contains` + `minContains:
+  0` + `maxContains`, so a 65th IP/CIDR entry fails schema and IR validation
+  alike while `country:XX` entries stay exempt (`config/schema` tests validate
+  the same documents against both surfaces, FIX-08).
 - IP exceptions therefore take precedence naturally: an address listed in
   `allow` passes even when its country would be denied only if it does not
   match the `deny` list first — list the exception in a `rules` policy when

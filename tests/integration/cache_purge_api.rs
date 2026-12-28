@@ -287,15 +287,23 @@ async fn control_api_url_purge_evicts_the_entry_for_every_spelling() {
     );
 
     // Control: purging a URL that was never cached answers an explicit
-    // `not_found` no-op (a well-formed response), never an internal error.
+    // idempotent no-op (`ok:true, not_found:true`), never an internal error.
     let response = purge(
         &socket,
         format!("purge url {site_id} http 127.0.0.1 /never%20cached.txt {PURGE_TOKEN}"),
     )
     .await;
     assert_eq!(
-        response["error"], "not_found",
-        "an uncached URL must be reported as a no-op miss: {response}"
+        response["ok"], true,
+        "an uncached URL must be a successful no-op: {response}"
+    );
+    assert_eq!(
+        response["not_found"], true,
+        "an uncached URL must be reported as not_found: {response}"
+    );
+    assert!(
+        response["error"].is_null(),
+        "no error on an idempotent miss: {response}"
     );
     assert_eq!(
         response["purged_entries"].as_u64().unwrap_or(1),

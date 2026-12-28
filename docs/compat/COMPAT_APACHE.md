@@ -21,7 +21,7 @@ declared scope, not because it was silently dropped).
 `exact` is 0 because the Apache report counts *notes* rather than exact entries:
 3 `migrated` notes and 1 `approximated` over 17 directive instances in the
 fixture. `scripts/gates/compat-matrices-gate.sh` re-measures it on every run
-(the gate is not wired into `cargo xtask ci` yet — run it by hand) and fails if
+(the gate is wired into `cargo xtask ci` and the CI contract-gates step) and fails if
 the block above drifts or drops a metric.
 
 | Directive | Instances | Status | Note |

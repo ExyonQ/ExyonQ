@@ -13,19 +13,16 @@ path = "src/main.rs"
 # Default: system allocator + s2n H3 provider (P13D Phase 6R).
 # jemalloc is an opt-in Rust #[global_allocator]; glibc remains libc.
 # Quinn legacy: --features http3-provider-quinn-legacy --no-default-features (rollback).
-default = ["http3-provider-s2n"]
+default = ["http3-provider-s2n", "tls-openssl"]
 allocator-jemalloc = ["dep:tikv-jemallocator"]
 http3-provider-quinn-legacy = [
   "exyonq-core/http3-provider-quinn-legacy",
   "exyonq-mod-http3/http3-provider-quinn-legacy",
 ]
+tls-openssl = ["exyonq-core/tls-openssl"]
 http3-provider-s2n = [
   "exyonq-core/http3-provider-s2n",
   "exyonq-mod-http3/http3-provider-s2n",
-]
-http3-provider-quiche = [
-  "exyonq-core/http3-provider-quiche",
-  "exyonq-mod-http3/http3-provider-quiche",
 ]
 # P8O3 diagnostic-only. Default off. Not for release or competitive ranking.
 p8-app-attribution = ["exyonq-core/p8-app-attribution"]

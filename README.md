@@ -9,12 +9,12 @@ This repository is the public product source tree (compile / maintain). Internal
 Public releases are published on [GitHub Releases](https://github.com/ExyonQ/ExyonQ/releases/latest) and in GHCR as versioned images (`ghcr.io/exyonq/exyonq`, `ghcr.io/exyonq/exyonq-wordpress`); Docker Hub mirrors use the same version tags. No `:latest` tag is published. A local worktree may diverge; do not treat its HEAD as a published tag.
 
 <!-- BEGIN RELEASE_STATUS (generated from RELEASE_STATUS; do not edit) -->
-VERSION = 0.9.3
-PUBLICATION_STATUS = PUBLISHED
-PREVIOUS_PUBLIC_VERSION = 0.9.2
+VERSION = 0.9.4
+PUBLICATION_STATUS = NOT_PUBLISHED
+PREVIOUS_PUBLIC_VERSION = 0.9.3
 PUBLIC_RELEASE = v0.9.3
-RELEASE_NOTE = docs/release/v0.9.3.md
-AUDIT_NOTE = docs/security/audit-v0.9.3.md
+RELEASE_NOTE = docs/release/v0.9.4.md
+AUDIT_NOTE = docs/security/audit-v0.9.4.md
 <!-- END RELEASE_STATUS -->
 
 The block above is generated from [`RELEASE_STATUS`](RELEASE_STATUS); the

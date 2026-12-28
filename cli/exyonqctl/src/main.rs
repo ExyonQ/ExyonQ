@@ -14,6 +14,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+mod admin;
+
 use clap::{Parser, Subcommand, ValueEnum};
 use exyonq_compat_nginx::{
     redact_product_report, MigrateOptions, MigrateProfile, OutputFormat, ProductImportReport,
@@ -116,6 +118,11 @@ enum Command {
         #[arg(short, long, global = true)]
         socket: Option<PathBuf>,
     },
+    /// NG-23: verify a signed WASM plugin artifact offline.
+    Plugin {
+        #[command(subcommand)]
+        command: PluginCommand,
+    },
     /// FPC observability (Q-04 / ADR-057): stats + explain.
     Cache {
         #[command(subcommand)]
@@ -131,6 +138,8 @@ enum Command {
         #[command(subcommand)]
         command: ConfigCommand,
     },
+    /// Admin API v1/v2 commands (ADM-07) over Unix socket or loopback TCP.
+    Admin(admin::AdminArgs),
 }
 
 #[derive(Subcommand)]
@@ -514,6 +523,21 @@ enum ProfileCommand {
     },
 }
 
+#[derive(Subcommand)]
+enum PluginCommand {
+    /// Verify artifact manifest, wasm digest, ABI and Ed25519 signature.
+    Verify {
+        /// Artifact directory containing plugin.toml.
+        dir: PathBuf,
+        /// Trust store TOML with `[[key]]` entries and optional `revoked`.
+        #[arg(long)]
+        trust: PathBuf,
+        /// Machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum, Default)]
 enum ControlOutFormat {
     #[default]
@@ -612,15 +636,63 @@ fn main() -> ExitCode {
             socket,
             token,
         }) => run_purge(command, socket, token),
+        Some(Command::Plugin { command }) => run_plugin(command),
         Some(Command::Server { command, socket }) => run_server(command, socket),
         Some(Command::Cache { command }) => run_cache(command),
         Some(Command::Fastcgi { command }) => run_fastcgi(command),
         Some(Command::Config { command }) => run_config(command),
+        Some(Command::Admin(args)) => admin::run_admin(args),
         None => {
             eprintln!(
                 "exyonqctl: use reload, status, drain, shutdown, purge, cache, or config (see --help)"
             );
             ExitCode::from(2)
+        }
+    }
+}
+
+fn run_plugin(command: PluginCommand) -> ExitCode {
+    match command {
+        PluginCommand::Verify { dir, trust, json } => {
+            let trust_store = match exyonq_wasm_host::PluginTrust::load(&trust) {
+                Ok(trust_store) => trust_store,
+                Err(error) => {
+                    eprintln!("PLUGIN_VERIFY=FAIL reason=trust_store error={error}");
+                    return ExitCode::from(2);
+                }
+            };
+            match exyonq_wasm_host::verify_artifact(&dir, &trust_store) {
+                Ok(artifact) => {
+                    let info = artifact.info;
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "result": "verified",
+                                "name": info.name,
+                                "abi": info.abi,
+                                "sha256": info.sha256,
+                                "key_id": info.key_id,
+                                "wasm": info.wasm_path.display().to_string(),
+                            })
+                        );
+                    } else {
+                        println!(
+                            "PLUGIN_VERIFY=OK name={} abi={} sha256={} key_id={} wasm={}",
+                            info.name,
+                            info.abi,
+                            info.sha256,
+                            info.key_id,
+                            info.wasm_path.display()
+                        );
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("PLUGIN_VERIFY=FAIL error={error}");
+                    ExitCode::from(2)
+                }
+            }
         }
     }
 }

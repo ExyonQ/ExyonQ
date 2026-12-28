@@ -85,6 +85,70 @@ pub struct Http3ProviderConfig {
     pub max_concurrent_streams: u64,
     pub initial_stream_window: u64,
     pub initial_connection_window: u64,
+    /// #132: effective TLS key-exchange policy for this QUIC listener.
+    pub tls_policy: Http3TlsPolicy,
+    /// #132: ordered canonical group list. Empty = the backend policy defaults.
+    /// Providers that cannot impose an explicit list must reject the config.
+    pub tls_groups: Vec<String>,
+}
+
+/// #132: PQ key-exchange policy handed to a QUIC provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Http3TlsPolicy {
+    /// No `tls.pqc`/`tls.groups`: keep the provider's previous defaults.
+    Default,
+    /// Classic groups only; hybrid/PQ must not be negotiated.
+    Off,
+    /// Hybrid preferred, classic fallback allowed.
+    Prefer,
+    /// Hybrid/PQ only: a classic-only client must fail the handshake.
+    Require,
+}
+
+impl Http3TlsPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Off => "off",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+        }
+    }
+}
+
+/// #132: neutral per-listener QUIC TLS handshake counters. Fixed group labels
+/// keep cardinality bounded; `unknown` means the provider did not report a
+/// group (failure, resumption without a fresh key exchange, or no API).
+pub const TLS_METRIC_GROUPS: [&str; 8] = [
+    "X25519MLKEM768",
+    "SecP256r1MLKEM768",
+    "SecP384r1MLKEM1024",
+    "X25519",
+    "secp256r1",
+    "secp384r1",
+    "other",
+    "unknown",
+];
+
+/// Index into [`TLS_METRIC_GROUPS`] for a provider-reported group name.
+pub fn tls_metric_group_index(name: &str) -> usize {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "" => 7,
+        "x25519mlkem768" | "x25519_mlkem768" => 0,
+        "secp256r1mlkem768" | "secp256r1_mlkem768" => 1,
+        "secp384r1mlkem1024" | "secp384r1_mlkem1024" => 2,
+        "x25519" => 3,
+        "secp256r1" | "prime256v1" | "p-256" | "p256" => 4,
+        "secp384r1" | "p-384" | "p384" => 5,
+        _ => 6,
+    }
+}
+
+/// Snapshot of the process-lifetime QUIC TLS handshake counters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Http3TlsMetrics {
+    pub handshakes_by_group: [u64; 8],
+    pub failures: u64,
 }
 
 impl Http3ProviderConfig {
@@ -109,6 +173,56 @@ impl Http3ProviderConfig {
             return Err(Http3ProviderError::InvalidIdleTimeout);
         }
         Ok(())
+    }
+}
+
+/// #132: process-lifetime QUIC TLS handshake counters shared by the providers.
+/// Only the provider that actually terminates TLS records here; a missing
+/// report stays `unknown` and is never turned into a guessed group.
+pub mod tls_metrics {
+    use super::{tls_metric_group_index, Http3TlsMetrics};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static HANDSHAKES_BY_GROUP: [AtomicU64; 8] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+    static FAILURES: AtomicU64 = AtomicU64::new(0);
+
+    /// Record one completed QUIC TLS handshake with the group reported by the
+    /// provider (`None` when the provider has no group API for that handshake).
+    pub fn record_handshake(group: Option<&str>) {
+        HANDSHAKES_BY_GROUP[tls_metric_group_index(group.unwrap_or(""))]
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Record one QUIC TLS handshake failure.
+    pub fn record_failure() {
+        FAILURES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn snapshot() -> Http3TlsMetrics {
+        Http3TlsMetrics {
+            handshakes_by_group: std::array::from_fn(|i| {
+                HANDSHAKES_BY_GROUP[i].load(Ordering::Relaxed)
+            }),
+            failures: FAILURES.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Test-only reset so metric assertions do not depend on test ordering.
+    #[doc(hidden)]
+    pub fn reset_for_tests() {
+        for c in &HANDSHAKES_BY_GROUP {
+            c.store(0, Ordering::Relaxed);
+        }
+        FAILURES.store(0, Ordering::Relaxed);
     }
 }
 
@@ -165,6 +279,8 @@ impl From<Http3ProviderListen> for Http3ProviderConfig {
             max_concurrent_streams: 256,
             initial_stream_window: 1_000_000,
             initial_connection_window: 10_000_000,
+            tls_policy: Http3TlsPolicy::Default,
+            tls_groups: Vec::new(),
         }
     }
 }
@@ -204,6 +320,8 @@ mod tests {
             max_concurrent_streams: 1,
             initial_stream_window: 1,
             initial_connection_window: 1,
+            tls_policy: Http3TlsPolicy::Default,
+            tls_groups: Vec::new(),
         };
         assert!(cfg.validate().is_err());
         cfg.max_ack_delay_ms = 1;
@@ -223,6 +341,8 @@ mod tests {
             max_concurrent_streams: 1,
             initial_stream_window: 1,
             initial_connection_window: 1,
+            tls_policy: Http3TlsPolicy::Default,
+            tls_groups: Vec::new(),
         };
         assert_eq!(cfg.validate(), Err(Http3ProviderError::NoCertificates));
         cfg.certificates.push(Http3Certificate {

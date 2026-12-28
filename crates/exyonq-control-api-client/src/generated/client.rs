@@ -852,3 +852,38 @@ impl HttpClient {
         }
     }
 }
+
+impl HttpClient {
+    /// ADM-07: transport for the Admin API v2 paths that do not have a
+    /// generated operation yet. Returns the exact status, headers and bytes so
+    /// callers can inspect RFC 9457-style errors instead of losing them.
+    pub async fn admin_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Vec<u8>>,
+        if_match: Option<&str>,
+    ) -> Result<(u16, reqwest::header::HeaderMap, Vec<u8>), HttpError> {
+        let request_url = format!("{}{}", self.base_url, path);
+        let method = reqwest::Method::from_bytes(method.as_bytes())
+            .map_err(|e| HttpError::Other(e.to_string()))?;
+        let mut req = self.http_client.request(method, request_url);
+        for (name, value) in &self.custom_headers {
+            req = req.header(name, value);
+        }
+        if let Some(api_key) = &self.api_key {
+            req = req.bearer_auth(api_key);
+        }
+        if let Some(body) = body {
+            req = req.header("content-type", "application/json").body(body);
+        }
+        if let Some(value) = if_match {
+            req = req.header("If-Match", value);
+        }
+        let response = req.send().await?;
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let body = __read_bounded_response_body(response, self.max_response_body_bytes).await?;
+        Ok((status, headers, body))
+    }
+}

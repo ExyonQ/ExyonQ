@@ -33,6 +33,7 @@ paths above. Product source and docs in this repository are the only authorities
 | [architecture.md](./architecture.md) | Dependency boundary, request order, decision precedence |
 | [configuration.md](./configuration.md) | TOML schema, defaults, validation, reload/fingerprint |
 | [rules.md](./rules.md) | Built-in detectors, rule IDs, custom rules, exclusions |
+| [crs-subset-profile.md](./crs-subset-profile.md) | Declared 0.9.4 OWASP CRS subset (PL1, pinned corpus/oracle, evidence, non-claims) |
 | [challenge.md](./challenge.md) | Real HMAC-PoW challenge protocol |
 | [operations.md](./operations.md) | Env overrides, body limits, bypasses, limitations |
 | [INTEGRATION.md](./INTEGRATION.md) | Local verify checklist (not Cap015 proof) |

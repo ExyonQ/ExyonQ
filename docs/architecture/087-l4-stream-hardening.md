@@ -35,8 +35,11 @@ port = 3307
 - `[stream.access]` reuses the exact route ACL implementation
   (`CompiledAccessPolicy`), so the decision logic and the `country:XX` rules are
   the same code as HTTP. Country rules require `[geoip] enabled = true` and a
-  database; validation fails closed otherwise. `methods` is rejected: an L4
-  listener has no HTTP method.
+  database; validation fails closed otherwise. The compiled `RuntimePlan` (the
+  same MMDB snapshot HTTP uses) is passed to `start_streams_with_country` at
+  startup — FIX-01/BUG-01 fixed the previous `None`, which made every
+  country-scoped listener fail to start even with a loaded database.
+  `methods` is rejected: an L4 listener has no HTTP method.
 - Rejection is observable: the peer gets EOF (or a reset) before any relay byte
   and the backend never sees a connection.
 
@@ -49,6 +52,10 @@ port = 3307
 
 ## Evidence
 
+- FIX-01 regression: `core/tests/fix01_l4_country_startup.rs` (real MMDB plan,
+  real bind, and the fail-closed error without `[geoip]`);
+  `scripts/e2e/fix01-l4-country-startup-e2e.py` (real binary: country-scoped L4
+  starts, negative case exits with the clear error).
 - Unit (real config parse/validation): `config/ir/src/stream.rs` tests
   (`access_rejects_*`, `per_ip_cap_must_be_positive`,
   `bind_time_validation_repeats_the_shape_rules`).

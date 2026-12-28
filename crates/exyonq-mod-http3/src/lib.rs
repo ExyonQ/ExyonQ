@@ -17,7 +17,7 @@
 //! HTTP/3 / QUIC listener runtime (KD4.5) — P13D multi-provider facade.
 //!
 //! Product compile default (Phase 6R): s2n (`http3-provider-s2n`).
-//! Optional: quiche (`http3-provider-quiche`); s2n+quiche dual-compile supported.
+//! The 0.9.4 s2n-only distribution does not carry the optional quiche provider.
 //! Quinn legacy (`http3-provider-quinn-legacy`) is rollback-only and exclusive
 //! with modern providers. Under `cargo … --all-features`, modern providers win
 //! and quinn-legacy code stays inactive (no hard `compile_error` on the combo —
@@ -28,10 +28,9 @@
 #[cfg(not(any(
     feature = "http3-provider-quinn-legacy",
     feature = "http3-provider-s2n",
-    feature = "http3-provider-quiche",
 )))]
 compile_error!(
-    "exyonq-mod-http3: enable http3-provider-s2n (product default), http3-provider-quiche, and/or http3-provider-quinn-legacy (rollback; exclusive)"
+    "exyonq-mod-http3: enable http3-provider-s2n (product default) and/or http3-provider-quinn-legacy (rollback; exclusive)"
 );
 
 use exyonq_mod_tls::TlsSettings;
@@ -39,10 +38,44 @@ use exyonq_module_api::http3_runtime::{Http3ConnectionLifecycle, Http3DispatchSe
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-#[cfg(any(feature = "http3-provider-s2n", feature = "http3-provider-quiche"))]
+#[cfg(feature = "http3-provider-s2n")]
 use exyonq_http3_provider_api::{
     Http3Certificate, Http3ProviderConfig, Http3ProviderError, Http3ProviderId,
 };
+
+/// #132: neutral PQ policy id used by `Http3Settings`. Modern providers share
+/// the `provider-api` enum; a Quinn-legacy-only rollback build (exclusive,
+/// no PQ support) keeps the same shape locally so the field always exists.
+#[cfg(feature = "http3-provider-s2n")]
+pub use exyonq_http3_provider_api::Http3TlsPolicy;
+
+/// Quinn-legacy-only rollback builds: same policy id, no PQ implementation.
+#[cfg(all(
+    feature = "http3-provider-quinn-legacy",
+    not(feature = "http3-provider-s2n")
+))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Http3TlsPolicy {
+    Default,
+    Off,
+    Prefer,
+    Require,
+}
+
+#[cfg(all(
+    feature = "http3-provider-quinn-legacy",
+    not(feature = "http3-provider-s2n")
+))]
+impl Http3TlsPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Off => "off",
+            Self::Prefer => "prefer",
+            Self::Require => "require",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Http3Settings {
@@ -56,6 +89,10 @@ pub struct Http3Settings {
     pub max_ack_delay_ms: u64,
     pub request_body_drain_cap_bytes: usize,
     pub qlog_enabled: bool,
+    /// #132: effective TLS key-exchange policy for this QUIC listener.
+    pub tls_policy: Http3TlsPolicy,
+    /// #132: explicit ordered canonical group list (empty = policy defaults).
+    pub tls_groups: Vec<String>,
 }
 
 impl Http3Settings {
@@ -67,6 +104,8 @@ impl Http3Settings {
             max_ack_delay_ms: 1,
             request_body_drain_cap_bytes: 64 * 1024,
             qlog_enabled: false,
+            tls_policy: Http3TlsPolicy::Default,
+            tls_groups: Vec::new(),
         }
     }
 }
@@ -76,14 +115,11 @@ pub fn available_providers() -> Vec<&'static str> {
     [
         #[cfg(all(
             feature = "http3-provider-quinn-legacy",
-            not(feature = "http3-provider-s2n"),
-            not(feature = "http3-provider-quiche")
+            not(feature = "http3-provider-s2n")
         ))]
         "quinn-legacy",
         #[cfg(feature = "http3-provider-s2n")]
         "s2n",
-        #[cfg(feature = "http3-provider-quiche")]
-        "quiche",
     ]
     .into_iter()
     .collect()
@@ -91,8 +127,7 @@ pub fn available_providers() -> Vec<&'static str> {
 
 #[cfg(not(all(
     feature = "http3-provider-quinn-legacy",
-    not(feature = "http3-provider-s2n"),
-    not(feature = "http3-provider-quiche")
+    not(feature = "http3-provider-s2n")
 )))]
 fn provider_compiled(id: &str) -> bool {
     available_providers().contains(&id)
@@ -106,8 +141,7 @@ fn provider_compiled(id: &str) -> bool {
 /// - Modern build, provider set → must be `s2n`|`quiche` and compiled.
 #[cfg(all(
     feature = "http3-provider-quinn-legacy",
-    not(feature = "http3-provider-s2n"),
-    not(feature = "http3-provider-quiche")
+    not(feature = "http3-provider-s2n")
 ))]
 pub fn resolve_provider(settings: &Http3Settings) -> Result<&'static str, String> {
     let _ = settings;
@@ -116,16 +150,13 @@ pub fn resolve_provider(settings: &Http3Settings) -> Result<&'static str, String
 
 #[cfg(not(all(
     feature = "http3-provider-quinn-legacy",
-    not(feature = "http3-provider-s2n"),
-    not(feature = "http3-provider-quiche")
+    not(feature = "http3-provider-s2n")
 )))]
 pub fn resolve_provider(settings: &Http3Settings) -> Result<&'static str, String> {
     let requested = match settings.provider.as_deref() {
         None | Some("") => {
             if provider_compiled("s2n") {
                 "s2n"
-            } else if provider_compiled("quiche") {
-                "quiche"
             } else {
                 return Err("no http3 provider compiled".into());
             }
@@ -150,10 +181,25 @@ pub fn resolve_provider(settings: &Http3Settings) -> Result<&'static str, String
 
 #[cfg(all(
     feature = "http3-provider-quinn-legacy",
-    not(feature = "http3-provider-s2n"),
-    not(feature = "http3-provider-quiche")
+    not(feature = "http3-provider-s2n")
 ))]
 mod quinn_provider;
+
+/// #132: process-lifetime QUIC TLS handshake counters as
+/// `(handshakes_by_group, failures)` with the fixed neutral group labels.
+/// Quinn-legacy builds (rollback-only) report zeros: that provider has no
+/// group API and does not claim one.
+pub fn http3_tls_metrics() -> ([u64; 8], u64) {
+    #[cfg(feature = "http3-provider-s2n")]
+    {
+        let snap = exyonq_http3_provider_api::tls_metrics::snapshot();
+        (snap.handshakes_by_group, snap.failures)
+    }
+    #[cfg(not(feature = "http3-provider-s2n"))]
+    {
+        ([0u64; 8], 0)
+    }
+}
 
 /// Process-local s2n HTTP/3 provider diagnostics (error-response write observation).
 #[cfg(feature = "http3-provider-s2n")]
@@ -162,11 +208,69 @@ pub use exyonq_http3_provider_s2n::{diagnostics_snapshot, S2nProviderDiagSnapsho
 /// Quinn-legacy failed response / error-response write count.
 #[cfg(all(
     feature = "http3-provider-quinn-legacy",
-    not(feature = "http3-provider-s2n"),
-    not(feature = "http3-provider-quiche")
+    not(feature = "http3-provider-s2n")
 ))]
 pub fn quinn_response_write_errors() -> u64 {
     quinn_provider::response_write_errors()
+}
+
+/// #132: validate that the compiled provider can implement the requested TLS
+/// key-exchange policy. Called by the runtime *before* spawning the listener so
+/// an unsupported policy is a startup error (fail closed), never a warning with
+/// the process still serving.
+pub fn validate_tls_policy(settings: &Http3Settings) -> Result<(), String> {
+    let selected = resolve_provider(settings)?;
+    match selected {
+        "s2n" => {
+            #[cfg(feature = "http3-provider-s2n")]
+            {
+                exyonq_http3_provider_s2n::validate_tls_policy(
+                    settings.tls_policy,
+                    &settings.tls_groups,
+                )
+            }
+            #[cfg(not(feature = "http3-provider-s2n"))]
+            {
+                Err("http3 provider s2n not in this build".into())
+            }
+        }
+        "quiche" => Err("http3 provider quiche not in this build".into()),
+        "quinn-legacy" => {
+            if settings.tls_policy == Http3TlsPolicy::Default && settings.tls_groups.is_empty() {
+                Ok(())
+            } else {
+                Err(
+                    "http3: the quinn-legacy rollback provider does not implement \
+                     tls.pqc/tls.groups"
+                        .into(),
+                )
+            }
+        }
+        other => Err(format!("http3 provider {other} not in this build")),
+    }
+}
+
+/// #132: publish a new QUIC TLS policy/certificate set for the resolved
+/// provider. Called by the reload path after the new generation was validated;
+/// new connections use it while established connections keep theirs.
+pub fn reload_tls(settings: &Http3Settings) -> Result<(), String> {
+    let selected = resolve_provider(settings)?;
+    #[cfg(feature = "http3-provider-s2n")]
+    if selected == "s2n" {
+        let config = provider_config(Http3ProviderId::S2n, settings)
+            .map_err(|err| format!("http3 reload: {err}"))?;
+        return exyonq_http3_provider_s2n::reload_tls(&config);
+    }
+    #[cfg(all(
+        feature = "http3-provider-quinn-legacy",
+        not(feature = "http3-provider-s2n")
+    ))]
+    {
+        let _ = selected;
+        return Err("http3 reload: quinn-legacy does not implement TLS policy reload".into());
+    }
+    #[allow(unreachable_code)]
+    Err(format!("http3 provider {selected} not in this build"))
 }
 
 /// Serve HTTP/3 with the resolved provider (startup selection only).
@@ -190,16 +294,14 @@ where
         "quinn-legacy" => {
             #[cfg(all(
                 feature = "http3-provider-quinn-legacy",
-                not(feature = "http3-provider-s2n"),
-                not(feature = "http3-provider-quiche")
+                not(feature = "http3-provider-s2n")
             ))]
             {
                 quinn_provider::serve(settings, dispatch, lifecycle).await
             }
             #[cfg(not(all(
                 feature = "http3-provider-quinn-legacy",
-                not(feature = "http3-provider-s2n"),
-                not(feature = "http3-provider-quiche")
+                not(feature = "http3-provider-s2n")
             )))]
             {
                 Err(anyhow::Error::msg(
@@ -218,26 +320,16 @@ where
                 Err(anyhow::Error::msg("http3 provider s2n not in this build"))
             }
         }
-        "quiche" => {
-            #[cfg(feature = "http3-provider-quiche")]
-            {
-                let config = provider_config(Http3ProviderId::Quiche, &settings)?;
-                exyonq_http3_provider_quiche::serve(config, dispatch, lifecycle).await
-            }
-            #[cfg(not(feature = "http3-provider-quiche"))]
-            {
-                Err(anyhow::Error::msg(
-                    "http3 provider quiche not in this build",
-                ))
-            }
-        }
+        "quiche" => Err(anyhow::Error::msg(
+            "http3 provider quiche not in this build",
+        )),
         other => Err(anyhow::Error::msg(format!(
             "http3 provider {other} not in this build"
         ))),
     }
 }
 
-#[cfg(any(feature = "http3-provider-s2n", feature = "http3-provider-quiche"))]
+#[cfg(feature = "http3-provider-s2n")]
 fn provider_config(
     id: Http3ProviderId,
     settings: &Http3Settings,
@@ -260,6 +352,8 @@ fn provider_config(
         max_concurrent_streams: 256,
         initial_stream_window: 1_000_000,
         initial_connection_window: 10_000_000,
+        tls_policy: settings.tls_policy,
+        tls_groups: settings.tls_groups.clone(),
     };
     config
         .validate()
@@ -322,26 +416,8 @@ mod tests {
         assert!(!avail.is_empty());
     }
 
-    #[cfg(all(feature = "http3-provider-s2n", feature = "http3-provider-quiche"))]
-    #[test]
-    fn dual_resolve_explicit_and_default() {
-        let tls = TlsSettings {
-            cert_path: "c".into(),
-            key_path: "k".into(),
-        };
-        let mut s = Http3Settings::legacy("127.0.0.1:4433".parse().unwrap(), tls);
-        assert_eq!(resolve_provider(&s).unwrap(), "s2n");
-        s.provider = Some("quiche".into());
-        assert_eq!(resolve_provider(&s).unwrap(), "quiche");
-        s.provider = Some("nginx".into());
-        assert!(resolve_provider(&s).unwrap_err().contains("invalid"));
-        s.provider = Some("quinn-legacy".into());
-        assert!(resolve_provider(&s).unwrap_err().contains("not a public"));
-    }
-
     #[cfg(all(
         feature = "http3-provider-s2n",
-        not(feature = "http3-provider-quiche"),
         not(feature = "http3-provider-quinn-legacy")
     ))]
     #[test]

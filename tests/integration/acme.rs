@@ -34,6 +34,7 @@ fn redirect_config() -> AppConfig {
         config_version: 1,
         includes: Vec::new(),
         tuning: Default::default(),
+        control_api: Default::default(),
         servers: vec![ServerConfig {
             listen: "127.0.0.1:8080".into(),
             server_name: ServerNames::None,

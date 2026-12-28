@@ -80,3 +80,187 @@ jobs:
           path: ${{ runner.temp }}/ol03-ols-compare
           if-no-files-found: warn
           retention-days: 14
+
+  control-api-f10:
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (pin; preserves toolchain input contract)
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build exyonq
+        run: cargo build -p exyonq --bin exyonq --locked
+      - name: F-10 control API CRUD/ETag/412/TCP
+        run: bash scripts/e2e/f10-control-api-e2e.sh
+      - name: WAF fail-closed defaults, scoped exclusions and route quota
+        run: python3 scripts/e2e/waf-defaults-route-quota-e2e.py target/debug/exyonq
+      - name: Admin API v2 UDS/TCP tokens, RBAC, audit and lifecycle
+        run: python3 scripts/e2e/adm-admin-api-v2-e2e.py target/debug/exyonq
+      - name: Build Admin API typed client probe and CLI
+        run: cargo build --locked -p exyonqctl --bin exyonqctl && cargo build --locked -p exyonq-control-api-client --example admin_probe
+      - name: ADM-12 rollback crash recovery and CLI failed job
+        run: python3 scripts/e2e/adm12-resilience-e2e.py
+      - name: ADM-12 generated client probe coverage (HEAD, restore, webhooks)
+        run: python3 scripts/e2e/adm12-generated-client-e2e.py
+      - name: ADM-07 typed client / exyonqctl admin E2E
+        run: python3 scripts/e2e/adm07-client-ctl-e2e.py
+      - name: Admin API OpenAPI coverage matrix
+        run: python3 scripts/control-api/openapi-coverage-matrix.py > /dev/null
+      - name: Admin API OpenAPI drift gate (includes temp-copy self-test)
+        run: python3 scripts/gates/control-api-openapi-drift.py --selftest
+      - name: Generated Admin API v2 client drift gate (contract and files)
+        run: python3 scripts/gates/control-api-generated-client-drift.py --selftest
+
+  waf-native-e2e:
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (pin; preserves toolchain input contract)
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Install WAF E2E test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq php-cgi
+          python3 -m pip install --user h2==4.4.1
+      - name: Build exyonq and exyonqctl
+        run: |
+          cargo build -p exyonq --bin exyonq --locked
+          cargo build -p exyonqctl --bin exyonqctl --locked
+      - name: WAF native E2Es with real binary and real GeoIP/php-cgi where required
+        env:
+          EXYONQ_BIN: ${{ github.workspace }}/target/debug/exyonq
+          EXYONQCTL_BIN: ${{ github.workspace }}/target/debug/exyonqctl
+        run: |
+          set -euo pipefail
+          python3 scripts/e2e/fix02-waf-allow-exemption-e2e.py
+          python3 scripts/e2e/fix03-fix04-fix05-waf-config-e2e.py
+          python3 scripts/e2e/waf-false-positive-fixes-e2e.py
+          python3 scripts/e2e/waf-client-ip-ipmatch-e2e.py
+          python3 scripts/e2e/waf-body-integrity-e2e.py
+          python3 scripts/e2e/waf-multipart-binary-e2e.py
+          python3 scripts/e2e/waf-body-http2-e2e.py
+          bash scripts/e2e/waf-body-budget-e2e.sh
+          bash scripts/e2e/ip82-waf-ip-filter-e2e.sh
+          bash scripts/e2e/ol05-get-body-static-e2e.sh
+          python3 scripts/e2e/waf-route-actions-e2e.py
+
+  w2-agent-ca:
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (pin; preserves toolchain input contract)
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build eq-agent and eq-agent-ca
+        run: |
+          cargo build -p eq-agent-ca --bin eq-agent-ca --locked
+          cargo build -p eq-agent --bin eq-agent --locked
+      - name: W2 enroll, revocation/CRL/backup and leaf renewal E2Es
+        env:
+          EQ_AGENT_BIN: ${{ github.workspace }}/target/debug/eq-agent
+          EQ_AGENT_CA_BIN: ${{ github.workspace }}/target/debug/eq-agent-ca
+        run: |
+          set -euo pipefail
+          mkdir -p target/w2-ci
+          python3 scripts/e2e/w2-eq-agent-enroll-e2e.py | tee target/w2-ci/enroll.log
+          python3 scripts/e2e/w2-eq-agent-revocation-e2e.py | tee target/w2-ci/revocation-crl-backup.log
+          python3 scripts/e2e/w2-eq-agent-renew-e2e.py | tee target/w2-ci/renew.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: w2-agent-ca-evidence
+          path: target/w2-ci/
+          if-no-files-found: error
+          retention-days: 14
+
+  waf-crs-multipart-docker:
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (pin; preserves toolchain input contract)
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build exyonq
+        run: cargo build -p exyonq --bin exyonq --locked
+      - name: Fetch pinned CRS v4.25.0
+        run: bash scripts/gates/crs-fetch.sh "$GITHUB_WORKSPACE/target/crs-v4.25.0"
+      - name: CRS multipart parity against pinned ModSecurity container
+        env:
+          EXYONQ_BIN: ${{ github.workspace }}/target/debug/exyonq
+        run: |
+          set -euo pipefail
+          mkdir -p target/waf-ci-evidence/crs-multipart
+          python3 scripts/e2e/waf-crs-multipart-parity.py \
+            --exyonq-bin "$EXYONQ_BIN" \
+            --crs-dir "$GITHUB_WORKSPACE/target/crs-v4.25.0" \
+            --out-dir "$GITHUB_WORKSPACE/target/waf-ci-evidence/crs-multipart" \
+            | tee target/waf-ci-evidence/crs-multipart/run.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: waf-crs-multipart-evidence
+          path: target/waf-ci-evidence/crs-multipart/
+          if-no-files-found: error
+          retention-days: 14
+
+  waf-wordpress-docker:
+    if: github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master (pin; preserves toolchain input contract)
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build exyonq
+        run: cargo build -p exyonq --bin exyonq --locked
+      - name: Fetch pinned CRS v4.25.0
+        run: bash scripts/gates/crs-fetch.sh "$GITHUB_WORKSPACE/target/crs-v4.25.0"
+      - name: Real WordPress native and CRS Docker E2Es
+        env:
+          EXYONQ_BIN: ${{ github.workspace }}/target/debug/exyonq
+        run: |
+          set -euo pipefail
+          mkdir -p target/waf-ci-evidence/wordpress-native target/waf-ci-evidence/wordpress-crs
+          printf 'Include %s/target/crs-v4.25.0/crs-setup.conf.example\nInclude %s/target/crs-v4.25.0/rules/*.conf\n' \
+            "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" > target/waf-ci-evidence/wordpress-crs.conf
+          python3 scripts/e2e/waf-wordpress-real-e2e.py \
+            --exyonq-bin "$EXYONQ_BIN" \
+            --out-dir "$GITHUB_WORKSPACE/target/waf-ci-evidence/wordpress-native" \
+            | tee target/waf-ci-evidence/wordpress-native/run.log
+          python3 scripts/e2e/waf-wordpress-real-e2e.py \
+            --exyonq-bin "$EXYONQ_BIN" \
+            --crs-rules-file "$GITHUB_WORKSPACE/target/waf-ci-evidence/wordpress-crs.conf" \
+            --out-dir "$GITHUB_WORKSPACE/target/waf-ci-evidence/wordpress-crs" \
+            | tee target/waf-ci-evidence/wordpress-crs/run.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: waf-wordpress-evidence
+          path: target/waf-ci-evidence/
+          if-no-files-found: error
+          retention-days: 14

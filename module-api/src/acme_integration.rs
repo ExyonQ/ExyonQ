@@ -16,8 +16,9 @@
 //! KD4.11 — ACME integration and certificate publication contracts.
 
 use async_trait::async_trait;
-use exyonq_config_ir::AppConfig;
+use exyonq_config_ir::{AcmeConfig, AppConfig, TlsConfig};
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// HTTP-01 challenge path prefix (RFC 8555).
@@ -42,6 +43,13 @@ pub trait CertificatePublicationPort: Send + Sync {
     fn clear_tls_alpn_challenge(&self, _domain: &str) {}
 }
 
+/// Result of one real ACME operation.
+#[derive(Debug, Clone)]
+pub struct AcmeOperationResult {
+    pub cert: PathBuf,
+    pub issued: bool,
+}
+
 /// ACME challenge lookup + bootstrap (implementation in `exyonq-acme`).
 #[async_trait]
 pub trait AcmeIntegrationService: Send + Sync {
@@ -54,6 +62,23 @@ pub trait AcmeIntegrationService: Send + Sync {
         config: &AppConfig,
         publication: Arc<dyn CertificatePublicationPort>,
     );
+
+    /// Issue or force-renew one ACME-enabled server block. Long operation:
+    /// callers are expected to run it in a job.
+    async fn issue_certificate(
+        &self,
+        _tls: &TlsConfig,
+        _acme: &AcmeConfig,
+        _force: bool,
+    ) -> Result<AcmeOperationResult, String> {
+        Err("ACME issuance is not implemented by this integration".into())
+    }
+
+    /// Revoke the certificate currently configured for this block. Irreversible
+    /// at the CA; callers must not report local reversal.
+    async fn revoke_certificate(&self, _tls: &TlsConfig, _acme: &AcmeConfig) -> Result<(), String> {
+        Err("ACME revocation is not implemented by this integration".into())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

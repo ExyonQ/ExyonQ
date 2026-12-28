@@ -20,7 +20,8 @@ use exyonq_config_ir::{AcmeConfig, AppConfig, TlsConfig};
 use exyonq_module_api::acme_integration::CertificatePublicationPort;
 use instant_acme::{
     Account, AccountCredentials, AuthorizationStatus, CertificateIdentifier, ChallengeType,
-    Identifier, LetsEncrypt, NewAccount, NewOrder, OrderStatus, RetryPolicy,
+    Identifier, LetsEncrypt, NewAccount, NewOrder, OrderStatus, RetryPolicy, RevocationReason,
+    RevocationRequest,
 };
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::CertificateDer;
@@ -388,6 +389,25 @@ pub async fn ensure_certificates(
         cert: cert_path,
         key: key_path,
     }))
+}
+
+/// Revoke the certificate currently configured for this TLS/ACME block at the
+/// CA. Irreversible at the CA; the caller must not delete or replace local
+/// material unless it has a safe replacement and updates the config.
+pub async fn revoke_certificate(tls: &TlsConfig, acme: &AcmeConfig) -> anyhow::Result<()> {
+    if !acme.enabled {
+        anyhow::bail!("acme.enabled is false");
+    }
+    let (account, _) = load_or_create_account(tls, acme).await?;
+    let (der, _) = leaf_cert(&tls.cert)
+        .ok_or_else(|| anyhow::anyhow!("configured certificate is missing or unparseable"))?;
+    account
+        .revoke(&RevocationRequest {
+            certificate: &der,
+            reason: Some(RevocationReason::Unspecified),
+        })
+        .await?;
+    Ok(())
 }
 
 /// Every `[[server]]` block with `tls.acme.enabled`, in declaration order.

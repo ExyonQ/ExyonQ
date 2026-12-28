@@ -352,6 +352,9 @@ fn golden_exclusion_suppresses_xss() {
             host: Some("example.com".into()),
             path_prefix: Some("/search".into()),
             method: Some("GET".into()),
+            phases: Vec::new(),
+            fields: Vec::new(),
+            client_ips: Vec::new(),
             rule_ids: vec!["EXY-XSS-1001".into()],
         }],
         ..Default::default()

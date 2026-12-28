@@ -23,7 +23,7 @@ use exyonq_cfd_gen::{
 };
 use exyonq_waf::{
     compile_waf, BuiltinDetectors, DetectorToggle, ExclusionInput, IpFilterEntry, IpFilterInput,
-    MatchTarget, RuleInput, RulesetInput, WafCompileInput,
+    MatchOperator, MatchTarget, RuleInput, RulesetInput, WafCompileInput,
 };
 use exyonq_waf_api::{WafAction, WafMode, WafPhase};
 use thiserror::Error;
@@ -99,6 +99,27 @@ pub fn projection_from_compile_input(
                 MatchTarget::Header(n) => (2, n.clone()),
                 MatchTarget::Country => (4, String::new()),
                 MatchTarget::Body => return Err(WafProjectError::BodyDeferred(r.id.clone())),
+                // The CFD protobuf has no client_ip target slot yet; refuse to
+                // project a rule that would silently change meaning.
+                MatchTarget::ClientIp => {
+                    return Err(WafProjectError::Proj(WafProjError::InvalidEnum))
+                }
+                // FIX-04 response-phase targets have no CFDWAF01 slot either;
+                // projecting them as request rules would silently change meaning.
+                MatchTarget::Status
+                | MatchTarget::ResponseHeader(_)
+                | MatchTarget::ResponseBody => {
+                    return Err(WafProjectError::Proj(WafProjError::InvalidEnum))
+                }
+                // FIX-10: the CFD wire projection carries no verified client
+                // identity, so a TLS-target rule cannot be projected without
+                // changing meaning. Fail closed instead of approximating.
+                MatchTarget::TlsCommonName
+                | MatchTarget::TlsSan
+                | MatchTarget::TlsSubject
+                | MatchTarget::TlsFingerprint => {
+                    return Err(WafProjectError::Proj(WafProjError::InvalidEnum))
+                }
             };
             let mut phases_mask = 0u8;
             if r.phases.contains(&WafPhase::RequestHeaders) {
@@ -169,11 +190,16 @@ pub fn compile_input_from_projection(
             phases.push(WafPhase::RequestHeaders);
         }
         rules.push(RuleInput {
+            scope: Default::default(),
+            response_override: None,
             id: r.id.clone(),
             enabled: r.enabled,
             phases,
             target,
             pattern: r.pattern.clone(),
+            // The CFD protobuf does not carry an operator yet; keep the
+            // literal-substring default used by the product WAF.
+            operator: MatchOperator::Contains,
             action: action_from_u8(r.action)?,
         });
     }
@@ -184,6 +210,11 @@ pub fn compile_input_from_projection(
             host: ex.host.clone(),
             path_prefix: ex.path_prefix.clone(),
             method: ex.method.clone(),
+            phases: Vec::new(),
+            fields: Vec::new(),
+            // CFD protobuf exclusions do not carry an IP scope yet; the native
+            // operator path (`waf_install`) does.
+            client_ips: Vec::new(),
             rule_ids: ex.rule_ids.clone(),
         })
         .collect();
@@ -290,27 +321,36 @@ pub fn representative_phase3_waf_input() -> WafCompileInput {
             enabled: true,
             rules: vec![
                 RuleInput {
+                    scope: Default::default(),
+                    response_override: None,
                     id: "CFD-PATH-DENY-ADMIN".into(),
                     enabled: true,
                     phases: vec![WafPhase::RequestHeaders],
                     target: MatchTarget::Path,
                     pattern: "/admin/secret".into(),
+                    operator: MatchOperator::Contains,
                     action: WafAction::Block,
                 },
                 RuleInput {
+                    scope: Default::default(),
+                    response_override: None,
                     id: "CFD-HDR-DENY-ATTACK".into(),
                     enabled: true,
                     phases: vec![WafPhase::RequestHeaders],
                     target: MatchTarget::Header("x-attack".into()),
                     pattern: "evil".into(),
+                    operator: MatchOperator::Contains,
                     action: WafAction::Block,
                 },
                 RuleInput {
+                    scope: Default::default(),
+                    response_override: None,
                     id: "CFD-HOST-DENY".into(),
                     enabled: true,
                     phases: vec![WafPhase::RequestHeaders],
                     target: MatchTarget::Header("host".into()),
                     pattern: "blocked.example".into(),
+                    operator: MatchOperator::Contains,
                     action: WafAction::Block,
                 },
             ],

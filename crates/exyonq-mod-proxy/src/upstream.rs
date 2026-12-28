@@ -34,6 +34,8 @@ pub struct UpstreamDescriptor {
     pub host: Option<String>,
     /// Cap021 — copied from compiled slot / defaults to 1 for helpers.
     pub max_connect_retries: u8,
+    /// FIX-11 — effective retry/failover policy (defaults to Cap021).
+    pub retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy,
 }
 
 impl UpstreamDescriptor {
@@ -47,13 +49,15 @@ impl UpstreamDescriptor {
             ProxyConfigError::InvalidTarget(err.to_string())
         })?;
         let host = target.host().map(str::to_string);
+        let timeout = Duration::from_millis(timeout_ms);
         Ok(Self {
             cluster_id,
             upstream_name: upstream_name.into(),
             target: target.to_string(),
-            timeout: Duration::from_millis(timeout_ms),
+            timeout,
             host,
             max_connect_retries: 1,
+            retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(timeout),
         })
     }
 

@@ -1,0 +1,5259 @@
+{
+  "components": {
+    "responses": {
+      "BadRequest": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ControlApiError"
+            }
+          }
+        },
+        "description": "Malformed request: invalid JSON, invalid field value, malformed If-Match, invalid id/name/URL or an invalid backup/TOML candidate."
+      },
+      "Conflict": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ControlApiError"
+            }
+          }
+        },
+        "description": "Duplicate vhost, active configuration job, reload rejection, state conflict or job already in a terminal state."
+      },
+      "Forbidden": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ControlApiError"
+            }
+          }
+        },
+        "description": "Token lacks the required scope, admin role, global grant or vhost/upstream resource grant."
+      },
+      "InternalError": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ControlApiError"
+            }
+          }
+        },
+        "description": "Internal control API error while reading or persisting durable state."
+      },
+      "NotFound": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ControlApiError"
+            }
+          }
+        },
+        "description": "Requested resource does not exist or is hidden by the token resource scope."
+      },
+      "PayloadTooLarge": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ControlApiError"
+            }
+          }
+        },
+        "description": "Request body exceeds 1048576 bytes."
+      },
+      "PreconditionFailed": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ControlApiError"
+            }
+          }
+        },
+        "description": "Missing, stale, weak or non-matching If-Match revision."
+      },
+      "PreconditionRequired": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ControlApiError"
+            }
+          }
+        },
+        "description": "If-Match: * satisfies the HTTP condition but this write requires an explicit revision from /api/v1/config/revision."
+      },
+      "RequestTimeout": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ControlApiError"
+            }
+          }
+        },
+        "description": "Request body read exceeded the control API request deadline."
+      },
+      "ServiceUnavailable": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ControlApiError"
+            }
+          }
+        },
+        "description": "Service unavailable or a required source is not configured; control API connection-limit rejections also use 503 with Retry-After: 1."
+      },
+      "Unauthorized": {
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ControlApiError"
+            }
+          }
+        },
+        "description": "Missing, malformed or invalid X-ExyonQ-Server-Token credential."
+      }
+    },
+    "schemas": {
+      "AcmeIssueRequest": {
+        "properties": {
+          "force": {
+            "default": false,
+            "description": "Force renewal even when the existing certificate is not due.",
+            "type": "boolean"
+          },
+          "server": {
+            "description": "Server index whose `[tls.acme]` block is enabled.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "server"
+        ],
+        "type": "object"
+      },
+      "AuditRecord": {
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "actor_id": {
+            "type": "string"
+          },
+          "diff": {
+            "description": "Optional redacted JSON diff; omitted when the action recorded none."
+          },
+          "hash": {
+            "type": "string"
+          },
+          "prev_hash": {
+            "type": "string"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "result": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          },
+          "seq": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ts_unix": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seq",
+          "ts_unix",
+          "actor",
+          "actor_id",
+          "role",
+          "action",
+          "resource",
+          "result",
+          "prev_hash",
+          "hash"
+        ],
+        "type": "object"
+      },
+      "BackupEntryView": {
+        "properties": {
+          "bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "sha256",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "BackupRestoreRequest": {
+        "properties": {
+          "health_gate": {
+            "default": true,
+            "type": "boolean"
+          },
+          "health_gate_timeout_ms": {
+            "maximum": 60000,
+            "minimum": 100,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "BackupRestoreView": {
+        "properties": {
+          "detail": {
+            "type": "string"
+          },
+          "generation": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "generation",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "BackupVerifyView": {
+        "properties": {
+          "checks": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "created_unix_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/BackupEntryView"
+            },
+            "type": "array"
+          },
+          "generation": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "valid",
+          "id",
+          "revision",
+          "generation",
+          "created_unix_ms",
+          "entries",
+          "checks"
+        ],
+        "type": "object"
+      },
+      "BackupView": {
+        "properties": {
+          "bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "created_unix_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/BackupEntryView"
+            },
+            "type": "array"
+          },
+          "excludes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "exyonq_version": {
+            "type": "string"
+          },
+          "generation": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "includes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "created_unix_ms",
+          "revision",
+          "generation",
+          "exyonq_version",
+          "entries",
+          "includes",
+          "excludes",
+          "bytes"
+        ],
+        "type": "object"
+      },
+      "BuildInfo": {
+        "properties": {
+          "build_profile": {
+            "type": "string"
+          },
+          "package_version": {
+            "type": "string"
+          },
+          "source_revision": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "package_version",
+          "build_profile",
+          "target"
+        ],
+        "type": "object"
+      },
+      "CachePurgeRequest": {
+        "properties": {
+          "url": {
+            "description": "Absolute http(s) URL with a host; no userinfo, port or fragment.",
+            "maxLength": 2048,
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "CachePurgeView": {
+        "properties": {
+          "generation": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "not_found": {
+            "type": "boolean"
+          },
+          "operation": {
+            "type": "string"
+          },
+          "purged_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "purged_entries": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "query_included": {
+            "type": "boolean"
+          },
+          "site_id": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "operation",
+          "site_id",
+          "purged_entries",
+          "purged_bytes",
+          "not_found",
+          "generation",
+          "query_included"
+        ],
+        "type": "object"
+      },
+      "Capabilities": {
+        "properties": {
+          "api_versions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "build": {
+            "$ref": "#/components/schemas/BuildInfo"
+          },
+          "contract_version": {
+            "type": "string"
+          },
+          "features": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CapabilityStatus"
+            },
+            "type": "object"
+          },
+          "limits": {
+            "$ref": "#/components/schemas/ControlLimits"
+          }
+        },
+        "required": [
+          "contract_version",
+          "api_versions",
+          "build",
+          "features",
+          "limits"
+        ],
+        "type": "object"
+      },
+      "CapabilityStatus": {
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "compiled": {
+            "type": "boolean"
+          },
+          "configured": {
+            "type": "boolean"
+          },
+          "detail": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "compiled",
+          "configured",
+          "active"
+        ],
+        "type": "object"
+      },
+      "CertificateImportRequest": {
+        "properties": {
+          "activate_server": {
+            "description": "Optional server index to activate after validation; requires If-Match.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cert_pem": {
+            "type": "string"
+          },
+          "chain_pem": {
+            "type": "string"
+          },
+          "domains": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "health_gate": {
+            "default": true,
+            "type": "boolean"
+          },
+          "health_gate_timeout_ms": {
+            "default": 5000,
+            "description": "Clamped to 100..=60000 ms; default 5000.",
+            "maximum": 60000,
+            "minimum": 100,
+            "type": "integer"
+          },
+          "key_pem": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cert_pem",
+          "key_pem"
+        ],
+        "type": "object"
+      },
+      "CertificateOperation": {
+        "properties": {
+          "action": {
+            "description": "`import` or `import.activate`.",
+            "type": "string"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "generation": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "description": "Certificate SHA-256 fingerprint.",
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "action",
+          "id",
+          "detail"
+        ],
+        "type": "object"
+      },
+      "CertificateView": {
+        "properties": {
+          "detail": {
+            "description": "Present for error inventory entries.",
+            "type": "string"
+          },
+          "domains": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "fingerprint_sha256": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "issuer": {
+            "type": "string"
+          },
+          "not_after_unix": {
+            "type": "integer"
+          },
+          "not_before_unix": {
+            "type": "integer"
+          },
+          "server_indices": {
+            "items": {
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "source": {
+            "description": "`configured`, `imported` or `acme`.",
+            "type": "string"
+          },
+          "status": {
+            "description": "`valid`, `not_yet_valid`, `expired` or `error`.",
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "source",
+          "domains",
+          "issuer",
+          "subject",
+          "not_before_unix",
+          "not_after_unix",
+          "fingerprint_sha256",
+          "status",
+          "server_indices"
+        ],
+        "type": "object"
+      },
+      "ConfigApplyRequest": {
+        "properties": {
+          "config": {
+            "description": "Complete candidate configuration to publish atomically.",
+            "type": "string"
+          },
+          "health_gate": {
+            "default": true,
+            "description": "Verify the live generation/fingerprint after reload before committing.",
+            "type": "boolean"
+          },
+          "health_gate_timeout_ms": {
+            "description": "Optional health-gate timeout; clamped to 100..=60000 ms.",
+            "maximum": 60000,
+            "minimum": 100,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "config"
+        ],
+        "type": "object"
+      },
+      "ConfigRevision": {
+        "properties": {
+          "revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision"
+        ],
+        "type": "object"
+      },
+      "ConfigRollbackRequest": {
+        "properties": {
+          "health_gate": {
+            "default": true,
+            "type": "boolean"
+          },
+          "health_gate_timeout_ms": {
+            "maximum": 60000,
+            "minimum": 100,
+            "type": "integer"
+          },
+          "revision": {
+            "description": "Target prior revision; defaults to the immediately previous committed revision.",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ConfigValidateRequest": {
+        "properties": {
+          "config": {
+            "description": "Candidate configuration text validated with the real config parser; no state change.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "config"
+        ],
+        "type": "object"
+      },
+      "ControlApiError": {
+        "properties": {
+          "code": {
+            "description": "Stable error code (for example `EXY-CTRL-0002`).",
+            "type": "string"
+          },
+          "details": {
+            "description": "Optional structured details; the current server omits it."
+          },
+          "message": {
+            "description": "Safe, human-readable error message.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "message"
+        ],
+        "type": "object"
+      },
+      "ControlLimits": {
+        "properties": {
+          "max_body_bytes": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_connections": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "request_timeout_ms": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_body_bytes",
+          "max_connections",
+          "request_timeout_ms"
+        ],
+        "type": "object"
+      },
+      "DeleteResult": {
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "deleted"
+        ],
+        "type": "object"
+      },
+      "DeliveryView": {
+        "properties": {
+          "attempts": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "delivery_id": {
+            "type": "string"
+          },
+          "failed": {
+            "type": "boolean"
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "next_unix": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "seq": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "webhook_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "delivery_id",
+          "webhook_id",
+          "seq",
+          "attempts",
+          "next_unix",
+          "failed"
+        ],
+        "type": "object"
+      },
+      "Health": {
+        "properties": {
+          "draining": {
+            "type": "boolean"
+          },
+          "generation": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reload_in_progress": {
+            "type": "boolean"
+          },
+          "revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "status": {
+            "description": "`ok` when ready and not draining; otherwise `not_ready`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "generation",
+          "revision",
+          "draining",
+          "reload_in_progress"
+        ],
+        "type": "object"
+      },
+      "JobAccepted": {
+        "properties": {
+          "cancel_url": {
+            "type": "string"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/JobState"
+          },
+          "status_url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "state",
+          "status_url",
+          "cancel_url"
+        ],
+        "type": "object"
+      },
+      "JobState": {
+        "enum": [
+          "pending",
+          "running",
+          "succeeded",
+          "failed",
+          "cancelled"
+        ],
+        "type": "string"
+      },
+      "JobView": {
+        "properties": {
+          "actor_id": {
+            "type": "string"
+          },
+          "base_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "cancel_requested": {
+            "type": "boolean"
+          },
+          "candidate_fingerprint": {
+            "type": "string"
+          },
+          "created_unix_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "error": {
+            "type": "string"
+          },
+          "finished_unix_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "generation": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "kind": {
+            "description": "Job kind, for example `config.apply`, `config.rollback`, `backup.restore`, `cert.issue` or `cert.revoke`.",
+            "type": "string"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started_unix_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/JobState"
+          }
+        },
+        "required": [
+          "job_id",
+          "kind",
+          "state",
+          "created_unix_ms",
+          "cancel_requested",
+          "actor_id",
+          "resource"
+        ],
+        "type": "object"
+      },
+      "LiveResponse": {
+        "properties": {
+          "status": {
+            "enum": [
+              "live"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "type": "object"
+      },
+      "LogEntry": {
+        "properties": {
+          "client_ip": {
+            "type": "string"
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "description": "Byte offset/cursor for the entry in the current log file.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "protocol": {
+            "type": "string"
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "status": {
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "host",
+          "path",
+          "status"
+        ],
+        "type": "object"
+      },
+      "LogsPage": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/LogEntry"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "next_offset": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_rotation_note": {
+            "type": "string"
+          },
+          "truncated": {
+            "description": "True when the page read only the bounded tail of the current file.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entries",
+          "offset",
+          "limit",
+          "next_offset",
+          "truncated",
+          "source_rotation_note"
+        ],
+        "type": "object"
+      },
+      "Revision": {
+        "properties": {
+          "generation": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "revision": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revision",
+          "generation"
+        ],
+        "type": "object"
+      },
+      "RuntimeConfig": {
+        "properties": {
+          "capabilities": {
+            "$ref": "#/components/schemas/Capabilities"
+          },
+          "fingerprint": {
+            "description": "Running configuration fingerprint; omitted when unavailable.",
+            "type": "string"
+          },
+          "generation": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "vhosts": {
+            "items": {
+              "$ref": "#/components/schemas/Vhost"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "revision",
+          "generation",
+          "vhosts",
+          "capabilities"
+        ],
+        "type": "object"
+      },
+      "Stats": {
+        "properties": {
+          "active_connections": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "draining": {
+            "type": "boolean"
+          },
+          "fingerprint": {
+            "description": "Running configuration fingerprint; omitted when unavailable.",
+            "type": "string"
+          },
+          "generation": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "reload_in_progress": {
+            "type": "boolean"
+          },
+          "revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "uptime_s": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "version": {
+            "description": "Runtime version string, or null when unavailable.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "generation",
+          "revision",
+          "uptime_s",
+          "active_connections",
+          "draining",
+          "reload_in_progress",
+          "version"
+        ],
+        "type": "object"
+      },
+      "TokenCreate": {
+        "properties": {
+          "expires_at": {
+            "description": "Future Unix timestamp in seconds.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "resources": {
+            "default": [
+              "*"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "role": {
+            "default": "viewer",
+            "enum": [
+              "viewer",
+              "operator",
+              "admin"
+            ],
+            "type": "string"
+          },
+          "scopes": {
+            "description": "Omitted or empty derives the role defaults: viewer -> [read]; operator -> [read, write]; admin -> [read, write, admin].",
+            "items": {
+              "enum": [
+                "read",
+                "write",
+                "admin"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "TokenSecret": {
+        "properties": {
+          "secret": {
+            "description": "Bearer secret returned once at creation or rotation; never listed.",
+            "type": "string"
+          },
+          "token": {
+            "$ref": "#/components/schemas/TokenView"
+          }
+        },
+        "required": [
+          "token",
+          "secret"
+        ],
+        "type": "object"
+      },
+      "TokenView": {
+        "properties": {
+          "created_at": {
+            "description": "Unix seconds.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "expires_at": {
+            "description": "Unix seconds; omitted when the token does not expire.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_used_at": {
+            "description": "Unix seconds; omitted when never used.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "resources": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "revoked_at": {
+            "description": "Unix seconds; omitted while active.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "role": {
+            "enum": [
+              "viewer",
+              "operator",
+              "admin"
+            ],
+            "type": "string"
+          },
+          "scopes": {
+            "items": {
+              "enum": [
+                "read",
+                "write",
+                "admin"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "role",
+          "scopes",
+          "resources",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "UpstreamMember": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "endpoint_id": {
+            "type": "string"
+          },
+          "selectable": {
+            "type": "boolean"
+          },
+          "upstream": {
+            "type": "string"
+          },
+          "weight": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "upstream",
+          "endpoint_id",
+          "enabled",
+          "weight",
+          "selectable"
+        ],
+        "type": "object"
+      },
+      "UpstreamMemberPatch": {
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "weight": {
+            "description": "At least one of `enabled` or `weight` must be present.",
+            "maximum": 100000,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "ValidationResult": {
+        "properties": {
+          "valid": {
+            "enum": [
+              true
+            ],
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "valid"
+        ],
+        "type": "object"
+      },
+      "VersionInfo": {
+        "properties": {
+          "api_versions": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "build": {
+            "$ref": "#/components/schemas/BuildInfo"
+          }
+        },
+        "required": [
+          "build",
+          "api_versions"
+        ],
+        "type": "object"
+      },
+      "Vhost": {
+        "properties": {
+          "domain": {
+            "type": "string"
+          },
+          "generation": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "listen": {
+            "description": "Optional listen directive override.",
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "root": {
+            "description": "Optional static root.",
+            "type": "string"
+          },
+          "upstream": {
+            "$ref": "#/components/schemas/VhostUpstream"
+          }
+        },
+        "required": [
+          "domain",
+          "path",
+          "revision",
+          "generation"
+        ],
+        "type": "object"
+      },
+      "VhostCreate": {
+        "properties": {
+          "domain": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "listen": {
+            "type": "string"
+          },
+          "path": {
+            "default": "/",
+            "description": "Defaults to `/`.",
+            "type": "string"
+          },
+          "root": {
+            "type": "string"
+          },
+          "upstream": {
+            "$ref": "#/components/schemas/VhostUpstream"
+          }
+        },
+        "required": [
+          "domain"
+        ],
+        "type": "object"
+      },
+      "VhostPatch": {
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "root": {
+            "type": "string"
+          },
+          "upstream": {
+            "$ref": "#/components/schemas/VhostUpstream"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "VhostUpstream": {
+        "properties": {
+          "target": {
+            "description": "Upstream target URL.",
+            "type": "string"
+          },
+          "timeout_ms": {
+            "default": 30000,
+            "description": "Defaults to 30000 ms when omitted in requests; always present in responses.",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      },
+      "WebhookCreate": {
+        "properties": {
+          "allow_http": {
+            "default": false,
+            "description": "Required true for plain http URLs; rejected for https URLs.",
+            "type": "boolean"
+          },
+          "allow_private": {
+            "default": false,
+            "type": "boolean"
+          },
+          "ca_pem": {
+            "description": "Optional extra CA PEM for an https URL.",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "url": {
+            "maxLength": 2048,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "url"
+        ],
+        "type": "object"
+      },
+      "WebhookCreated": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/WebhookView"
+          },
+          {
+            "properties": {
+              "secret": {
+                "description": "HMAC signing secret returned only at creation.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "secret"
+            ],
+            "type": "object"
+          }
+        ],
+        "description": "Created webhook view plus the one-time HMAC signing secret."
+      },
+      "WebhookView": {
+        "properties": {
+          "allow_http": {
+            "type": "boolean"
+          },
+          "allow_private": {
+            "type": "boolean"
+          },
+          "created_unix": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "dropped": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "https": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_seq": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "url",
+          "enabled",
+          "created_unix",
+          "allow_http",
+          "allow_private",
+          "last_seq",
+          "dropped",
+          "https"
+        ],
+        "type": "object"
+      }
+    },
+    "securitySchemes": {
+      "ServerToken": {
+        "in": "header",
+        "name": "X-ExyonQ-Server-Token",
+        "type": "apiKey"
+      }
+    }
+  },
+  "info": {
+    "description": "Runtime-generated OpenAPI 3.1.1 contract for the implemented ExyonQ Admin API v1/v2 routes. Authenticate with the X-ExyonQ-Server-Token header; /api/v1 is the frozen compatibility surface and /api/v2 adds tokens, audit, jobs, webhooks and audit events. Resource routes are also accepted under /api/v2 as aliases of their /api/v1 handlers. The document is served by the running binary and is the single source of truth for docs/control-api/openapi-v2.json.",
+    "license": {
+      "identifier": "Apache-2.0",
+      "name": "Apache-2.0"
+    },
+    "summary": "Local control-plane contract derived from the implemented route table",
+    "title": "ExyonQ Admin API v2",
+    "version": "2.0.0"
+  },
+  "openapi": "3.1.1",
+  "paths": {
+    "/api/v1/backups": {
+      "get": {
+        "description": "List configuration backups metadata, newest first. Requires admin scope plus a global grant.",
+        "operationId": "listBackups",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/BackupView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "backup metadata, newest first"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "List configuration backups (metadata only)",
+        "tags": [
+          "Backups"
+        ],
+        "x-required-scope": "admin"
+      },
+      "head": {
+        "description": "List configuration backups metadata, newest first. Requires admin scope plus a global grant.",
+        "operationId": "headListBackups",
+        "responses": {
+          "200": {
+            "description": "backup metadata, newest first"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/backups (same status/headers, empty body)",
+        "tags": [
+          "Backups"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "admin"
+      },
+      "post": {
+        "description": "Create an owner-only configuration backup of canonical and effective config TOML. Tokens, private keys, ACME credentials, access logs, audit records and caches are excluded. Requires admin scope plus a global grant; returns 201 with the backup metadata.",
+        "operationId": "createBackup",
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupView"
+                }
+              }
+            },
+            "description": "backup created"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Create an owner-only configuration backup",
+        "tags": [
+          "Backups"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/backups/{id}": {
+      "delete": {
+        "description": "Delete a backup document. This does not change the live configuration. Requires admin scope plus a global grant; 404 when the backup id is unknown.",
+        "operationId": "deleteBackup",
+        "parameters": [
+          {
+            "description": "Backup identifier matching `[A-Za-z0-9_-]{1,64}`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResult"
+                }
+              }
+            },
+            "description": "backup deleted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Delete a backup; no live configuration change",
+        "tags": [
+          "Backups"
+        ],
+        "x-required-scope": "admin"
+      },
+      "get": {
+        "description": "Read one backup's metadata. Requires admin scope plus a global grant; 404 when the backup id is unknown.",
+        "operationId": "getBackup",
+        "parameters": [
+          {
+            "description": "Backup identifier matching `[A-Za-z0-9_-]{1,64}`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupView"
+                }
+              }
+            },
+            "description": "backup metadata"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Read backup metadata",
+        "tags": [
+          "Backups"
+        ],
+        "x-required-scope": "admin"
+      },
+      "head": {
+        "description": "Read one backup's metadata. Requires admin scope plus a global grant; 404 when the backup id is unknown.",
+        "operationId": "headBackup",
+        "parameters": [
+          {
+            "description": "Backup identifier matching `[A-Za-z0-9_-]{1,64}`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "backup metadata"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/backups/{id} (same status/headers, empty body)",
+        "tags": [
+          "Backups"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/backups/{id}/restore": {
+      "post": {
+        "description": "Restore the managed effective configuration from a verified backup as an async `backup.restore` job. Requires admin scope plus a global grant and a strong `If-Match`; stale or missing returns 412 and `If-Match: *` returns 428. The body is optional (defaults: health_gate=true). Returns 202 with JobAccepted; the job outcome is observed via `/api/v2/jobs/{id}`.",
+        "operationId": "restoreBackup",
+        "parameters": [
+          {
+            "description": "Backup identifier matching `[A-Za-z0-9_-]{1,64}`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Strong configuration revision validator from `/api/v1/config/revision` (`rev-N` including quotes). Missing or stale returns 412; `*` returns 428.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BackupRestoreRequest"
+              }
+            }
+          },
+          "description": "Optional restore options; an empty body uses defaults (health_gate=true).",
+          "required": false
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobAccepted"
+                }
+              }
+            },
+            "description": "restore job accepted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Restore the managed effective configuration from a backup as a job",
+        "tags": [
+          "Backups"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/backups/{id}/verify": {
+      "post": {
+        "description": "Re-verify a stored backup: format, id, entry SHA-256 checks, TOML validity and credential-exclusion checks. Returns 200 with the checks; 400 when the stored backup is invalid or tampered.",
+        "operationId": "verifyBackup",
+        "parameters": [
+          {
+            "description": "Backup identifier matching `[A-Za-z0-9_-]{1,64}`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BackupVerifyView"
+                }
+              }
+            },
+            "description": "backup verified"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Verify backup integrity and configuration syntax",
+        "tags": [
+          "Backups"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/cache/purge": {
+      "post": {
+        "description": "Purge one exact cached URL identity for a vhost the token can access. Returns 200 even when the key is absent (`not_found: true`). Requires write scope and a vhost resource grant for the URL host; 503 when no cache purge source is available or cache is not configured.",
+        "operationId": "purgeCache",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CachePurgeRequest"
+              }
+            }
+          },
+          "description": "Absolute http(s) URL identity to purge.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CachePurgeView"
+                }
+              }
+            },
+            "description": "purge outcome; not_found=true is idempotent"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Purge one exact cached URL identity for an allowed vhost",
+        "tags": [
+          "Cache"
+        ],
+        "x-required-scope": "write"
+      }
+    },
+    "/api/v1/capabilities": {
+      "get": {
+        "description": "Effective build and configured capability report derived from real compiled features and the effective configuration.",
+        "operationId": "getCapabilities",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Capabilities"
+                }
+              }
+            },
+            "description": "effective capabilities"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Effective build/config capabilities",
+        "tags": [
+          "Capabilities"
+        ],
+        "x-required-scope": "read"
+      },
+      "head": {
+        "description": "Effective build and configured capability report derived from real compiled features and the effective configuration.",
+        "operationId": "headCapabilities",
+        "responses": {
+          "200": {
+            "description": "effective capabilities"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/capabilities (same status/headers, empty body)",
+        "tags": [
+          "Capabilities"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "read"
+      }
+    },
+    "/api/v1/config": {
+      "get": {
+        "description": "Effective managed configuration for the token's visible vhosts plus capabilities. The response carries a strong, permission-specific ETag over the exact body bytes; use `/api/v1/config/revision` for write preconditions.",
+        "operationId": "getConfig",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RuntimeConfig"
+                }
+              }
+            },
+            "description": "effective configuration for the token",
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag (SHA-256 over the exact response bytes) for this permission-filtered representation; not a revision validator for If-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Effective redacted config and revision ETag",
+        "tags": [
+          "Config"
+        ],
+        "x-required-scope": "read"
+      },
+      "head": {
+        "description": "Effective managed configuration for the token's visible vhosts plus capabilities. The response carries a strong, permission-specific ETag over the exact body bytes; use `/api/v1/config/revision` for write preconditions.",
+        "operationId": "headConfig",
+        "responses": {
+          "200": {
+            "description": "effective configuration for the token",
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag (SHA-256 over the exact response bytes) for this permission-filtered representation; not a revision validator for If-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/config (same status/headers, empty body)",
+        "tags": [
+          "Config"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "read"
+      }
+    },
+    "/api/v1/config/apply": {
+      "post": {
+        "description": "Enqueue a complete validated candidate as a durable `config.apply` job. Requires admin scope plus a global grant and a strong `If-Match` from `/api/v1/config/revision`; stale or missing returns 412 and `*` returns 428. Returns 202 with JobAccepted; 409 when another configuration job is active. Job execution, health gate and rollback outcome are reported by `/api/v2/jobs/{id}`.",
+        "operationId": "applyConfig",
+        "parameters": [
+          {
+            "description": "Strong configuration revision validator from `/api/v1/config/revision` (`rev-N` including quotes). Missing or stale returns 412; `*` returns 428.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigApplyRequest"
+              }
+            }
+          },
+          "description": "Complete candidate configuration and optional health-gate options.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobAccepted"
+                }
+              }
+            },
+            "description": "apply job accepted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Publish a complete validated candidate as an async job",
+        "tags": [
+          "Config"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/config/revision": {
+      "get": {
+        "description": "Strong configuration revision validator for `If-Match`, returned in the ETag header and as `revision` in the body. Writes built on a revision require this explicit validator; `If-Match: *` returns 428.",
+        "operationId": "getConfigRevision",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfigRevision"
+                }
+              }
+            },
+            "description": "current revision",
+            "headers": {
+              "ETag": {
+                "description": "Strong revision validator (`rev-N` including quotes); use it verbatim in If-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Strong configuration revision ETag for If-Match",
+        "tags": [
+          "Config"
+        ],
+        "x-required-scope": "read"
+      },
+      "head": {
+        "description": "Strong configuration revision validator for `If-Match`, returned in the ETag header and as `revision` in the body. Writes built on a revision require this explicit validator; `If-Match: *` returns 428.",
+        "operationId": "headConfigRevision",
+        "responses": {
+          "200": {
+            "description": "current revision",
+            "headers": {
+              "ETag": {
+                "description": "Strong revision validator (`rev-N` including quotes); use it verbatim in If-Match.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/config/revision (same status/headers, empty body)",
+        "tags": [
+          "Config"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "read"
+      }
+    },
+    "/api/v1/config/rollback": {
+      "post": {
+        "description": "Enqueue a rollback to a previous committed revision as a durable `config.rollback` job; `revision` defaults to current minus one and must be lower than current. Requires admin scope plus a global grant and a strong `If-Match`; stale or missing returns 412 and `*` returns 428. Returns 202 with JobAccepted; 409 when another configuration job is active.",
+        "operationId": "rollbackConfig",
+        "parameters": [
+          {
+            "description": "Strong configuration revision validator from `/api/v1/config/revision` (`rev-N` including quotes). Missing or stale returns 412; `*` returns 428.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigRollbackRequest"
+              }
+            }
+          },
+          "description": "Optional target revision and health-gate options; an empty JSON object rolls back to current minus one.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobAccepted"
+                }
+              }
+            },
+            "description": "rollback job accepted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Roll back to a previous committed revision as an async job",
+        "tags": [
+          "Config"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/config/validate": {
+      "post": {
+        "description": "Parse and validate candidate TOML without applying it. Returns 200 with `{valid: true}` on success; invalid TOML is 400. Requires write scope; no If-Match or job is involved.",
+        "operationId": "validateConfig",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfigValidateRequest"
+              }
+            }
+          },
+          "description": "Candidate configuration TOML text.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidationResult"
+                }
+              }
+            },
+            "description": "candidate is valid"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Parse and validate candidate TOML without applying it",
+        "tags": [
+          "Config"
+        ],
+        "x-required-scope": "write"
+      }
+    },
+    "/api/v1/config/vhosts": {
+      "get": {
+        "description": "List managed vhosts visible to the token's resource grants.",
+        "operationId": "listVhosts",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Vhost"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "managed vhosts visible to the token"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "List managed vhosts filtered by token resources",
+        "tags": [
+          "Vhosts"
+        ],
+        "x-required-scope": "read"
+      },
+      "head": {
+        "description": "List managed vhosts visible to the token's resource grants.",
+        "operationId": "headListVhosts",
+        "responses": {
+          "200": {
+            "description": "managed vhosts visible to the token"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/config/vhosts (same status/headers, empty body)",
+        "tags": [
+          "Vhosts"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "read"
+      },
+      "post": {
+        "description": "Create a managed vhost. Requires write scope and a vhost resource grant for the created domain. Returns 201 with the Vhost, a strong revision ETag and a Location header; 409 for a duplicate vhost, reload rejection or state conflict. `If-Match` is optional; when supplied it must be the strong current revision (`rev-N`).",
+        "operationId": "createVhost",
+        "parameters": [
+          {
+            "description": "Optional strong configuration revision validator from `/api/v1/config/revision` (`rev-N` including quotes). If supplied it must match the current revision; stale returns 412 and `*` returns 428.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VhostCreate"
+              }
+            }
+          },
+          "description": "Managed vhost to create; `domain` is required, `path` defaults to `/`.",
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Vhost"
+                }
+              }
+            },
+            "description": "vhost created",
+            "headers": {
+              "ETag": {
+                "description": "Strong revision validator (`rev-N` including quotes) for the committed revision.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Location": {
+                "description": "Canonical URL of the created vhost resource (`/api/v1/config/vhosts/{domain}`).",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Create a managed vhost (If-Match optional)",
+        "tags": [
+          "Vhosts"
+        ],
+        "x-required-scope": "write"
+      }
+    },
+    "/api/v1/config/vhosts/{domain}": {
+      "delete": {
+        "description": "Delete a managed vhost. Requires write scope, a vhost resource grant and a strong `If-Match`; missing/stale returns 412 and `*` returns 428. Returns the new Revision with a revision ETag.",
+        "operationId": "deleteVhost",
+        "parameters": [
+          {
+            "description": "Managed vhost domain (percent-decoded; must not be empty or contain `/`).",
+            "in": "path",
+            "name": "domain",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Strong configuration revision validator from `/api/v1/config/revision` (`rev-N` including quotes). Missing or stale returns 412; `*` returns 428.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Revision"
+                }
+              }
+            },
+            "description": "vhost deleted",
+            "headers": {
+              "ETag": {
+                "description": "Strong revision validator (`rev-N` including quotes) for the committed revision.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Delete a managed vhost; requires If-Match",
+        "tags": [
+          "Vhosts"
+        ],
+        "x-required-scope": "write"
+      },
+      "get": {
+        "description": "Read one managed vhost. A domain outside the token's resource grants is reported as 404.",
+        "operationId": "getVhost",
+        "parameters": [
+          {
+            "description": "Managed vhost domain (percent-decoded; must not be empty or contain `/`).",
+            "in": "path",
+            "name": "domain",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Vhost"
+                }
+              }
+            },
+            "description": "managed vhost"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Read one vhost",
+        "tags": [
+          "Vhosts"
+        ],
+        "x-required-scope": "read"
+      },
+      "head": {
+        "description": "Read one managed vhost. A domain outside the token's resource grants is reported as 404.",
+        "operationId": "headVhost",
+        "parameters": [
+          {
+            "description": "Managed vhost domain (percent-decoded; must not be empty or contain `/`).",
+            "in": "path",
+            "name": "domain",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "managed vhost"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/config/vhosts/{domain} (same status/headers, empty body)",
+        "tags": [
+          "Vhosts"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "read"
+      },
+      "patch": {
+        "description": "Patch path, root and/or upstream fields of a managed vhost. Requires write scope, a vhost resource grant and a strong `If-Match`; missing/stale returns 412 and `*` returns 428. Returns the updated Vhost with a revision ETag.",
+        "operationId": "patchVhost",
+        "parameters": [
+          {
+            "description": "Managed vhost domain (percent-decoded; must not be empty or contain `/`).",
+            "in": "path",
+            "name": "domain",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Strong configuration revision validator from `/api/v1/config/revision` (`rev-N` including quotes). Missing or stale returns 412; `*` returns 428.",
+            "in": "header",
+            "name": "If-Match",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VhostPatch"
+              }
+            }
+          },
+          "description": "Fields to patch; at least one of `path`, `root` or `upstream` must be supplied.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Vhost"
+                }
+              }
+            },
+            "description": "updated vhost",
+            "headers": {
+              "ETag": {
+                "description": "Strong revision validator (`rev-N` including quotes) for the committed revision.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Patch path/root/upstream; requires If-Match",
+        "tags": [
+          "Vhosts"
+        ],
+        "x-required-scope": "write"
+      }
+    },
+    "/api/v1/drain": {
+      "post": {
+        "description": "Stop accepting new connections and drain, as reported by the runtime control port. Requires admin scope plus a global grant; 503 when the drain request is rejected.",
+        "operationId": "drainServer",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Revision"
+                }
+              }
+            },
+            "description": "drain outcome"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Stop accepting new connections and drain",
+        "tags": [
+          "Operations"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "description": "Runtime health derived from the real runtime status and committed revision. Returns 503 with a Health body when the process reports `not_ready`.",
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            },
+            "description": "process is ready"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Health"
+                }
+              }
+            },
+            "description": "Process reports not_ready; the body is Health. Control API connection-limit rejections also use 503 but carry ControlApiError and Retry-After: 1."
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Process health",
+        "tags": [
+          "Health"
+        ],
+        "x-required-scope": "read"
+      },
+      "head": {
+        "description": "Runtime health derived from the real runtime status and committed revision. Returns 503 with a Health body when the process reports `not_ready`.",
+        "operationId": "headHealth",
+        "responses": {
+          "200": {
+            "description": "process is ready"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "description": "Process reports not_ready; the body is Health. Control API connection-limit rejections also use 503 but carry ControlApiError and Retry-After: 1."
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/health (same status/headers, empty body)",
+        "tags": [
+          "Health"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "read"
+      }
+    },
+    "/api/v1/live": {
+      "get": {
+        "description": "Unauthenticated liveness probe. Returns `status: live` whenever the control API accepts the connection; the token is not required.",
+        "operationId": "getLive",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveResponse"
+                }
+              }
+            },
+            "description": "process is live"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [],
+        "summary": "Liveness (no token)",
+        "tags": [
+          "Health"
+        ]
+      },
+      "head": {
+        "description": "Unauthenticated liveness probe. Returns `status: live` whenever the control API accepts the connection; the token is not required.",
+        "operationId": "headLive",
+        "responses": {
+          "200": {
+            "description": "process is live"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [],
+        "summary": "HEAD mirror of /api/v1/live (same status/headers, empty body)",
+        "tags": [
+          "Health"
+        ],
+        "x-head-mirror-of": "GET"
+      }
+    },
+    "/api/v1/logs": {
+      "get": {
+        "description": "Paginated access-log entries, newest first, filtered by token resource grants. `offset` defaults to 0 and must be <= 10000; `limit` defaults to 100 and is clamped to 1..=200. Reads only the configured `[logging.file]` source.",
+        "operationId": "listLogs",
+        "parameters": [
+          {
+            "description": "Zero-based offset into the newest-first filtered entries. Defaults to 0; values above 10000 are rejected with 400.",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 10000,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Maximum entries to return. Defaults to 100; values are clamped to 1..=200.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogsPage"
+                }
+              }
+            },
+            "description": "page of access-log entries"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Paginated resource-filtered access logs",
+        "tags": [
+          "Logs"
+        ],
+        "x-required-scope": "read"
+      },
+      "head": {
+        "description": "Paginated access-log entries, newest first, filtered by token resource grants. `offset` defaults to 0 and must be <= 10000; `limit` defaults to 100 and is clamped to 1..=200. Reads only the configured `[logging.file]` source.",
+        "operationId": "headListLogs",
+        "parameters": [
+          {
+            "description": "Zero-based offset into the newest-first filtered entries. Defaults to 0; values above 10000 are rejected with 400.",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 10000,
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Maximum entries to return. Defaults to 100; values are clamped to 1..=200.",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "page of access-log entries"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/logs (same status/headers, empty body)",
+        "tags": [
+          "Logs"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "read"
+      }
+    },
+    "/api/v1/logs/stream": {
+      "get": {
+        "description": "Authenticated SSE tail of access-log entries. `Last-Event-ID` is an `inode:offset` cursor; an invalid or stale cursor emits a `gap` and replays the current file from its start. Event names: `log` (access entry), `waf.blocked` (access entry whose outcome is `waf_block`), `gap` (file rotated/truncated/rewritten or unavailable), `auth` (token revoked or expired; ends the stream). `: keepalive` comments are sent every 15 seconds. Requires read scope; at most 8 concurrent stream consumers (503 when exhausted).",
+        "operationId": "streamLogs",
+        "parameters": [
+          {
+            "description": "Opaque `inode:offset` cursor from a previous log event's `id:`. Invalid or stale cursors are ignored and a `gap` event is emitted before replaying the current file.",
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "description": "SSE frames. Event names: `log` (a LogEntry JSON object), `waf.blocked` (a LogEntry JSON object whose outcome is `waf_block`), `gap` (JSON with `lost: true` and a reason), `auth` (JSON with a reason; the stream then closes). `id:` is the `inode:offset` cursor. Keepalive comments (`: keepalive`) are emitted every 15 seconds.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Access-log event stream (`Content-Type: text/event-stream`, `Cache-Control: no-store`, `x-accel-buffering: no`)."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Authenticated SSE stream of access-log entries",
+        "tags": [
+          "Logs"
+        ],
+        "x-required-scope": "read"
+      }
+    },
+    "/api/v1/metrics": {
+      "get": {
+        "description": "Global process metrics rendered by the real metrics module. Requires admin scope plus a global grant; 503 when the metrics module is not enabled or its source is unavailable.",
+        "operationId": "getMetrics",
+        "responses": {
+          "200": {
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Prometheus/OpenMetrics text exposition (`text/plain; version=0.0.4; charset=utf-8`)."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Global process metrics from the real metrics module (Prometheus text)",
+        "tags": [
+          "Metrics"
+        ],
+        "x-required-scope": "admin"
+      },
+      "head": {
+        "description": "Global process metrics rendered by the real metrics module. Requires admin scope plus a global grant; 503 when the metrics module is not enabled or its source is unavailable.",
+        "operationId": "headMetrics",
+        "responses": {
+          "200": {
+            "description": "Prometheus/OpenMetrics text exposition (`text/plain; version=0.0.4; charset=utf-8`)."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/metrics (same status/headers, empty body)",
+        "tags": [
+          "Metrics"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/openapi.json": {
+      "get": {
+        "description": "This OpenAPI 3.1.1 document, generated by the running binary from the implemented route table.",
+        "operationId": "getOpenApiDocument",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "OpenAPI 3.1.1 document; also available as the generated artifact docs/control-api/openapi-v2.json.",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "OpenAPI 3.1.1 document for the implemented Admin API routes"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "This OpenAPI document",
+        "tags": [
+          "Contract"
+        ],
+        "x-required-scope": "read"
+      },
+      "head": {
+        "description": "This OpenAPI 3.1.1 document, generated by the running binary from the implemented route table.",
+        "operationId": "headOpenApiDocument",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1.1 document for the implemented Admin API routes"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/openapi.json (same status/headers, empty body)",
+        "tags": [
+          "Contract"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "read"
+      }
+    },
+    "/api/v1/reload": {
+      "post": {
+        "description": "Reload the managed effective configuration without changing the committed revision. Requires admin scope plus a global grant; 409 when the runtime rejects the reload; 503 when the reload outcome is unavailable or rollback failed.",
+        "operationId": "reloadConfig",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Revision"
+                }
+              }
+            },
+            "description": "reload outcome"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Reload the effective config",
+        "tags": [
+          "Operations"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/shutdown": {
+      "post": {
+        "description": "Request graceful shutdown through the runtime control port. Requires admin scope plus a global grant; 503 when the shutdown request is rejected.",
+        "operationId": "shutdownServer",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Revision"
+                }
+              }
+            },
+            "description": "shutdown outcome"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Request graceful shutdown",
+        "tags": [
+          "Operations"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/stats": {
+      "get": {
+        "description": "Runtime counters and version. Requires read scope and a global grant (`*` or `global`); a resource-scoped token receives 403.",
+        "operationId": "getStats",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stats"
+                }
+              }
+            },
+            "description": "process stats"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Process stats",
+        "tags": [
+          "Stats"
+        ],
+        "x-required-scope": "read"
+      },
+      "head": {
+        "description": "Runtime counters and version. Requires read scope and a global grant (`*` or `global`); a resource-scoped token receives 403.",
+        "operationId": "headStats",
+        "responses": {
+          "200": {
+            "description": "process stats"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/stats (same status/headers, empty body)",
+        "tags": [
+          "Stats"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "read"
+      }
+    },
+    "/api/v1/tls/acme/issue": {
+      "post": {
+        "description": "Request real ACME issuance/renewal for a server whose `[tls.acme]` block is enabled, as an async `cert.issue` job. Requires admin scope plus a global grant; returns 202 with JobAccepted; 404 when the server index is unknown; 409 when another configuration job is active.",
+        "operationId": "issueAcmeCertificate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcmeIssueRequest"
+              }
+            }
+          },
+          "description": "Target server index and optional force flag.",
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobAccepted"
+                }
+              }
+            },
+            "description": "ACME issue job accepted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Request real ACME issuance/renewal as an async job",
+        "tags": [
+          "Certificates"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/tls/certificates": {
+      "get": {
+        "description": "List configured TLS certificates with public metadata only (no private key material). Token resource grants filter the returned domains.",
+        "operationId": "listCertificates",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/CertificateView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "configured certificates with public metadata"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "List configured TLS certificates (public metadata only)",
+        "tags": [
+          "Certificates"
+        ],
+        "x-required-scope": "read"
+      },
+      "head": {
+        "description": "List configured TLS certificates with public metadata only (no private key material). Token resource grants filter the returned domains.",
+        "operationId": "headListCertificates",
+        "responses": {
+          "200": {
+            "description": "configured certificates with public metadata"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/tls/certificates (same status/headers, empty body)",
+        "tags": [
+          "Certificates"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "read"
+      },
+      "post": {
+        "description": "Validate certificate/key/chain material, store it 0600 and optionally activate it on `activate_server` through the durable config transaction. Requires admin scope plus a global grant. Returns 200 with CertificateOperation (`action` is `import` or `import.activate`). When `activate_server` is set, `If-Match` is required; stale/missing returns 412 and `If-Match: *` returns 428.",
+        "operationId": "importCertificate",
+        "parameters": [
+          {
+            "description": "Required when `activate_server` is set, and then must be the strong configuration revision validator from `/api/v1/config/revision` (`rev-N` including quotes). Ignored for a validate-and-store-only import. Stale returns 412; `*` with activation returns 428.",
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CertificateImportRequest"
+              }
+            }
+          },
+          "description": "Certificate, optional chain, private key and optional activation/health-gate options.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CertificateOperation"
+                }
+              }
+            },
+            "description": "certificate validation/import outcome"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "428": {
+            "$ref": "#/components/responses/PreconditionRequired"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Validate, store (0600) and optionally activate an imported certificate",
+        "tags": [
+          "Certificates"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/tls/certificates/{id}/renew": {
+      "post": {
+        "description": "Force ACME renewal for the configured certificate identified by fingerprint or id, as an async `cert.issue` job. Requires admin scope plus a global grant; returns 202 with JobAccepted; 404 when the certificate is unknown; 409 when another configuration job is active.",
+        "operationId": "renewCertificate",
+        "parameters": [
+          {
+            "description": "Certificate fingerprint or configured certificate id (percent-decoded; must not contain `/`).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobAccepted"
+                }
+              }
+            },
+            "description": "ACME renew job accepted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Force ACME renewal of a configured certificate as a job",
+        "tags": [
+          "Certificates"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/tls/certificates/{id}/revoke": {
+      "post": {
+        "description": "Revoke the configured certificate at its ACME CA as an async `cert.revoke` job. Requires admin scope plus a global grant; returns 202 with JobAccepted; 404 when the certificate is unknown; 409 when another configuration job is active.",
+        "operationId": "revokeCertificate",
+        "parameters": [
+          {
+            "description": "Certificate fingerprint or configured certificate id (percent-decoded; must not contain `/`).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobAccepted"
+                }
+              }
+            },
+            "description": "ACME revoke job accepted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Revoke the configured certificate at the ACME CA as a job",
+        "tags": [
+          "Certificates"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/upstreams": {
+      "get": {
+        "description": "List upstream members filtered to upstreams whose vhosts the token can access. Requires admin scope; a global grant is not required.",
+        "operationId": "listUpstreamMembers",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/UpstreamMember"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "visible upstream members"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "List upstream members visible to this admin identity",
+        "tags": [
+          "Upstreams"
+        ],
+        "x-required-scope": "admin"
+      },
+      "head": {
+        "description": "List upstream members filtered to upstreams whose vhosts the token can access. Requires admin scope; a global grant is not required.",
+        "operationId": "headListUpstreamMembers",
+        "responses": {
+          "200": {
+            "description": "visible upstream members"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/upstreams (same status/headers, empty body)",
+        "tags": [
+          "Upstreams"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/upstreams/{name}": {
+      "get": {
+        "description": "List one upstream's members after the resource ownership check. Requires admin scope; a global grant is not required.",
+        "operationId": "listUpstreamMembersForUpstream",
+        "parameters": [
+          {
+            "description": "Upstream name (percent-decoded; must not be empty or contain `/`).",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/UpstreamMember"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "upstream members"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "List one upstream's members",
+        "tags": [
+          "Upstreams"
+        ],
+        "x-required-scope": "admin"
+      },
+      "head": {
+        "description": "List one upstream's members after the resource ownership check. Requires admin scope; a global grant is not required.",
+        "operationId": "headListUpstreamMembersForUpstream",
+        "parameters": [
+          {
+            "description": "Upstream name (percent-decoded; must not be empty or contain `/`).",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "upstream members"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/upstreams/{name} (same status/headers, empty body)",
+        "tags": [
+          "Upstreams"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/upstreams/{name}/members/{id}": {
+      "patch": {
+        "description": "Hot enable/disable or set the weight of an upstream member. The patch must set `enabled` and/or `weight`; weight is capped at 100000. Requires admin scope and vhost ownership of the upstream; a global grant is not required.",
+        "operationId": "patchUpstreamMember",
+        "parameters": [
+          {
+            "description": "Upstream name (percent-decoded; must not be empty or contain `/`).",
+            "in": "path",
+            "name": "name",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Upstream endpoint/member id (percent-decoded; must not be empty, contain `/` or exceed 256 characters).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpstreamMemberPatch"
+              }
+            }
+          },
+          "description": "Member patch; `enabled` and/or `weight` must be present.",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpstreamMember"
+                }
+              }
+            },
+            "description": "updated member"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Hot enable/disable or weight an upstream member",
+        "tags": [
+          "Upstreams"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v1/version": {
+      "get": {
+        "description": "Build metadata and supported API versions from the capabilities report.",
+        "operationId": "getVersion",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionInfo"
+                }
+              }
+            },
+            "description": "build and API versions"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Build and API versions",
+        "tags": [
+          "Capabilities"
+        ],
+        "x-required-scope": "read"
+      },
+      "head": {
+        "description": "Build metadata and supported API versions from the capabilities report.",
+        "operationId": "headVersion",
+        "responses": {
+          "200": {
+            "description": "build and API versions"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v1/version (same status/headers, empty body)",
+        "tags": [
+          "Capabilities"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "read"
+      }
+    },
+    "/api/v2/audit": {
+      "get": {
+        "description": "Read append-only hash-chained audit records, oldest-to-newest from the oldest retained segment, up to 200 records. Requires admin scope plus a global grant.",
+        "operationId": "listAuditRecords",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/AuditRecord"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "audit records"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Read the append-only audit chain",
+        "tags": [
+          "Audit"
+        ],
+        "x-required-scope": "admin"
+      },
+      "head": {
+        "description": "Read append-only hash-chained audit records, oldest-to-newest from the oldest retained segment, up to 200 records. Requires admin scope plus a global grant.",
+        "operationId": "headListAuditRecords",
+        "responses": {
+          "200": {
+            "description": "audit records"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v2/audit (same status/headers, empty body)",
+        "tags": [
+          "Audit"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v2/audit/export": {
+      "get": {
+        "description": "Export audit records as NDJSON (`application/x-ndjson`), one AuditRecord per line, up to 1000 records oldest-to-newest from the oldest retained segment. Requires admin scope plus a global grant.",
+        "operationId": "exportAuditRecords",
+        "responses": {
+          "200": {
+            "content": {
+              "application/x-ndjson": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Newline-delimited AuditRecord JSON objects (up to 1000 records, oldest-to-newest from the oldest retained segment)."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Export audit records as NDJSON",
+        "tags": [
+          "Audit"
+        ],
+        "x-required-scope": "admin"
+      },
+      "head": {
+        "description": "Export audit records as NDJSON (`application/x-ndjson`), one AuditRecord per line, up to 1000 records oldest-to-newest from the oldest retained segment. Requires admin scope plus a global grant.",
+        "operationId": "headExportAuditRecords",
+        "responses": {
+          "200": {
+            "description": "Newline-delimited AuditRecord JSON objects (up to 1000 records, oldest-to-newest from the oldest retained segment)."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v2/audit/export (same status/headers, empty body)",
+        "tags": [
+          "Audit"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v2/events/stream": {
+      "get": {
+        "description": "Authenticated SSE stream of audit-event projections (public fields only, no diff/secrets). Requires admin scope; the GET route also checks read scope. A global grant is not required; vhost resources are filtered by token grants. `Last-Event-ID` is an audit sequence number; invalid values are ignored. Event names: `config.changed`, `health.changed`, `cert.expiring`, `backup.finished`, `job.cancelled`, `job.finished`, `waf.blocked`, `audit`, plus `gap` (source unavailable or rotated) and `auth` (token revoked/expired; ends the stream).",
+        "operationId": "streamAuditEvents",
+        "parameters": [
+          {
+            "description": "Audit sequence number to resume after. Invalid values are ignored.",
+            "in": "header",
+            "name": "Last-Event-ID",
+            "required": false,
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/event-stream": {
+                "description": "SSE frames. Event names: `config.changed`, `health.changed`, `cert.expiring`, `backup.finished`, `job.cancelled`, `job.finished`, `waf.blocked`, `audit` (unmapped actions), `gap` (JSON with `lost: true` and a reason) and `auth` (JSON with a reason; the stream then closes). Audit event frames carry an `id:` equal to the audit seq and a JSON object with the public projection fields `seq`, `ts_unix`, `actor`, `role`, `action`, `resource`, `result` and `event`; `gap`/`auth` frames carry only their reason fields.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Audit event stream (`Content-Type: text/event-stream`, `Cache-Control: no-store`, `x-accel-buffering: no`)."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Authenticated SSE stream of audit events (public fields only)",
+        "tags": [
+          "Events"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v2/jobs/{id}": {
+      "get": {
+        "description": "Read durable async job state and the real result (revision/generation or error). Requires admin scope plus a global grant; 404 for an unknown job id.",
+        "operationId": "getJob",
+        "parameters": [
+          {
+            "description": "Job identifier returned by a 202 response; must not be empty or contain `/`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobView"
+                }
+              }
+            },
+            "description": "job state"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Read async job state and real result",
+        "tags": [
+          "Jobs"
+        ],
+        "x-required-scope": "admin"
+      },
+      "head": {
+        "description": "Read durable async job state and the real result (revision/generation or error). Requires admin scope plus a global grant; 404 for an unknown job id.",
+        "operationId": "headJob",
+        "parameters": [
+          {
+            "description": "Job identifier returned by a 202 response; must not be empty or contain `/`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "job state"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v2/jobs/{id} (same status/headers, empty body)",
+        "tags": [
+          "Jobs"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v2/jobs/{id}/cancel": {
+      "post": {
+        "description": "Request cancellation of a job. A pending job becomes `cancelled`; a running job gets `cancel_requested: true` and is rolled back before the commit point. Requires admin scope plus a global grant; 409 for an already terminal job.",
+        "operationId": "cancelJob",
+        "parameters": [
+          {
+            "description": "Job identifier returned by a 202 response; must not be empty or contain `/`.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobView"
+                }
+              }
+            },
+            "description": "job after cancellation request"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Request cancellation; effective before the commit point",
+        "tags": [
+          "Jobs"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v2/tokens": {
+      "get": {
+        "description": "List token metadata; secrets are never returned. Requires admin scope plus a global grant.",
+        "operationId": "listTokens",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/TokenView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "token metadata without secrets"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "List token metadata (never secrets)",
+        "tags": [
+          "Tokens"
+        ],
+        "x-required-scope": "admin"
+      },
+      "head": {
+        "description": "List token metadata; secrets are never returned. Requires admin scope plus a global grant.",
+        "operationId": "headListTokens",
+        "responses": {
+          "200": {
+            "description": "token metadata without secrets"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v2/tokens (same status/headers, empty body)",
+        "tags": [
+          "Tokens"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "admin"
+      },
+      "post": {
+        "description": "Create a bearer token; the secret is returned once in the 201 body and is never listed. Requires admin scope plus a global grant. `role` defaults to `viewer`, `resources` to `[*]`, and `scopes` to the role defaults; explicit scopes are validated against the role.",
+        "operationId": "createToken",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TokenCreate"
+              }
+            }
+          },
+          "description": "Token metadata; the secret is generated by the server.",
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenSecret"
+                }
+              }
+            },
+            "description": "token created; secret is shown once"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Create a token; the secret is returned once",
+        "tags": [
+          "Tokens"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v2/tokens/{id}": {
+      "delete": {
+        "description": "Revoke a token by id; returns the updated TokenView. Requires admin scope plus a global grant; 404 when unknown.",
+        "operationId": "revokeToken",
+        "parameters": [
+          {
+            "description": "Token identifier (percent-decoded; must not be empty or contain `/`).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenView"
+                }
+              }
+            },
+            "description": "revoked token metadata"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Revoke a token",
+        "tags": [
+          "Tokens"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v2/tokens/{id}/rotate": {
+      "post": {
+        "description": "Rotate a token, returning the new secret once; a revoked token cannot be rotated (400). Requires admin scope plus a global grant; 404 when unknown.",
+        "operationId": "rotateToken",
+        "parameters": [
+          {
+            "description": "Token identifier (percent-decoded; must not be empty or contain `/`).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenSecret"
+                }
+              }
+            },
+            "description": "token rotated; new secret is shown once"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Rotate a token; the new secret is returned once",
+        "tags": [
+          "Tokens"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v2/webhooks": {
+      "get": {
+        "description": "List audit webhook subscriptions. Secrets and CA material are redacted. Requires admin scope plus a global grant.",
+        "operationId": "listWebhooks",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/WebhookView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "webhook subscriptions without secrets"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "List audit webhook subscriptions (secrets redacted)",
+        "tags": [
+          "Webhooks"
+        ],
+        "x-required-scope": "admin"
+      },
+      "head": {
+        "description": "List audit webhook subscriptions. Secrets and CA material are redacted. Requires admin scope plus a global grant.",
+        "operationId": "headListWebhooks",
+        "responses": {
+          "200": {
+            "description": "webhook subscriptions without secrets"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v2/webhooks (same status/headers, empty body)",
+        "tags": [
+          "Webhooks"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "admin"
+      },
+      "post": {
+        "description": "Create an HTTP audit webhook. The HMAC signing secret is returned only once in the 201 body and is never listed again. `http` URLs require `allow_http: true`; `https` URLs reject `allow_http: true`. Requires admin scope plus a global grant.",
+        "operationId": "createWebhook",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WebhookCreate"
+              }
+            }
+          },
+          "description": "Webhook subscription and transport policy.",
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebhookCreated"
+                }
+              }
+            },
+            "description": "webhook created; secret is shown once"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "408": {
+            "$ref": "#/components/responses/RequestTimeout"
+          },
+          "413": {
+            "$ref": "#/components/responses/PayloadTooLarge"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Create an HTTP audit webhook; secret returned once",
+        "tags": [
+          "Webhooks"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v2/webhooks/{id}": {
+      "delete": {
+        "description": "Delete a webhook subscription and its queued deliveries. Requires admin scope plus a global grant; 404 when the webhook id is unknown.",
+        "operationId": "deleteWebhook",
+        "parameters": [
+          {
+            "description": "Webhook identifier (percent-decoded; must not be empty or contain `/`).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeleteResult"
+                }
+              }
+            },
+            "description": "webhook deleted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Delete a webhook subscription",
+        "tags": [
+          "Webhooks"
+        ],
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v2/webhooks/{id}/deliveries": {
+      "get": {
+        "description": "List durable pending/failed deliveries for a webhook. An unknown webhook id returns an empty list. Requires admin scope plus a global grant.",
+        "operationId": "listWebhookDeliveries",
+        "parameters": [
+          {
+            "description": "Webhook identifier (percent-decoded; must not be empty or contain `/`).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DeliveryView"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "durable deliveries for the webhook"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "List durable pending/failed deliveries for a webhook",
+        "tags": [
+          "Webhooks"
+        ],
+        "x-required-scope": "admin"
+      },
+      "head": {
+        "description": "List durable pending/failed deliveries for a webhook. An unknown webhook id returns an empty list. Requires admin scope plus a global grant.",
+        "operationId": "headListWebhookDeliveries",
+        "parameters": [
+          {
+            "description": "Webhook identifier (percent-decoded; must not be empty or contain `/`).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "durable deliveries for the webhook"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "HEAD mirror of /api/v2/webhooks/{id}/deliveries (same status/headers, empty body)",
+        "tags": [
+          "Webhooks"
+        ],
+        "x-head-mirror-of": "GET",
+        "x-required-scope": "admin"
+      }
+    },
+    "/api/v2/webhooks/{id}/deliveries/{delivery_id}/retry": {
+      "post": {
+        "description": "Requeue a failed webhook delivery with its original delivery id and bytes. A missing webhook returns 404; a delivery that is not failed (or does not exist) returns 400. Requires admin scope plus a global grant.",
+        "operationId": "retryWebhookDelivery",
+        "parameters": [
+          {
+            "description": "Webhook identifier (percent-decoded; must not be empty or contain `/`).",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          {
+            "description": "Delivery identifier (percent-decoded; must not be empty or contain `/`; format `<webhook_id>:<audit_seq>`).",
+            "in": "path",
+            "name": "delivery_id",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeliveryView"
+                }
+              }
+            },
+            "description": "requeued delivery"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "ServerToken": []
+          }
+        ],
+        "summary": "Requeue a failed webhook delivery with the same delivery id",
+        "tags": [
+          "Webhooks"
+        ],
+        "x-required-scope": "admin"
+      }
+    }
+  },
+  "security": [
+    {
+      "ServerToken": []
+    }
+  ],
+  "servers": [
+    {
+      "description": "Unix socket or loopback TCP; loopback only",
+      "url": "http://localhost"
+    }
+  ],
+  "tags": [
+    {
+      "description": "Liveness and runtime health",
+      "name": "Health"
+    },
+    {
+      "description": "Process stats",
+      "name": "Stats"
+    },
+    {
+      "description": "Build, version and effective capability reporting",
+      "name": "Capabilities"
+    },
+    {
+      "description": "The runtime OpenAPI document",
+      "name": "Contract"
+    },
+    {
+      "description": "Upstream member visibility and hot updates",
+      "name": "Upstreams"
+    },
+    {
+      "description": "Targeted cache purge",
+      "name": "Cache"
+    },
+    {
+      "description": "Global Prometheus metrics",
+      "name": "Metrics"
+    },
+    {
+      "description": "Access-log pagination and SSE tailing",
+      "name": "Logs"
+    },
+    {
+      "description": "Configuration backups, verification and restore jobs",
+      "name": "Backups"
+    },
+    {
+      "description": "Certificate inventory, import and ACME jobs",
+      "name": "Certificates"
+    },
+    {
+      "description": "Configuration validation, apply, rollback and revision preconditions",
+      "name": "Config"
+    },
+    {
+      "description": "Managed virtual-host CRUD",
+      "name": "Vhosts"
+    },
+    {
+      "description": "Reload, drain and shutdown",
+      "name": "Operations"
+    },
+    {
+      "description": "Durable async job state and cancellation",
+      "name": "Jobs"
+    },
+    {
+      "description": "Bearer token lifecycle",
+      "name": "Tokens"
+    },
+    {
+      "description": "Append-only hash-chained audit records",
+      "name": "Audit"
+    },
+    {
+      "description": "Authenticated audit-event SSE stream",
+      "name": "Events"
+    },
+    {
+      "description": "Durable audit webhook subscriptions and deliveries",
+      "name": "Webhooks"
+    }
+  ],
+  "x-versioning": {
+    "deprecation": "legacy flat token remains operator-only for one release",
+    "v1": "frozen compatibility surface",
+    "v2": "tokens, audit, jobs, webhooks and audit events live under /api/v2; resource paths are also available under /api/v2 as aliases"
+  }
+}

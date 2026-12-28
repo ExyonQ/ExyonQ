@@ -49,6 +49,22 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: validate published TOML examples
         run: bash scripts/gates/config-examples-validate.sh
+      - name: build contract-gate binaries
+        run: cargo build --locked -p exyonq -p exyonqctl -p exyonq-compat-cli
+      - name: FIX-15 contract gates
+        env:
+          EXYONQ_BIN: target/debug/exyonq
+          EXYONQCTL_BIN: target/debug/exyonqctl
+          EXYONQ_COMPAT_BIN: target/debug/exyonq-compat
+        run: |
+          bash scripts/gates/q13-docs-audit.sh
+          bash scripts/gates/migration-corpus-gate.sh
+          bash scripts/gates/migration-corpus-gate.sh --selftest
+          bash scripts/gates/compat-matrices-gate.sh
+          bash scripts/gates/compat-matrices-gate.sh --selftest
+          bash scripts/gates/config-compat-promise-gate.sh
+          bash scripts/gates/docs-claims-consistency.sh
+          bash scripts/gates/docs-claims-consistency.sh --selftest
       - name: install nextest
         uses: taiki-e/install-action@599db1c4ae1189bda3d02a890b7ede4888c9d8f5 # nextest
       - name: test

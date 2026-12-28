@@ -23,7 +23,6 @@ socket2 = "0.6"
 default = ["http3-provider-s2n"]
 http3-provider-quinn-legacy = ["exyonq-core/http3-provider-quinn-legacy"]
 http3-provider-s2n = ["exyonq-core/http3-provider-s2n"]
-http3-provider-quiche = ["exyonq-core/http3-provider-quiche"]
 
 [dev-dependencies]
 exyonq-mod-static = { workspace = true }

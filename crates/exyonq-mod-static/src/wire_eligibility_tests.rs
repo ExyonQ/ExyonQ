@@ -89,6 +89,25 @@ mod linux {
     }
 
     #[test]
+    fn epoll_sendfile_declines_multipart_range_to_hyper() {
+        // FIX-12: the FSM cannot emit multipart; multi-range must take Hyper.
+        assert!(!wire_eligibility::epoll_sendfile_eligible(
+            b"GET /site/1k.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1,4-5\r\n\r\n"
+        ));
+        // Single range and no range keep the streaming/sendfile path.
+        assert!(wire_eligibility::epoll_sendfile_eligible(
+            b"GET /site/1k.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1\r\n\r\n"
+        ));
+        assert!(wire_eligibility::epoll_sendfile_eligible(
+            b"GET /site/1k.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-\r\n\r\n"
+        ));
+        // Two Range header fields are ignored by the parser → full 200 stays here.
+        assert!(wire_eligibility::epoll_sendfile_eligible(
+            b"GET /site/1k.bin HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-1\r\nRange: bytes=4-5\r\n\r\n"
+        ));
+    }
+
+    #[test]
     fn epoll_sendfile_eligible_denies_sensitive_request_paths() {
         for head in [
             b"GET /.env HTTP/1.1\r\nHost: localhost\r\n\r\n".as_slice(),

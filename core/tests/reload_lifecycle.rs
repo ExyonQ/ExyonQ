@@ -125,7 +125,7 @@ fn write_config_with_proxy_protocol(path: &std::path::Path, enabled: bool) {
 [[server]]
 listen = "127.0.0.1:8080"
 routes = ["site"]
-proxy_protocol = {{ enabled = {enabled} }}
+proxy_protocol = {{ enabled = {enabled}, allow_any = {enabled} }}
 
 [[route]]
 name = "site"

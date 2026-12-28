@@ -27,8 +27,9 @@ use crate::config::AppConfig;
 use arc_swap::ArcSwap;
 use exyonq_waf_api::{
     BodyInspectionState, ChallengeVerifyResult, EmptyHeaders, HeaderView, NopWafEngine,
-    WafAbuseGate, WafAction, WafChallengeHandler, WafDecision, WafEngine, WafPhase, WafRequest,
-    WafResponse, RULE_ID_REQUEST_BODY_INVALID,
+    WafAbuseGate, WafAction, WafChallengeHandler, WafDecision, WafEngine, WafGeoContext, WafPhase,
+    WafRequest, WafResponse, WafResponseOverride, WafTransactionState, WafViolation,
+    RULE_ID_REQUEST_BODY_INVALID,
 };
 use http::HeaderMap;
 use std::net::IpAddr;
@@ -269,6 +270,52 @@ impl HeaderView for PairsHeaderView<'_> {
     }
 }
 
+/// FIX-10: request view that adds the connection's verified mTLS identity to
+/// the borrowed header view handed to the WAF engine.
+///
+/// The identity comes from [`crate::tls_identity_context`] (connection-scoped,
+/// server-derived). It is exposed through the WAF request view, never through a
+/// header: `get("tls.cn")` cannot see it and a client header named like an
+/// identity field is an ordinary header.
+pub(crate) struct IdentityHeaderView<'a> {
+    pub(crate) headers: &'a dyn HeaderView,
+    pub(crate) identity: Option<Arc<exyonq_module_api::tls_identity::TlsPeerIdentity>>,
+}
+
+impl HeaderView for IdentityHeaderView<'_> {
+    fn get(&self, name: &str) -> Option<&[u8]> {
+        self.headers.get(name)
+    }
+
+    fn for_each(&self, f: &mut dyn FnMut(&[u8], &[u8])) {
+        self.headers.for_each(f);
+    }
+
+    fn peer_identity(&self) -> Option<exyonq_waf_api::WafClientIdentity<'_>> {
+        self.identity
+            .as_deref()
+            .map(|identity| exyonq_waf_api::WafClientIdentity {
+                subject: &identity.subject,
+                common_name: identity.common_name.as_deref(),
+                san_dns: &identity.san_dns,
+                san_ip: &identity.san_ip,
+                san_email: &identity.san_email,
+                san_uri: &identity.san_uri,
+                fingerprint_sha256: &identity.fingerprint_sha256,
+            })
+    }
+}
+
+/// FIX-10: build the identity-aware view for the current connection. Returns
+/// the plain view semantics when the connection has no verified client cert
+/// (all identity lookups answer "absent").
+pub(crate) fn identity_view<'a>(headers: &'a dyn HeaderView) -> IdentityHeaderView<'a> {
+    IdentityHeaderView {
+        headers,
+        identity: crate::tls_identity_context::current(),
+    }
+}
+
 /// Parse a trusted peer IP string (already host-resolved; may be `ip:port` for IPv4).
 pub fn parse_client_ip(raw: Option<&str>) -> IpAddr {
     raw.and_then(|s| {
@@ -420,7 +467,15 @@ pub struct WafReject {
     pub retry_after_secs: Option<u32>,
     pub set_cookie: Option<String>,
     pub location: Option<String>,
+    /// `action = "444"`: close the connection/stream without writing any HTTP
+    /// response. The host must never send a literal `HTTP 444` status.
+    pub close_without_response: bool,
 }
+
+/// Extension marking a WAF `444` decision: the HTTP layer must close the
+/// connection/stream without writing any response bytes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WafCloseConnection;
 
 /// Result of a host-side WAF check.
 pub enum WafHookResult {
@@ -443,12 +498,35 @@ fn finish(
 ) -> WafHookResult {
     emit_decision(phase, &decision, ctx.clone());
     if enforce && decision.is_blocking() {
-        let rule_id = decision
+        // Terminal response overrides (`redirect`/`status`/`444`) are carried by
+        // the native rule hit. Choose the highest-priority override among the
+        // hits whose strongest action won; ties keep the first hit in evaluation
+        // order. In monitor/log mode the block branch is not entered, so no
+        // override is ever emitted.
+        let override_hit: Option<(&WafResponseOverride, &WafViolation)> = decision
             .violations
-            .first()
-            .map(|violation| violation.rule_id.as_str().to_string());
+            .iter()
+            .filter_map(|violation| {
+                violation
+                    .response_override
+                    .as_ref()
+                    .map(|action| (action, violation))
+            })
+            .fold(None, |best, current| match best {
+                Some((best_action, _)) if best_action.priority() >= current.0.priority() => best,
+                _ => Some(current),
+            });
+        let rule_id = override_hit
+            .map(|(_, violation)| violation.rule_id.as_str().to_string())
+            .or_else(|| {
+                decision
+                    .violations
+                    .first()
+                    .map(|violation| violation.rule_id.as_str().to_string())
+            });
         let reject = match decision.action {
             WafAction::RateLimit => WafReject {
+                close_without_response: false,
                 status: http::StatusCode::TOO_MANY_REQUESTS,
                 body: WafRejectBody::Static(RATE_LIMIT_BODY),
                 content_type: TEXT_PLAIN,
@@ -461,6 +539,7 @@ fn finish(
                 if let Some(handler) = INSTALLED_CHALLENGE.get() {
                     let issue = handler.issue(ctx.client_ip, ctx.host, ctx.path, generation);
                     WafReject {
+                        close_without_response: false,
                         status: http::StatusCode::from_u16(issue.status)
                             .unwrap_or(http::StatusCode::FORBIDDEN),
                         body: WafRejectBody::Owned(issue.body),
@@ -472,6 +551,7 @@ fn finish(
                     }
                 } else {
                     WafReject {
+                        close_without_response: false,
                         status: http::StatusCode::FORBIDDEN,
                         body: WafRejectBody::Static(b"challenge required\n"),
                         content_type: TEXT_PLAIN,
@@ -483,24 +563,61 @@ fn finish(
                 }
             }
             _ => {
-                let invalid_body = decision
-                    .violations
-                    .iter()
-                    .any(|violation| violation.rule_id.as_str() == RULE_ID_REQUEST_BODY_INVALID);
-                WafReject {
-                    // ModSecurity rejects unparsable bodies with 400; a
-                    // signature/anomaly block stays 403.
-                    status: if invalid_body {
-                        http::StatusCode::BAD_REQUEST
-                    } else {
-                        http::StatusCode::FORBIDDEN
-                    },
-                    body: WafRejectBody::Static(BLOCK_BODY),
-                    content_type: TEXT_PLAIN,
-                    rule_id,
-                    retry_after_secs: None,
-                    set_cookie: None,
-                    location: None,
+                if let Some((action, _)) = override_hit {
+                    match action {
+                        WafResponseOverride::Close => WafReject {
+                            close_without_response: true,
+                            status: http::StatusCode::FORBIDDEN,
+                            body: WafRejectBody::Static(b""),
+                            content_type: TEXT_PLAIN,
+                            rule_id,
+                            retry_after_secs: None,
+                            set_cookie: None,
+                            location: None,
+                        },
+                        WafResponseOverride::Redirect { status, location } => WafReject {
+                            close_without_response: false,
+                            status: http::StatusCode::from_u16(*status)
+                                .unwrap_or(http::StatusCode::FORBIDDEN),
+                            body: WafRejectBody::Static(b""),
+                            content_type: TEXT_PLAIN,
+                            rule_id,
+                            retry_after_secs: None,
+                            set_cookie: None,
+                            location: Some(location.clone()),
+                        },
+                        WafResponseOverride::Status(code) => WafReject {
+                            close_without_response: false,
+                            status: http::StatusCode::from_u16(*code)
+                                .unwrap_or(http::StatusCode::FORBIDDEN),
+                            body: WafRejectBody::Static(b""),
+                            content_type: TEXT_PLAIN,
+                            rule_id,
+                            retry_after_secs: None,
+                            set_cookie: None,
+                            location: None,
+                        },
+                    }
+                } else {
+                    let invalid_body = decision.violations.iter().any(|violation| {
+                        violation.rule_id.as_str() == RULE_ID_REQUEST_BODY_INVALID
+                    });
+                    WafReject {
+                        close_without_response: false,
+                        // ModSecurity rejects unparsable bodies with 400; a
+                        // signature/anomaly block stays 403.
+                        status: if invalid_body {
+                            http::StatusCode::BAD_REQUEST
+                        } else {
+                            http::StatusCode::FORBIDDEN
+                        },
+                        body: WafRejectBody::Static(BLOCK_BODY),
+                        content_type: TEXT_PLAIN,
+                        rule_id,
+                        retry_after_secs: None,
+                        set_cookie: None,
+                        location: None,
+                    }
                 }
             }
         };
@@ -585,9 +702,23 @@ pub(crate) fn inspect_request_headers(
     enforce: bool,
     abuse: Option<&dyn WafAbuseGate>,
 ) -> WafHookResult {
+    let mut transaction = WafTransactionState::default();
     inspect_request_headers_with_id(
-        waf, method, host, path, query, headers, client_ip, route_id, generation, skip_abuse,
-        enforce, abuse, None, None,
+        waf,
+        method,
+        host,
+        path,
+        query,
+        headers,
+        client_ip,
+        route_id,
+        generation,
+        skip_abuse,
+        enforce,
+        abuse,
+        None,
+        None,
+        &mut transaction,
     )
 }
 
@@ -607,6 +738,7 @@ pub(crate) fn inspect_request_headers_with_id(
     abuse: Option<&dyn WafAbuseGate>,
     request_id: Option<&str>,
     country: Option<&str>,
+    transaction: &mut WafTransactionState,
 ) -> WafHookResult {
     let req = WafRequest {
         country,
@@ -634,7 +766,7 @@ pub(crate) fn inspect_request_headers_with_id(
         }
     }
     let started = std::time::Instant::now();
-    let decision = waf.inspect(WafPhase::RequestHeaders, &req);
+    let decision = waf.inspect_with_state(WafPhase::RequestHeaders, &req, transaction);
     crate::waf_metrics::note_inspection(WafPhase::RequestHeaders, started.elapsed());
     if enforce && decision.action == WafAction::Block {
         if let Some(gate) = abuse {
@@ -678,6 +810,7 @@ pub(crate) fn inspect_response_headers(
     response_headers: &dyn HeaderView,
     generation: u64,
     enforce: bool,
+    transaction: &mut WafTransactionState,
 ) -> WafHookResult {
     let req = WafRequest {
         country: None,
@@ -696,7 +829,8 @@ pub(crate) fn inspect_response_headers(
     };
     let ctx = log_context(client_ip, host, method, path, headers);
     let started = std::time::Instant::now();
-    let decision = waf.inspect_response(WafPhase::ResponseHeaders, &req, &resp);
+    let decision =
+        waf.inspect_response_with_state(WafPhase::ResponseHeaders, &req, &resp, transaction);
     crate::waf_metrics::note_inspection(WafPhase::ResponseHeaders, started.elapsed());
     finish(
         WafPhase::ResponseHeaders,
@@ -722,6 +856,7 @@ pub(crate) fn inspect_response_body(
     body: &[u8],
     generation: u64,
     enforce: bool,
+    transaction: &mut WafTransactionState,
 ) -> WafHookResult {
     let req = WafRequest {
         country: None,
@@ -740,7 +875,8 @@ pub(crate) fn inspect_response_body(
     };
     let ctx = log_context(client_ip, host, method, path, headers);
     let started = std::time::Instant::now();
-    let decision = waf.inspect_response(WafPhase::ResponseBodyChunk, &req, &resp);
+    let decision =
+        waf.inspect_response_with_state(WafPhase::ResponseBodyChunk, &req, &resp, transaction);
     crate::waf_metrics::note_inspection(WafPhase::ResponseBodyChunk, started.elapsed());
     finish(
         WafPhase::ResponseBodyChunk,
@@ -749,6 +885,55 @@ pub(crate) fn inspect_response_body(
         generation,
         enforce,
     )
+}
+
+/// FIX-04: connection-admission verdict for a raw TCP connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConnectionAdmission {
+    /// Continue with the connection (admitted).
+    Continue,
+    /// Enforce a `connection`-phase block: drop the connection before any
+    /// request is parsed or served.
+    Drop,
+}
+
+/// FIX-04: inspect a connection at admission.
+///
+/// The connection phase only has connection context: peer address plus its
+/// GeoIP record. `country`/`continent` are resolved once by the caller from the
+/// same generation snapshot; they are carried in the transaction so a
+/// connection-phase `country` rule matches exactly what the request will see.
+/// No HTTP request exists yet, so the host never fabricates one.
+pub(crate) fn inspect_connection(
+    waf: &dyn WafEngine,
+    client_ip: IpAddr,
+    country: Option<&str>,
+    continent: Option<&str>,
+    enforce: bool,
+) -> ConnectionAdmission {
+    let headers = EmptyHeaders;
+    let req = WafRequest {
+        country,
+        method: "",
+        host: None,
+        path: "/",
+        query: None,
+        headers: &headers,
+        client_ip,
+        route_id: None,
+    };
+    let mut transaction = WafTransactionState::default();
+    transaction.set_geo(WafGeoContext::resolved(country, continent));
+    let started = std::time::Instant::now();
+    let decision = waf.inspect_with_state(WafPhase::Connection, &req, &mut transaction);
+    crate::waf_metrics::note_inspection(WafPhase::Connection, started.elapsed());
+    let ctx = log_context_with_id(client_ip, None, "-", "/", &headers, None);
+    emit_decision(WafPhase::Connection, &decision, ctx);
+    if enforce && decision.is_blocking() {
+        ConnectionAdmission::Drop
+    } else {
+        ConnectionAdmission::Continue
+    }
 }
 
 /// Incremental request-body inspector (F-01).
@@ -761,6 +946,7 @@ pub(crate) struct RequestBodyInspector<'a> {
     req: WafRequest<'a>,
     ctx: WafLogContext<'a>,
     state: BodyInspectionState,
+    transaction: &'a mut WafTransactionState,
     decision: WafDecision,
     generation: u64,
     enforce: bool,
@@ -781,6 +967,7 @@ impl<'a> RequestBodyInspector<'a> {
         generation: u64,
         enforce: bool,
         abuse: Option<&'a dyn WafAbuseGate>,
+        transaction: &'a mut WafTransactionState,
     ) -> Self {
         Self {
             waf,
@@ -796,6 +983,7 @@ impl<'a> RequestBodyInspector<'a> {
             },
             ctx: log_context(client_ip, host, method, path, headers),
             state: BodyInspectionState::default(),
+            transaction,
             decision: WafDecision::allow(),
             generation,
             enforce,
@@ -806,9 +994,13 @@ impl<'a> RequestBodyInspector<'a> {
     /// Feed one body chunk. Only the chunk is live in memory.
     pub(crate) fn push(&mut self, chunk: &[u8], end_of_stream: bool) {
         let started = std::time::Instant::now();
-        let decision =
-            self.waf
-                .inspect_body_chunk(&self.req, chunk, end_of_stream, &mut self.state);
+        let decision = self.waf.inspect_body_chunk_with_state(
+            &self.req,
+            chunk,
+            end_of_stream,
+            &mut self.state,
+            self.transaction,
+        );
         crate::waf_metrics::note_inspection(WafPhase::RequestBodyComplete, started.elapsed());
         if decision.is_blocking() || !self.decision.is_blocking() {
             self.decision = decision;
@@ -849,9 +1041,21 @@ pub(crate) fn inspect_request_body(
     generation: u64,
     enforce: bool,
     abuse: Option<&dyn WafAbuseGate>,
+    transaction: &mut WafTransactionState,
 ) -> (WafHookResult, bool) {
     let mut inspector = RequestBodyInspector::new(
-        waf, method, host, path, query, headers, client_ip, route_id, generation, enforce, abuse,
+        waf,
+        method,
+        host,
+        path,
+        query,
+        headers,
+        client_ip,
+        route_id,
+        generation,
+        enforce,
+        abuse,
+        transaction,
     );
     inspector.push(body, true);
     inspector.finish()
@@ -882,11 +1086,13 @@ pub(crate) async fn handle_waf_challenge_verify(
     };
     let ctx = log_context(client_ip, host, method, WAF_CHALLENGE_VERIFY_PATH, headers);
     let started = std::time::Instant::now();
-    let decision = waf.inspect(WafPhase::RequestHeaders, &req);
+    let mut transaction = WafTransactionState::default();
+    let decision = waf.inspect_with_state(WafPhase::RequestHeaders, &req, &mut transaction);
     crate::waf_metrics::note_inspection(WafPhase::RequestHeaders, started.elapsed());
     if enforce && decision.action == WafAction::Block {
         emit_decision(WafPhase::RequestHeaders, &decision, ctx);
         return WafReject {
+            close_without_response: false,
             status: http::StatusCode::FORBIDDEN,
             body: WafRejectBody::Static(BLOCK_BODY),
             content_type: TEXT_PLAIN,
@@ -903,6 +1109,7 @@ pub(crate) async fn handle_waf_challenge_verify(
 
     let Some(handler) = INSTALLED_CHALLENGE.get() else {
         return WafReject {
+            close_without_response: false,
             status: http::StatusCode::FORBIDDEN,
             body: WafRejectBody::Static(b"challenge unavailable\n"),
             content_type: TEXT_PLAIN,
@@ -933,6 +1140,7 @@ pub(crate) async fn handle_waf_challenge_verify(
                         "captcha provider verification failed"
                     );
                     return WafReject {
+                        close_without_response: false,
                         status: http::StatusCode::FORBIDDEN,
                         body: WafRejectBody::Static(b"challenge failed\n"),
                         content_type: TEXT_PLAIN,
@@ -944,6 +1152,7 @@ pub(crate) async fn handle_waf_challenge_verify(
                 }
             }
             WafReject {
+                close_without_response: false,
                 status: http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::OK),
                 body: WafRejectBody::Owned(response_body),
                 content_type,
@@ -958,6 +1167,7 @@ pub(crate) async fn handle_waf_challenge_verify(
             content_type,
             body,
         } => WafReject {
+            close_without_response: false,
             status: http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::FORBIDDEN),
             body: WafRejectBody::Owned(body),
             content_type,
@@ -986,6 +1196,7 @@ mod tests {
             WafDecision {
                 action: WafAction::Block,
                 violations: vec![WafViolation {
+                    response_override: None,
                     rule_id: WafRuleId::new("EXY-TEST-BLOCK"),
                     phase,
                     message: "test".into(),
@@ -1195,6 +1406,7 @@ mod tests {
         ABUSE_MODE.store(1, Ordering::SeqCst);
         ABUSE_CHECKS.store(0, Ordering::SeqCst);
         let headers = EmptyHeaders;
+        let mut transaction = WafTransactionState::default();
         let (r, inspection_limited) = inspect_request_body(
             &NopWafEngine,
             "POST",
@@ -1208,6 +1420,7 @@ mod tests {
             1,
             true,
             None,
+            &mut transaction,
         );
         assert!(!inspection_limited);
         ABUSE_MODE.store(0, Ordering::SeqCst);
@@ -1374,6 +1587,7 @@ mod tests {
         let _guard = WAF_HOST_TEST_LOCK.lock().expect("waf host test lock");
         let headers = EmptyHeaders;
         let gate = CountingBanGate::new(20);
+        let mut transaction = WafTransactionState::default();
         let (r, inspection_limited) = inspect_request_body(
             &BlockingEngine,
             "POST",
@@ -1387,6 +1601,7 @@ mod tests {
             1,
             true,
             Some(&gate),
+            &mut transaction,
         );
         assert!(!inspection_limited);
         let WafHookResult::Reject(reject) = r else {
@@ -1482,5 +1697,65 @@ mod tests {
             out.contains("user_agent=probe/1.0"),
             "violation lost user_agent: {out}"
         );
+    }
+    /// FIX-04: connection admission enforces a blocking connection rule by
+    /// dropping the TCP connection only when the host enforces; monitor/allow
+    /// keep the connection.
+    #[test]
+    fn connection_phase_block_drops_connection_when_enforced() {
+        let client_ip = IpAddr::from_str("127.0.0.1").unwrap();
+        assert_eq!(
+            inspect_connection(&BlockingEngine, client_ip, Some("US"), Some("NA"), true),
+            ConnectionAdmission::Drop
+        );
+        assert_eq!(
+            inspect_connection(&BlockingEngine, client_ip, Some("US"), Some("NA"), false),
+            ConnectionAdmission::Continue,
+            "monitor/unenforced decisions must not drop the connection"
+        );
+        assert_eq!(
+            inspect_connection(&NopWafEngine, client_ip, None, None, true),
+            ConnectionAdmission::Continue
+        );
+    }
+
+    #[test]
+    fn f10_identity_view_is_server_derived_and_not_a_header() {
+        use exyonq_module_api::tls_identity::TlsPeerIdentity;
+        use std::sync::Arc;
+        let pairs = vec![
+            ("tls.cn".to_string(), "allowed-client".to_string()),
+            ("x-tls-cn".to_string(), "allowed-client".to_string()),
+        ];
+        let plain = PairsHeaderView(&pairs);
+        // Header-only view: identity targets are structurally absent.
+        assert!(plain.peer_identity().is_none());
+        assert_eq!(plain.get("tls.cn"), Some(b"allowed-client".as_slice()));
+
+        let identity = Arc::new(TlsPeerIdentity {
+            subject: "CN=allowed-client".into(),
+            common_name: Some("allowed-client".into()),
+            san_dns: vec!["allowed.svc.example".into()],
+            fingerprint_sha256: "ab".repeat(32),
+            ..TlsPeerIdentity::default()
+        });
+        let view = IdentityHeaderView {
+            headers: &plain,
+            identity: Some(Arc::clone(&identity)),
+        };
+        let peer = view.peer_identity().expect("verified identity");
+        assert_eq!(peer.common_name, Some("allowed-client"));
+        assert_eq!(peer.fingerprint_sha256, identity.fingerprint_sha256);
+        assert_eq!(peer.san_dns, identity.san_dns.as_slice());
+        // Ordinary headers are still ordinary headers.
+        assert_eq!(view.get("x-tls-cn"), Some(b"allowed-client".as_slice()));
+
+        // A connection without a certificate has an explicit absence even when
+        // a client sends identity-looking headers.
+        let absent = IdentityHeaderView {
+            headers: &plain,
+            identity: None,
+        };
+        assert!(absent.peer_identity().is_none());
     }
 }

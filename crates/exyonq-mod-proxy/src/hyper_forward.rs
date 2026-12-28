@@ -468,6 +468,50 @@ pub async fn forward_get_streaming_with_proto(
     metrics: &ProxyHyperMetrics,
     request_headers: &[(String, String)],
 ) -> Response<BoxBody> {
+    let timeout = upstream.timeout;
+    match attempt_get_streaming_with_proto(
+        upstream,
+        path_and_query,
+        x_forwarded_for,
+        x_forwarded_proto,
+        metrics,
+        request_headers,
+        timeout,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(UpstreamAttemptClass::TimedOut) => {
+            warn!(timeout_ms = timeout.as_millis(), "upstream timeout");
+            note_504(metrics);
+            gateway_timeout()
+        }
+        Err(_) => {
+            note_502(metrics);
+            bad_gateway()
+        }
+    }
+}
+
+/// FIX-11: one streaming GET attempt under an explicit budget.
+///
+/// Keeps the cache GET header policy (including `GET_FORWARD_SKIP_HEADERS`
+/// trusted-metadata filtering and repeated `Cookie` folding) and returns the
+/// transport class instead of mapping it, so callers can apply the retry
+/// policy. Headers are returned before any body byte is read; a retry decision
+/// is therefore always taken before the response reaches the client.
+pub(crate) async fn attempt_get_streaming_with_proto(
+    upstream: &UpstreamTarget,
+    path_and_query: &str,
+    x_forwarded_for: Option<&HeaderValue>,
+    x_forwarded_proto: Option<&HeaderValue>,
+    metrics: &ProxyHyperMetrics,
+    request_headers: &[(String, String)],
+    budget: Duration,
+) -> Result<Response<BoxBody>, UpstreamAttemptClass> {
+    if budget.is_zero() {
+        return Err(UpstreamAttemptClass::TimedOut);
+    }
     let mut builder = Request::builder()
         .method(Method::GET)
         .uri(upstream.uri_for(path_and_query));
@@ -504,8 +548,7 @@ pub async fn forward_get_streaming_with_proto(
 
     let client = get_empty_body_client();
     let request = client.request(req);
-    let timeout = upstream.timeout;
-    match tokio::time::timeout(timeout, request).await {
+    match tokio::time::timeout(budget, request).await {
         Ok(Ok(resp)) => {
             upstream.passive.record(true);
             let (mut parts, body) = resp.into_parts();
@@ -515,22 +558,18 @@ pub async fn forward_get_streaming_with_proto(
                 metrics.sse_streams.fetch_add(1, Ordering::Relaxed);
             }
             // Cap030: always pass body through (no CL-based full collect).
-            Response::from_parts(parts, body.boxed())
+            Ok(Response::from_parts(parts, body.boxed()))
         }
         Ok(Err(err)) => {
-            warn!(%err, "upstream error");
+            let class = classify_hyper_error(&err);
+            warn!(%err, ?class, "upstream error");
             upstream.passive.record(false);
-            note_502(metrics);
-            bad_gateway()
+            Err(class)
         }
         Err(_) => {
-            warn!(
-                timeout_ms = upstream.timeout.as_millis(),
-                "upstream timeout"
-            );
+            warn!(budget_ms = budget.as_millis(), "upstream attempt timeout");
             upstream.passive.record(false);
-            note_504(metrics);
-            gateway_timeout()
+            Err(UpstreamAttemptClass::TimedOut)
         }
     }
 }

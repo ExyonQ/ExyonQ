@@ -21,7 +21,9 @@
 
 use bytes::{Bytes, BytesMut};
 use exyonq_module_api::BoxError;
-use exyonq_waf_api::{HeaderView, WafEngine, WafPhase, WafRequest, WafResponse};
+use exyonq_waf_api::{
+    HeaderView, WafEngine, WafPhase, WafRequest, WafResponse, WafTransactionState,
+};
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
 use std::net::IpAddr;
@@ -34,6 +36,13 @@ pub(crate) type FinalBoxBody = http_body_util::combinators::BoxBody<Bytes, BoxEr
 /// Marker: the buffered handler gate already inspected this response body.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WafBodyChecked;
+
+/// Per-request WAF transaction state handed from the buffered response gate to
+/// the streaming body wrapper. It carries the GeoIP context resolved at the
+/// request phase (never recomputed here) and any response-header `allow`
+/// exemptions, so both body-inspection paths decide on the same state.
+#[derive(Clone, Debug)]
+pub(crate) struct WafResponseTransaction(pub(crate) WafTransactionState);
 
 #[derive(Debug)]
 struct WafBodyError(&'static str);
@@ -90,6 +99,10 @@ struct WafBody {
     path: String,
     query: Option<String>,
     request_headers: OwnedHeaders,
+    /// FIX-10: verified mTLS identity of the connection, captured when the
+    /// wrapper is created (the connection task scope is not visible from a
+    /// body polled later in an unrelated task context).
+    tls_identity: Option<Arc<exyonq_module_api::tls_identity::TlsPeerIdentity>>,
     client_ip: IpAddr,
     route_id: Option<String>,
     status: u16,
@@ -104,6 +117,7 @@ struct WafBody {
     limit_reached: bool,
     done: bool,
     error: Option<BoxError>,
+    transaction: WafTransactionState,
 }
 
 impl WafBody {
@@ -121,13 +135,19 @@ impl WafBody {
             return Ok(());
         }
         let start = self.inspected.saturating_sub(RESPONSE_BODY_SCAN_OVERLAP);
+        // FIX-10: response-phase TLS targets read the same server-derived view
+        // as the request phases; absence stays a non-match.
+        let headers = crate::waf::IdentityHeaderView {
+            headers: &self.request_headers,
+            identity: self.tls_identity.clone(),
+        };
         let req = WafRequest {
             country: None,
             method: &self.method,
             host: self.host.as_deref(),
             path: &self.path,
             query: self.query.as_deref(),
-            headers: &self.request_headers,
+            headers: &headers,
             client_ip: self.client_ip,
             route_id: self.route_id.as_deref(),
         };
@@ -137,9 +157,12 @@ impl WafBody {
             body: Some(&self.buffer[start..inspect_len]),
         };
         let started = std::time::Instant::now();
-        let decision = self
-            .engine
-            .inspect_response(WafPhase::ResponseBodyChunk, &req, &resp);
+        let decision = self.engine.inspect_response_with_state(
+            WafPhase::ResponseBodyChunk,
+            &req,
+            &resp,
+            &mut self.transaction,
+        );
         crate::waf_metrics::note_inspection(WafPhase::ResponseBodyChunk, started.elapsed());
         crate::waf_metrics::note_decision(&decision);
         self.inspected = inspect_len;
@@ -262,6 +285,11 @@ pub(crate) fn maybe_wrap_response(
             })
             .collect(),
     );
+    let transaction = response
+        .extensions()
+        .get::<WafResponseTransaction>()
+        .map(|state| state.0.clone())
+        .unwrap_or_default();
     let body = std::mem::replace(response.body_mut(), empty_body());
     *response.body_mut() = WafBody {
         inner: body,
@@ -271,6 +299,7 @@ pub(crate) fn maybe_wrap_response(
         path: path.to_string(),
         query: query.map(str::to_string),
         request_headers: OwnedHeaders::from_pairs(request_headers),
+        tls_identity: crate::tls_identity_context::current(),
         client_ip,
         route_id: route_id.map(str::to_string),
         status,
@@ -281,6 +310,7 @@ pub(crate) fn maybe_wrap_response(
         limit_reached: false,
         done: false,
         error: None,
+        transaction,
     }
     .boxed();
 }

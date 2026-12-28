@@ -20,7 +20,7 @@ use crate::RULE_ID_BODY_INSPECTION_LIMIT;
 use arc_swap::ArcSwap;
 use exyonq_waf_api::{
     apply_waf_mode, BodyInspectionState, OnInspectionLimit, WafAction, WafDecision, WafEngine,
-    WafEvidence, WafPhase, WafRequest, WafResponse, WafRuleId, WafViolation,
+    WafEvidence, WafPhase, WafRequest, WafResponse, WafRuleId, WafTransactionState, WafViolation,
 };
 use std::sync::{Arc, Mutex};
 
@@ -189,12 +189,47 @@ fn inspect_headers_with_snap(
     snap: &CompiledWafSnapshot,
     phase: WafPhase,
     req: &WafRequest<'_>,
+    transaction: &mut WafTransactionState,
 ) -> WafDecision {
     if !snap.enabled() || snap.mode() == exyonq_waf_api::WafMode::Disabled {
         return WafDecision::allow();
     }
-    let hits = snap.evaluate_phase(phase, req, None);
+    // FIX-05: connection/request phases read the country the host carried in
+    // the transaction when the borrowed request view does not name it (the
+    // host always resolves GeoIP once and stores it there).
+    let carried_country: Option<String> = req
+        .country
+        .map(str::to_owned)
+        .or_else(|| transaction.country().map(str::to_owned));
+    let request_view = WafRequest {
+        country: carried_country.as_deref(),
+        method: req.method,
+        host: req.host,
+        path: req.path,
+        query: req.query,
+        headers: req.headers,
+        client_ip: req.client_ip,
+        route_id: req.route_id,
+    };
+    let hits = snap.evaluate_phase(phase, &request_view, None, transaction);
     decide_from_hits(snap, hits, false)
+}
+
+/// Bytes of the previous read retained for custom body-rule matching. Fixed
+/// and independent of the body limit so inspection memory stays bounded.
+const BODY_CARRY_BYTES: usize = 64 * 1024;
+
+fn body_window(carry: &[u8], chunk: &[u8]) -> Vec<u8> {
+    let mut window = Vec::with_capacity(carry.len() + chunk.len());
+    window.extend_from_slice(carry);
+    window.extend_from_slice(chunk);
+    window
+}
+
+fn remember_tail(carry: &mut Vec<u8>, window: &[u8]) {
+    let start = window.len().saturating_sub(BODY_CARRY_BYTES);
+    carry.clear();
+    carry.extend_from_slice(&window[start..]);
 }
 
 fn inspect_body_with_snap(
@@ -203,6 +238,7 @@ fn inspect_body_with_snap(
     chunk: &[u8],
     end_of_stream: bool,
     state: &mut BodyInspectionState,
+    transaction: &mut WafTransactionState,
 ) -> WafDecision {
     if !snap.enabled() || snap.mode() == exyonq_waf_api::WafMode::Disabled {
         return WafDecision::allow();
@@ -219,6 +255,14 @@ fn inspect_body_with_snap(
         };
     }
 
+    let content_type = match req.headers.get("content-type") {
+        Some(value) => String::from_utf8_lossy(value).to_string(),
+        None => String::new(),
+    };
+    let is_multipart = content_type
+        .to_ascii_lowercase()
+        .starts_with("multipart/form-data");
+
     let remaining = limits.max_body_bytes.saturating_sub(state.inspected_bytes);
 
     if chunk.len() > remaining {
@@ -228,7 +272,28 @@ fn inspect_body_with_snap(
         state.limit_applied = true;
 
         let mut hits = if !inspectable.is_empty() {
-            snap.evaluate_phase(WafPhase::RequestBodyChunk, req, Some(inspectable))
+            if is_multipart {
+                state.multipart.extend_from_slice(inspectable);
+            }
+            let window = body_window(&state.carry, inspectable);
+            let text_view = if is_multipart {
+                crate::multipart::text_fields(&content_type, inspectable)
+            } else {
+                None
+            };
+            let detector_body = if is_multipart {
+                text_view.as_deref().or(Some(&[]))
+            } else {
+                Some(inspectable)
+            };
+            snap.evaluate_phase_split(
+                WafPhase::RequestBodyChunk,
+                req,
+                detector_body,
+                Some(&window),
+                Some(inspectable),
+                transaction,
+            )
         } else {
             Vec::new()
         };
@@ -263,23 +328,57 @@ fn inspect_body_with_snap(
     }
 
     state.inspected_bytes = state.inspected_bytes.saturating_add(chunk.len());
+    if is_multipart {
+        state.multipart.extend_from_slice(chunk);
+    }
 
-    let mut hits = snap.evaluate_phase(WafPhase::RequestBodyChunk, req, Some(chunk));
+    let window = body_window(&state.carry, chunk);
+    let text_view = if is_multipart {
+        crate::multipart::text_fields(&content_type, chunk)
+    } else {
+        None
+    };
+    let detector_body = if is_multipart {
+        text_view.as_deref().or(Some(&[]))
+    } else {
+        Some(chunk)
+    };
+    let mut hits = snap.evaluate_phase_split(
+        WafPhase::RequestBodyChunk,
+        req,
+        detector_body,
+        Some(&window),
+        Some(chunk),
+        transaction,
+    );
+    remember_tail(&mut state.carry, &window);
     if end_of_stream {
-        hits.extend(snap.evaluate_phase(WafPhase::RequestBodyComplete, req, Some(chunk)));
+        hits.extend(snap.evaluate_phase_split(
+            WafPhase::RequestBodyComplete,
+            req,
+            Some(b""),
+            Some(&window),
+            Some(chunk),
+            transaction,
+        ));
+        if is_multipart {
+            if let Some(text) = crate::multipart::text_fields(&content_type, &state.multipart) {
+                hits.extend(snap.evaluate_detectors(
+                    WafPhase::RequestBodyComplete,
+                    req,
+                    Some(text.as_slice()),
+                ));
+            }
+        }
         // ModSecurity rejects bodies its processor cannot parse strictly
         // (modsecurity.conf 200002/200003). CRS parity means the same 400.
         if snap.has_crs_rules() {
-            let content_type = req
-                .headers
-                .get("content-type")
-                .map(|value| String::from_utf8_lossy(value).to_string())
-                .unwrap_or_default();
             let body_error = crate::multipart::strict_error(&content_type, chunk)
                 .or_else(|| crate::body_syntax::strict_error(&content_type, chunk));
             if let Some(reason) = body_error {
                 hits.push((
                     WafViolation {
+                        response_override: None,
                         rule_id: WafRuleId::new(exyonq_waf_api::RULE_ID_REQUEST_BODY_INVALID),
                         phase: WafPhase::RequestBodyComplete,
                         message: reason.to_string(),
@@ -300,7 +399,17 @@ fn inspect_body_with_snap(
 
 impl WafEngine for NativeWafEngine {
     fn inspect(&self, phase: WafPhase, req: &WafRequest<'_>) -> WafDecision {
-        inspect_headers_with_snap(&self.snapshot.load(), phase, req)
+        let mut transaction = WafTransactionState::default();
+        inspect_headers_with_snap(&self.snapshot.load(), phase, req, &mut transaction)
+    }
+
+    fn inspect_with_state(
+        &self,
+        phase: WafPhase,
+        req: &WafRequest<'_>,
+        state: &mut WafTransactionState,
+    ) -> WafDecision {
+        inspect_headers_with_snap(&self.snapshot.load(), phase, req, state)
     }
 
     fn inspect_body_chunk(
@@ -310,7 +419,33 @@ impl WafEngine for NativeWafEngine {
         end_of_stream: bool,
         state: &mut BodyInspectionState,
     ) -> WafDecision {
-        inspect_body_with_snap(&self.snapshot.load(), req, chunk, end_of_stream, state)
+        let mut transaction = WafTransactionState::default();
+        inspect_body_with_snap(
+            &self.snapshot.load(),
+            req,
+            chunk,
+            end_of_stream,
+            state,
+            &mut transaction,
+        )
+    }
+
+    fn inspect_body_chunk_with_state(
+        &self,
+        req: &WafRequest<'_>,
+        chunk: &[u8],
+        end_of_stream: bool,
+        state: &mut BodyInspectionState,
+        transaction: &mut WafTransactionState,
+    ) -> WafDecision {
+        inspect_body_with_snap(
+            &self.snapshot.load(),
+            req,
+            chunk,
+            end_of_stream,
+            state,
+            transaction,
+        )
     }
 
     fn inspect_response(
@@ -319,7 +454,18 @@ impl WafEngine for NativeWafEngine {
         req: &WafRequest<'_>,
         resp: &WafResponse<'_>,
     ) -> WafDecision {
-        inspect_response_with_snap(&self.snapshot.load(), phase, req, resp)
+        let mut transaction = WafTransactionState::default();
+        inspect_response_with_snap(&self.snapshot.load(), phase, req, resp, &mut transaction)
+    }
+
+    fn inspect_response_with_state(
+        &self,
+        phase: WafPhase,
+        req: &WafRequest<'_>,
+        resp: &WafResponse<'_>,
+        transaction: &mut WafTransactionState,
+    ) -> WafDecision {
+        inspect_response_with_snap(&self.snapshot.load(), phase, req, resp, transaction)
     }
 
     fn inspects_response_body(&self) -> bool {
@@ -329,11 +475,29 @@ impl WafEngine for NativeWafEngine {
     fn inspects_responses(&self) -> bool {
         self.snapshot.load().inspects_responses()
     }
+
+    fn inspects_connection(&self) -> bool {
+        self.snapshot.load().inspects_connection()
+    }
+
+    fn has_native_response_header_rules(&self) -> bool {
+        self.snapshot.load().has_native_response_header_rules()
+    }
 }
 
 impl WafEngine for FixedWafEngine {
     fn inspect(&self, phase: WafPhase, req: &WafRequest<'_>) -> WafDecision {
-        inspect_headers_with_snap(&self.snapshot, phase, req)
+        let mut transaction = WafTransactionState::default();
+        inspect_headers_with_snap(&self.snapshot, phase, req, &mut transaction)
+    }
+
+    fn inspect_with_state(
+        &self,
+        phase: WafPhase,
+        req: &WafRequest<'_>,
+        state: &mut WafTransactionState,
+    ) -> WafDecision {
+        inspect_headers_with_snap(&self.snapshot, phase, req, state)
     }
 
     fn inspect_body_chunk(
@@ -343,7 +507,33 @@ impl WafEngine for FixedWafEngine {
         end_of_stream: bool,
         state: &mut BodyInspectionState,
     ) -> WafDecision {
-        inspect_body_with_snap(&self.snapshot, req, chunk, end_of_stream, state)
+        let mut transaction = WafTransactionState::default();
+        inspect_body_with_snap(
+            &self.snapshot,
+            req,
+            chunk,
+            end_of_stream,
+            state,
+            &mut transaction,
+        )
+    }
+
+    fn inspect_body_chunk_with_state(
+        &self,
+        req: &WafRequest<'_>,
+        chunk: &[u8],
+        end_of_stream: bool,
+        state: &mut BodyInspectionState,
+        transaction: &mut WafTransactionState,
+    ) -> WafDecision {
+        inspect_body_with_snap(
+            &self.snapshot,
+            req,
+            chunk,
+            end_of_stream,
+            state,
+            transaction,
+        )
     }
 
     fn inspect_response(
@@ -352,7 +542,18 @@ impl WafEngine for FixedWafEngine {
         req: &WafRequest<'_>,
         resp: &WafResponse<'_>,
     ) -> WafDecision {
-        inspect_response_with_snap(&self.snapshot, phase, req, resp)
+        let mut transaction = WafTransactionState::default();
+        inspect_response_with_snap(&self.snapshot, phase, req, resp, &mut transaction)
+    }
+
+    fn inspect_response_with_state(
+        &self,
+        phase: WafPhase,
+        req: &WafRequest<'_>,
+        resp: &WafResponse<'_>,
+        transaction: &mut WafTransactionState,
+    ) -> WafDecision {
+        inspect_response_with_snap(&self.snapshot, phase, req, resp, transaction)
     }
 
     fn inspects_response_body(&self) -> bool {
@@ -362,6 +563,14 @@ impl WafEngine for FixedWafEngine {
     fn inspects_responses(&self) -> bool {
         self.snapshot.inspects_responses()
     }
+
+    fn inspects_connection(&self) -> bool {
+        self.snapshot.inspects_connection()
+    }
+
+    fn has_native_response_header_rules(&self) -> bool {
+        self.snapshot.has_native_response_header_rules()
+    }
 }
 
 fn inspect_response_with_snap(
@@ -369,16 +578,35 @@ fn inspect_response_with_snap(
     phase: WafPhase,
     req: &WafRequest<'_>,
     resp: &WafResponse<'_>,
+    transaction: &mut WafTransactionState,
 ) -> WafDecision {
     if !snap.enabled() || snap.mode() == exyonq_waf_api::WafMode::Disabled {
         return WafDecision::allow();
     }
-    let hits = snap.evaluate_response_phase(phase, req, resp);
+    // FIX-05: response phases read the country carried from the request's GeoIP
+    // resolution; they never re-query GeoIP. The fallback keeps callers that
+    // build a request-phase WafRequest (tests, non-host integrations) working.
+    let carried_country: Option<String> = transaction
+        .country()
+        .map(str::to_owned)
+        .or_else(|| req.country.map(str::to_owned));
+    let request_view = WafRequest {
+        country: carried_country.as_deref(),
+        method: req.method,
+        host: req.host,
+        path: req.path,
+        query: req.query,
+        headers: req.headers,
+        client_ip: req.client_ip,
+        route_id: req.route_id,
+    };
+    let hits = snap.evaluate_response_phase(phase, &request_view, resp, resp.body, transaction);
     decide_from_hits(snap, hits, false)
 }
 
 fn limit_violation(phase: WafPhase, message: &str) -> WafViolation {
     WafViolation {
+        response_override: None,
         rule_id: WafRuleId::new(RULE_ID_BODY_INSPECTION_LIMIT),
         phase,
         message: message.into(),
@@ -395,10 +623,12 @@ fn limit_violation(phase: WafPhase, message: &str) -> WafViolation {
 mod tests {
     use super::*;
     use crate::compile::{
-        ExclusionInput, FailPolicy, MatchTarget, RuleInput, RulesetInput, WafCompileInput,
+        ExclusionInput, FailPolicy, MatchOperator, MatchTarget, RuleInput, RulesetInput,
+        WafCompileInput,
     };
     use crate::snapshot::MapHeaders;
-    use exyonq_waf_api::{EmptyHeaders, InspectionLimits, WafMode, WafPhase};
+    use crate::RULE_ID_GEOIP_CONTEXT_UNAVAILABLE;
+    use exyonq_waf_api::{EmptyHeaders, InspectionLimits, WafGeoContext, WafMode, WafPhase};
     use std::net::{IpAddr, Ipv4Addr};
 
     fn base_input() -> WafCompileInput {
@@ -416,11 +646,14 @@ mod tests {
                 id: "exyonq-core".into(),
                 enabled: true,
                 rules: vec![RuleInput {
+                    scope: Default::default(),
+                    response_override: None,
                     id: "EXY-TEST-PATH-1".into(),
                     enabled: true,
                     phases: vec![WafPhase::RequestHeaders],
                     target: MatchTarget::Path,
                     pattern: "../".into(),
+                    operator: MatchOperator::Contains,
                     action: WafAction::Block,
                 }],
             }],
@@ -501,6 +734,9 @@ mod tests {
             host: Some("example.com".into()),
             path_prefix: Some("/api".into()),
             method: Some("GET".into()),
+            phases: Vec::new(),
+            fields: Vec::new(),
+            client_ips: Vec::new(),
             rule_ids: vec!["EXY-TEST-PATH-1".into()],
         });
         let engine = NativeWafEngine::compile(input).unwrap();
@@ -575,11 +811,14 @@ mod tests {
         let mut input = base_input();
         input.limits.max_body_bytes = 1024;
         input.rulesets[0].rules = vec![RuleInput {
+            scope: Default::default(),
+            response_override: None,
             id: "EXY-TEST-BODY-1".into(),
             enabled: true,
             phases: vec![WafPhase::RequestBodyChunk],
             target: MatchTarget::Body,
             pattern: "EVIL".into(),
+            operator: MatchOperator::Contains,
             action: WafAction::Block,
         }];
         let engine = NativeWafEngine::compile(input).unwrap();
@@ -708,11 +947,14 @@ mod tests {
     fn header_matcher() {
         let mut input = base_input();
         input.rulesets[0].rules = vec![RuleInput {
+            scope: Default::default(),
+            response_override: None,
             id: "EXY-TEST-HDR-1".into(),
             enabled: true,
             phases: vec![WafPhase::RequestHeaders],
             target: MatchTarget::Header("x-evil".into()),
             pattern: "yes".into(),
+            operator: MatchOperator::Contains,
             action: WafAction::Block,
         }];
         let engine = NativeWafEngine::compile(input).unwrap();
@@ -725,11 +967,14 @@ mod tests {
     fn country_matcher_blocks_only_listed_codes() {
         let mut input = base_input();
         input.rulesets[0].rules = vec![RuleInput {
+            scope: Default::default(),
+            response_override: None,
             id: "EXY-TEST-COUNTRY-1".into(),
             enabled: true,
             phases: vec![WafPhase::RequestHeaders],
             target: MatchTarget::Country,
             pattern: "CN|RU".into(),
+            operator: MatchOperator::Contains,
             action: WafAction::Block,
         }];
         let engine = NativeWafEngine::compile(input).unwrap();
@@ -770,11 +1015,14 @@ mod tests {
     fn literal_header_matcher_must_not_fail_open_on_non_utf8() {
         let mut input = base_input();
         input.rulesets[0].rules = vec![RuleInput {
+            scope: Default::default(),
+            response_override: None,
             id: "EXY-TEST-HDR-UTF8".into(),
             enabled: true,
             phases: vec![WafPhase::RequestHeaders],
             target: MatchTarget::Header("user-agent".into()),
             pattern: "evilbot".into(),
+            operator: MatchOperator::Contains,
             action: WafAction::Block,
         }];
         let engine = NativeWafEngine::compile(input).unwrap();
@@ -787,5 +1035,1091 @@ mod tests {
             WafAction::Block,
             "WAF-001: LiteralMatcher no debe fail-open en header non-UTF8 que contiene el needle en bytes"
         );
+    }
+
+    /// FIX-02 (BUG-02): an `allow` rule that matches exempts the request from
+    /// later rules (and CRS) for that phase, so US+Linux can be allowed while
+    /// US+Windows is blocked by a later country block rule.
+    #[test]
+    fn allow_rule_exempts_later_block_rule() {
+        let mut input = base_input();
+        input.rulesets[0].rules = vec![
+            RuleInput {
+                scope: Default::default(),
+                response_override: None,
+                id: "EXY-ALLOW-US-LINUX".into(),
+                enabled: true,
+                phases: vec![WafPhase::RequestHeaders],
+                target: MatchTarget::Header("user-agent".into()),
+                pattern: "Linux".into(),
+                operator: MatchOperator::Contains,
+                action: WafAction::Allow,
+            },
+            RuleInput {
+                scope: Default::default(),
+                response_override: None,
+                id: "EXY-BLOCK-US".into(),
+                enabled: true,
+                phases: vec![WafPhase::RequestHeaders],
+                target: MatchTarget::Country,
+                pattern: "US".into(),
+                operator: MatchOperator::Contains,
+                action: WafAction::Block,
+            },
+        ];
+        let engine = NativeWafEngine::compile(input).unwrap();
+
+        let linux = MapHeaders::from_pairs(&[("user-agent", "Mozilla/5.0 (X11; Linux x86_64)")]);
+        let mut request = req("/", None, &linux);
+        request.country = Some("US");
+        let decision = engine.inspect(WafPhase::RequestHeaders, &request);
+        assert_eq!(decision.action, WafAction::Allow, "US+Linux must be exempt");
+        assert!(
+            decision
+                .violations
+                .iter()
+                .any(|violation| violation.rule_id.as_str() == "EXY-ALLOW-US-LINUX"),
+            "the allow rule must be recorded as evidence: {decision:?}"
+        );
+        assert!(
+            decision
+                .violations
+                .iter()
+                .all(|violation| violation.rule_id.as_str() != "EXY-BLOCK-US"),
+            "the block after an allow must not run: {decision:?}"
+        );
+
+        let windows =
+            MapHeaders::from_pairs(&[("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")]);
+        let mut request = req("/", None, &windows);
+        request.country = Some("US");
+        let decision = engine.inspect(WafPhase::RequestHeaders, &request);
+        assert_eq!(
+            decision.action,
+            WafAction::Block,
+            "US+Windows must be blocked"
+        );
+        assert_eq!(decision.violations[0].rule_id.as_str(), "EXY-BLOCK-US");
+    }
+
+    /// FIX-02 security boundary: a user `allow` rule must not hide the
+    /// built-in detectors, which are evaluated before the custom rulesets.
+    #[test]
+    fn allow_rule_does_not_hide_builtin_detectors() {
+        let mut input = base_input();
+        input.builtins = crate::BuiltinDetectors::default();
+        input.rulesets[0].rules = vec![RuleInput {
+            scope: Default::default(),
+            response_override: None,
+            id: "EXY-ALLOW-TRAVERSAL".into(),
+            enabled: true,
+            phases: vec![WafPhase::RequestHeaders],
+            target: MatchTarget::Path,
+            pattern: "../".into(),
+            operator: MatchOperator::Contains,
+            action: WafAction::Allow,
+        }];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers = EmptyHeaders;
+        let decision = engine.inspect(
+            WafPhase::RequestHeaders,
+            &req("/api/../secret", None, &headers),
+        );
+        assert_eq!(
+            decision.action,
+            WafAction::Block,
+            "built-in detectors run before custom allow rules: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn client_ip_ipmatch_uses_resolved_peer_and_normalizes_mapped_ipv4() {
+        let mut input = base_input();
+        input.rulesets[0].rules = vec![RuleInput {
+            scope: Default::default(),
+            response_override: None,
+            id: "EXY-CLIENT-IP".into(),
+            enabled: true,
+            phases: vec![WafPhase::RequestHeaders],
+            target: MatchTarget::ClientIp,
+            pattern: "127.0.0.0/8".into(),
+            operator: MatchOperator::IpMatch,
+            action: WafAction::Block,
+        }];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers = EmptyHeaders;
+        let mut request = req("/", None, &headers);
+        request.client_ip = "::ffff:127.0.0.1".parse().unwrap();
+        assert_eq!(
+            engine.inspect(WafPhase::RequestHeaders, &request).action,
+            WafAction::Block
+        );
+        request.client_ip = "198.51.100.7".parse().unwrap();
+        assert_eq!(
+            engine.inspect(WafPhase::RequestHeaders, &request).action,
+            WafAction::Allow
+        );
+    }
+
+    #[test]
+    fn client_ip_exclusion_exempts_only_listed_cidr_from_named_rule() {
+        let mut input = base_input();
+        input.rulesets[0].rules = vec![RuleInput {
+            scope: Default::default(),
+            response_override: None,
+            id: "9100".into(),
+            enabled: true,
+            phases: vec![WafPhase::RequestHeaders],
+            target: MatchTarget::ClientIp,
+            pattern: "203.0.113.0/24".into(),
+            operator: MatchOperator::IpMatch,
+            action: WafAction::Block,
+        }];
+        input.exclusions.push(ExclusionInput {
+            host: None,
+            path_prefix: None,
+            method: None,
+            phases: Vec::new(),
+            fields: Vec::new(),
+            client_ips: vec!["203.0.113.7/32".into()],
+            rule_ids: vec!["9100".into()],
+        });
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers = EmptyHeaders;
+        let mut request = req("/", None, &headers);
+        request.client_ip = "203.0.113.7".parse().unwrap();
+        assert_eq!(
+            engine.inspect(WafPhase::RequestHeaders, &request).action,
+            WafAction::Allow,
+            "listed client IP must be exempt from rule 9100"
+        );
+        request.client_ip = "203.0.113.8".parse().unwrap();
+        assert_eq!(
+            engine.inspect(WafPhase::RequestHeaders, &request).action,
+            WafAction::Block,
+            "other IPs in the same /24 must stay blocked"
+        );
+    }
+
+    #[test]
+    fn multipart_file_payload_is_not_command_injection() {
+        let mut input = base_input();
+        input.limits.max_body_bytes = 4096;
+        input.builtins = Default::default();
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers =
+            MapHeaders::from_pairs(&[("content-type", "multipart/form-data; boundary=XB")]);
+        let file_body = b"--XB\r\nContent-Disposition: form-data; name=\"file\"; filename=\"w.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n;cat /etc/passwd\r\n$(id)\r\n--XB--\r\n";
+        let mut state = BodyInspectionState::default();
+        let decision = engine.inspect_body_chunk(
+            &req("/wp-json/wp/v2/media", None, &headers),
+            file_body,
+            true,
+            &mut state,
+        );
+        assert_eq!(
+            decision.action,
+            WafAction::Allow,
+            "binary file payload must not match EXY-CMD: {decision:?}"
+        );
+
+        let text_body = b"--XB\r\nContent-Disposition: form-data; name=\"cmd\"\r\n\r\n;cat /etc/passwd\r\n--XB--\r\n";
+        let mut state = BodyInspectionState::default();
+        let decision = engine.inspect_body_chunk(
+            &req("/wp-json/wp/v2/media", None, &headers),
+            text_body,
+            true,
+            &mut state,
+        );
+        assert_eq!(decision.action, WafAction::Block);
+        assert!(
+            decision
+                .violations
+                .iter()
+                .any(|v| v.rule_id.as_str() == "EXY-CMD-1001"),
+            "text multipart fields must stay inspectable: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn multipart_file_payload_split_across_chunks_stays_allowed() {
+        let mut input = base_input();
+        input.limits.max_body_bytes = 4096;
+        input.builtins = Default::default();
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers =
+            MapHeaders::from_pairs(&[("content-type", "multipart/form-data; boundary=XB")]);
+        let first = b"--XB\r\nContent-Disposition: form-data; name=\"file\"; filename=\"w.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG";
+        let second = b"\r\n;cat /etc/passwd\r\n--XB--\r\n";
+        let mut state = BodyInspectionState::default();
+        assert_eq!(
+            engine
+                .inspect_body_chunk(&req("/upload", None, &headers), first, false, &mut state)
+                .action,
+            WafAction::Allow
+        );
+        let decision =
+            engine.inspect_body_chunk(&req("/upload", None, &headers), second, true, &mut state);
+        assert_eq!(
+            decision.action,
+            WafAction::Allow,
+            "a split binary file part must not be inspected as text: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn body_regex_uses_bytes_without_lossy_utf8() {
+        let mut input = base_input();
+        input.limits.max_body_bytes = 1024;
+        input.rulesets[0].rules = vec![RuleInput {
+            scope: Default::default(),
+            response_override: None,
+            id: "EXY-BODY-FFFD".into(),
+            enabled: true,
+            phases: vec![WafPhase::RequestBodyChunk],
+            target: MatchTarget::Body,
+            pattern: "\\x{FFFD}".into(),
+            operator: MatchOperator::Regex,
+            action: WafAction::Block,
+        }];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers = EmptyHeaders;
+        let mut state = BodyInspectionState::default();
+        let decision =
+            engine.inspect_body_chunk(&req("/", None, &headers), &[0xff], true, &mut state);
+        assert_eq!(
+            decision.action,
+            WafAction::Allow,
+            "invalid UTF-8 must not be rewritten to U+FFFD and match"
+        );
+    }
+
+    #[test]
+    fn body_rule_matches_pattern_split_across_reads() {
+        let mut input = base_input();
+        input.limits.max_body_bytes = 1024;
+        input.rulesets[0].rules = vec![RuleInput {
+            scope: Default::default(),
+            response_override: None,
+            id: "EXY-SPLIT".into(),
+            enabled: true,
+            phases: vec![WafPhase::RequestBodyChunk],
+            target: MatchTarget::Body,
+            pattern: "/admin/secret".into(),
+            operator: MatchOperator::Contains,
+            action: WafAction::Block,
+        }];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers = EmptyHeaders;
+        let request = req("/", None, &headers);
+        let mut state = BodyInspectionState::default();
+        let first = engine.inspect_body_chunk(&request, b"xx/admin/se", false, &mut state);
+        assert_eq!(first.action, WafAction::Allow);
+        let second = engine.inspect_body_chunk(&request, b"cret/yy", true, &mut state);
+        assert_eq!(
+            second.action,
+            WafAction::Block,
+            "a body match split across reads must not be lost"
+        );
+    }
+
+    #[test]
+    fn body_limit_reports_truncated_and_blocks_under_block_policy() {
+        let mut input = base_input();
+        input.limits.max_body_bytes = 8;
+        input.limits.on_limit = OnInspectionLimit::Block;
+        input.rulesets[0].rules = vec![RuleInput {
+            scope: Default::default(),
+            response_override: None,
+            id: "EXY-LATE".into(),
+            enabled: true,
+            phases: vec![WafPhase::RequestBodyChunk],
+            target: MatchTarget::Body,
+            pattern: "late".into(),
+            operator: MatchOperator::Contains,
+            action: WafAction::Block,
+        }];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers = EmptyHeaders;
+        let request = req("/", None, &headers);
+        let mut state = BodyInspectionState::default();
+        let decision = engine.inspect_body_chunk(&request, b"0123456789late", true, &mut state);
+        assert_eq!(decision.action, WafAction::Block);
+        assert!(decision.inspection_truncated);
+        assert!(state.limit_applied);
+    }
+
+    #[test]
+    fn monitor_mode_keeps_limit_observable_but_non_blocking() {
+        let mut input = base_input();
+        input.mode = WafMode::Monitor;
+        input.limits.max_body_bytes = 8;
+        input.limits.on_limit = OnInspectionLimit::Block;
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers = EmptyHeaders;
+        let mut state = BodyInspectionState::default();
+        let decision =
+            engine.inspect_body_chunk(&req("/", None, &headers), b"0123456789", true, &mut state);
+        assert!(!decision.is_blocking());
+        assert_eq!(decision.action, WafAction::Log);
+        assert!(decision.inspection_truncated);
+        assert!(state.limit_applied);
+    }
+
+    #[test]
+    fn operator_regex_matches_bounded_pattern() {
+        let mut input = base_input();
+        input.rulesets[0].rules = vec![RuleInput {
+            scope: Default::default(),
+            response_override: None,
+            id: "EXY-REGEX-ADMIN".into(),
+            enabled: true,
+            phases: vec![WafPhase::RequestHeaders],
+            target: MatchTarget::Path,
+            pattern: "^/admin/[0-9]+$".into(),
+            operator: MatchOperator::Regex,
+            action: WafAction::Block,
+        }];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers = EmptyHeaders;
+        assert_eq!(
+            engine
+                .inspect(WafPhase::RequestHeaders, &req("/admin/42", None, &headers))
+                .action,
+            WafAction::Block
+        );
+        assert_eq!(
+            engine
+                .inspect(WafPhase::RequestHeaders, &req("/admin/x", None, &headers))
+                .action,
+            WafAction::Allow
+        );
+    }
+
+    #[test]
+    fn invalid_regex_is_rejected_at_compile() {
+        let mut input = base_input();
+        input.rulesets[0].rules[0].operator = MatchOperator::Regex;
+        input.rulesets[0].rules[0].pattern = "[unclosed".into();
+        assert!(matches!(
+            NativeWafEngine::compile(input),
+            Err(CompileError::InvalidRegexPattern(_, _))
+        ));
+    }
+
+    #[test]
+    fn operators_equals_begins_ends_and_ipmatch() {
+        let mut input = base_input();
+        input.rulesets[0].rules = vec![
+            RuleInput {
+                scope: Default::default(),
+                response_override: None,
+                id: "EXY-EQUALS".into(),
+                enabled: true,
+                phases: vec![WafPhase::RequestHeaders],
+                target: MatchTarget::Header("x-mode".into()),
+                pattern: "exact".into(),
+                operator: MatchOperator::Equals,
+                action: WafAction::Block,
+            },
+            RuleInput {
+                scope: Default::default(),
+                response_override: None,
+                id: "EXY-BEGINS".into(),
+                enabled: true,
+                phases: vec![WafPhase::RequestHeaders],
+                target: MatchTarget::Header("x-prefix".into()),
+                pattern: "api-".into(),
+                operator: MatchOperator::BeginsWith,
+                action: WafAction::Block,
+            },
+            RuleInput {
+                scope: Default::default(),
+                response_override: None,
+                id: "EXY-ENDS".into(),
+                enabled: true,
+                phases: vec![WafPhase::RequestHeaders],
+                target: MatchTarget::Header("x-suffix".into()),
+                pattern: ".json".into(),
+                operator: MatchOperator::EndsWith,
+                action: WafAction::Block,
+            },
+            RuleInput {
+                scope: Default::default(),
+                response_override: None,
+                id: "EXY-IPMATCH".into(),
+                enabled: true,
+                phases: vec![WafPhase::RequestHeaders],
+                target: MatchTarget::Header("x-real-ip".into()),
+                pattern: "10.0.0.0/8, 192.0.2.10".into(),
+                operator: MatchOperator::IpMatch,
+                action: WafAction::Block,
+            },
+        ];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers = MapHeaders::from_pairs(&[
+            ("x-mode", "exact"),
+            ("x-prefix", "api-v1"),
+            ("x-suffix", "doc.json"),
+            ("x-real-ip", "10.1.2.3"),
+        ]);
+        assert_eq!(
+            engine
+                .inspect(WafPhase::RequestHeaders, &req("/", None, &headers))
+                .action,
+            WafAction::Block
+        );
+        let clean = MapHeaders::from_pairs(&[
+            ("x-mode", "exactly"),
+            ("x-prefix", "web-api"),
+            ("x-suffix", "doc.xml"),
+            ("x-real-ip", "203.0.113.5"),
+        ]);
+        assert_eq!(
+            engine
+                .inspect(WafPhase::RequestHeaders, &req("/", None, &clean))
+                .action,
+            WafAction::Allow
+        );
+    }
+
+    /// FIX-03 (BUG-03): custom `pattern` is a literal substring, not a regex.
+    /// The documentation and the engine must agree; regex metacharacters are
+    /// matched literally.
+    #[test]
+    fn custom_pattern_is_literal_not_regex() {
+        let mut input = base_input();
+        input.rulesets[0].rules = vec![RuleInput {
+            scope: Default::default(),
+            response_override: None,
+            id: "EXY-LITERAL-DOT".into(),
+            enabled: true,
+            phases: vec![WafPhase::RequestHeaders],
+            target: MatchTarget::Path,
+            pattern: "a.c".into(),
+            operator: MatchOperator::Contains,
+            action: WafAction::Block,
+        }];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers = EmptyHeaders;
+        assert_eq!(
+            engine
+                .inspect(WafPhase::RequestHeaders, &req("/a.c", None, &headers))
+                .action,
+            WafAction::Block,
+            "literal a.c must match the same three characters"
+        );
+        assert_eq!(
+            engine
+                .inspect(WafPhase::RequestHeaders, &req("/abc", None, &headers))
+                .action,
+            WafAction::Allow,
+            "a.c is not a regex: it must not match abc"
+        );
+    }
+
+    /// FIX-02 precedence: evaluation is source-ordered. A block that already
+    /// matched before the allow rule is not retroactively forgiven; an `allow`
+    /// only stops the rules that follow it.
+    #[test]
+    fn block_before_allow_is_not_forgiven() {
+        let mut input = base_input();
+        input.rulesets[0].rules = vec![
+            RuleInput {
+                scope: Default::default(),
+                response_override: None,
+                id: "EXY-BLOCK-US".into(),
+                enabled: true,
+                phases: vec![WafPhase::RequestHeaders],
+                target: MatchTarget::Country,
+                pattern: "US".into(),
+                operator: MatchOperator::Contains,
+                action: WafAction::Block,
+            },
+            RuleInput {
+                scope: Default::default(),
+                response_override: None,
+                id: "EXY-ALLOW-US-LINUX".into(),
+                enabled: true,
+                phases: vec![WafPhase::RequestHeaders],
+                target: MatchTarget::Header("user-agent".into()),
+                pattern: "Linux".into(),
+                operator: MatchOperator::Contains,
+                action: WafAction::Allow,
+            },
+        ];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let linux = MapHeaders::from_pairs(&[("user-agent", "Mozilla/5.0 (X11; Linux x86_64)")]);
+        let mut request = req("/", None, &linux);
+        request.country = Some("US");
+        let decision = engine.inspect(WafPhase::RequestHeaders, &request);
+        assert_eq!(
+            decision.action,
+            WafAction::Block,
+            "a block evaluated before the allow rule stays"
+        );
+    }
+    // ------------------------------------------------------------------
+    // FIX-02 cross-phase exemption, FIX-04 phases, FIX-05 GeoIP carry.
+    // ------------------------------------------------------------------
+
+    fn ruleset(id: &str, rules: Vec<RuleInput>) -> RulesetInput {
+        RulesetInput {
+            id: id.into(),
+            enabled: true,
+            rules,
+        }
+    }
+
+    fn rule(
+        id: &str,
+        phases: Vec<WafPhase>,
+        target: MatchTarget,
+        pattern: &str,
+        action: WafAction,
+    ) -> RuleInput {
+        RuleInput {
+            scope: Default::default(),
+            response_override: None,
+            id: id.into(),
+            enabled: true,
+            phases,
+            target,
+            pattern: pattern.into(),
+            operator: MatchOperator::Contains,
+            action,
+        }
+    }
+
+    /// FIX-02: an `allow` in the header phase exempts the same ruleset's later
+    /// body-phase rules for the same request, but never another ruleset's rules.
+    #[test]
+    fn allow_in_header_phase_exempts_same_ruleset_in_body_phase_only() {
+        let mut input = base_input();
+        input.limits.max_body_bytes = 1024;
+        input.rulesets = vec![
+            ruleset(
+                "geo-policy",
+                vec![
+                    rule(
+                        "EXY-ALLOW-LINUX",
+                        vec![WafPhase::RequestHeaders],
+                        MatchTarget::Header("user-agent".into()),
+                        "Linux",
+                        WafAction::Allow,
+                    ),
+                    rule(
+                        "EXY-SAME-RULESET-BODY",
+                        vec![WafPhase::RequestBodyChunk],
+                        MatchTarget::Body,
+                        "EVIL",
+                        WafAction::Block,
+                    ),
+                ],
+            ),
+            ruleset(
+                "other-policy",
+                vec![rule(
+                    "EXY-OTHER-RULESET-BODY",
+                    vec![WafPhase::RequestBodyChunk],
+                    MatchTarget::Body,
+                    "EVIL",
+                    WafAction::Block,
+                )],
+            ),
+        ];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let linux = MapHeaders::from_pairs(&[("user-agent", "Mozilla/5.0 (X11; Linux x86_64)")]);
+        let request = req("/", None, &linux);
+        let mut transaction = WafTransactionState::default();
+        let header =
+            engine.inspect_with_state(WafPhase::RequestHeaders, &request, &mut transaction);
+        assert_eq!(header.action, WafAction::Allow);
+        assert_eq!(transaction.exempted_rulesets(), ["geo-policy"]);
+
+        let mut body_state = BodyInspectionState::default();
+        let body = engine.inspect_body_chunk_with_state(
+            &request,
+            b"xxEVILyy",
+            true,
+            &mut body_state,
+            &mut transaction,
+        );
+        assert_eq!(body.action, WafAction::Block);
+        assert!(
+            body.violations
+                .iter()
+                .any(|v| v.rule_id.as_str() == "EXY-OTHER-RULESET-BODY"),
+            "other rulesets are never exempted: {body:?}"
+        );
+        assert!(
+            body.violations
+                .iter()
+                .all(|v| v.rule_id.as_str() != "EXY-SAME-RULESET-BODY"),
+            "same-ruleset body rule must be exempted: {body:?}"
+        );
+    }
+
+    /// FIX-02: same-phase `allow` only stops the rest of its own ruleset; a
+    /// later ruleset still runs (the old behavior stopped every ruleset).
+    #[test]
+    fn allow_in_one_ruleset_does_not_stop_other_rulesets_in_same_phase() {
+        let mut input = base_input();
+        input.rulesets = vec![
+            ruleset(
+                "first",
+                vec![rule(
+                    "EXY-ALLOW",
+                    vec![WafPhase::RequestHeaders],
+                    MatchTarget::Path,
+                    "/ok",
+                    WafAction::Allow,
+                )],
+            ),
+            ruleset(
+                "second",
+                vec![rule(
+                    "EXY-BLOCK",
+                    vec![WafPhase::RequestHeaders],
+                    MatchTarget::Path,
+                    "/ok",
+                    WafAction::Block,
+                )],
+            ),
+        ];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers = EmptyHeaders;
+        let mut transaction = WafTransactionState::default();
+        let decision = engine.inspect_with_state(
+            WafPhase::RequestHeaders,
+            &req("/ok", None, &headers),
+            &mut transaction,
+        );
+        assert_eq!(
+            decision.action,
+            WafAction::Block,
+            "allow only exempts its own ruleset: {decision:?}"
+        );
+        assert_eq!(decision.violations[0].rule_id.as_str(), "EXY-BLOCK");
+    }
+
+    /// FIX-02: the exemption is transaction-scoped. A second request uses a
+    /// fresh transaction, so a keepalive connection cannot inherit the first
+    /// request's exemption (or leak its GeoIP context).
+    #[test]
+    fn allow_exemption_does_not_leak_to_next_request() {
+        let mut input = base_input();
+        input.limits.max_body_bytes = 1024;
+        input.rulesets = vec![ruleset(
+            "geo-policy",
+            vec![
+                rule(
+                    "EXY-ALLOW-LINUX",
+                    vec![WafPhase::RequestHeaders],
+                    MatchTarget::Header("user-agent".into()),
+                    "Linux",
+                    WafAction::Allow,
+                ),
+                rule(
+                    "EXY-BODY-EVIL",
+                    vec![WafPhase::RequestBodyChunk],
+                    MatchTarget::Body,
+                    "EVIL",
+                    WafAction::Block,
+                ),
+            ],
+        )];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let linux = MapHeaders::from_pairs(&[("user-agent", "Mozilla/5.0 (X11; Linux x86_64)")]);
+        let mut first = WafTransactionState::default();
+        assert_eq!(
+            engine
+                .inspect_with_state(
+                    WafPhase::RequestHeaders,
+                    &req("/", None, &linux),
+                    &mut first
+                )
+                .action,
+            WafAction::Allow
+        );
+        assert!(first.is_ruleset_exempt("geo-policy"));
+
+        // Second request on the same engine/connection: fresh transaction.
+        let windows = MapHeaders::from_pairs(&[("user-agent", "Mozilla/5.0 (Windows NT 10.0)")]);
+        let mut second = WafTransactionState::default();
+        let header = engine.inspect_with_state(
+            WafPhase::RequestHeaders,
+            &req("/", None, &windows),
+            &mut second,
+        );
+        assert_eq!(header.action, WafAction::Allow, "allow rule does not match");
+        assert!(!second.is_ruleset_exempt("geo-policy"));
+        let mut body_state = BodyInspectionState::default();
+        let body = engine.inspect_body_chunk_with_state(
+            &req("/", None, &windows),
+            b"EVIL",
+            true,
+            &mut body_state,
+            &mut second,
+        );
+        assert_eq!(
+            body.action,
+            WafAction::Block,
+            "the second request must not inherit the first request's exemption: {body:?}"
+        );
+    }
+
+    /// FIX-05: the response phase reads the country carried in the transaction;
+    /// it never re-resolves GeoIP and never borrows another request's context.
+    #[test]
+    fn response_phase_country_uses_carried_context() {
+        let mut input = base_input();
+        input.rulesets = vec![ruleset(
+            "geo-response",
+            vec![rule(
+                "EXY-RESPONSE-BLOCK-US",
+                vec![WafPhase::ResponseHeaders],
+                MatchTarget::Country,
+                "US",
+                WafAction::Block,
+            )],
+        )];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers = EmptyHeaders;
+        let request = req("/", None, &headers);
+        let response = WafResponse {
+            status: 200,
+            headers: &headers,
+            body: None,
+        };
+
+        let mut us = WafTransactionState::default();
+        us.set_geo(WafGeoContext::resolved(Some("US"), Some("NA")));
+        assert_eq!(
+            engine
+                .inspect_response_with_state(
+                    WafPhase::ResponseHeaders,
+                    &request,
+                    &response,
+                    &mut us
+                )
+                .action,
+            WafAction::Block
+        );
+
+        let mut es = WafTransactionState::default();
+        es.set_geo(WafGeoContext::resolved(Some("ES"), Some("EU")));
+        assert_eq!(
+            engine
+                .inspect_response_with_state(
+                    WafPhase::ResponseHeaders,
+                    &request,
+                    &response,
+                    &mut es
+                )
+                .action,
+            WafAction::Allow
+        );
+
+        // Absent context must not be a silent allow: the decision carries an
+        // explicit evidence hit (Log) even though it is not blocking.
+        let mut absent = WafTransactionState::default();
+        let decision = engine.inspect_response_with_state(
+            WafPhase::ResponseHeaders,
+            &request,
+            &response,
+            &mut absent,
+        );
+        assert!(!decision.is_blocking());
+        assert_eq!(decision.action, WafAction::Log);
+        assert!(
+            decision
+                .violations
+                .iter()
+                .any(|v| v.rule_id.as_str() == RULE_ID_GEOIP_CONTEXT_UNAVAILABLE),
+            "absent GeoIP context must be visible: {decision:?}"
+        );
+    }
+
+    /// FIX-04: `response_headers` native rules see the real status and response
+    /// headers; `response_body_chunk` sees the real body window.
+    #[test]
+    fn response_phases_match_status_headers_and_body() {
+        let mut input = base_input();
+        input.rulesets = vec![ruleset(
+            "response",
+            vec![
+                rule(
+                    "EXY-STATUS-500",
+                    vec![WafPhase::ResponseHeaders],
+                    MatchTarget::Status,
+                    "500",
+                    WafAction::Block,
+                ),
+                rule(
+                    "EXY-RESPONSE-HEADER",
+                    vec![WafPhase::ResponseHeaders],
+                    MatchTarget::ResponseHeader("server".into()),
+                    "leaky",
+                    WafAction::Block,
+                ),
+                rule(
+                    "EXY-RESPONSE-BODY",
+                    vec![WafPhase::ResponseBodyChunk],
+                    MatchTarget::ResponseBody,
+                    "stack trace",
+                    WafAction::Block,
+                ),
+            ],
+        )];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let request_headers = EmptyHeaders;
+        let request = req("/", None, &request_headers);
+
+        let ok_headers = EmptyHeaders;
+        let ok = WafResponse {
+            status: 200,
+            headers: &ok_headers,
+            body: None,
+        };
+        let mut txn = WafTransactionState::default();
+        assert_eq!(
+            engine
+                .inspect_response_with_state(WafPhase::ResponseHeaders, &request, &ok, &mut txn)
+                .action,
+            WafAction::Allow
+        );
+
+        let error_headers = EmptyHeaders;
+        let error = WafResponse {
+            status: 500,
+            headers: &error_headers,
+            body: None,
+        };
+        let mut txn = WafTransactionState::default();
+        let decision = engine.inspect_response_with_state(
+            WafPhase::ResponseHeaders,
+            &request,
+            &error,
+            &mut txn,
+        );
+        assert_eq!(decision.action, WafAction::Block);
+        assert_eq!(decision.violations[0].rule_id.as_str(), "EXY-STATUS-500");
+
+        let leaked = MapHeaders::from_pairs(&[("server", "leaky/1.0")]);
+        let response = WafResponse {
+            status: 200,
+            headers: &leaked,
+            body: None,
+        };
+        let mut txn = WafTransactionState::default();
+        let decision = engine.inspect_response_with_state(
+            WafPhase::ResponseHeaders,
+            &request,
+            &response,
+            &mut txn,
+        );
+        assert_eq!(decision.action, WafAction::Block);
+        assert_eq!(
+            decision.violations[0].rule_id.as_str(),
+            "EXY-RESPONSE-HEADER"
+        );
+
+        let body_headers = EmptyHeaders;
+        let body_response = WafResponse {
+            status: 200,
+            headers: &body_headers,
+            body: Some(b"oops: stack trace follows"),
+        };
+        let mut txn = WafTransactionState::default();
+        let decision = engine.inspect_response_with_state(
+            WafPhase::ResponseBodyChunk,
+            &request,
+            &body_response,
+            &mut txn,
+        );
+        assert_eq!(decision.action, WafAction::Block);
+        assert_eq!(decision.violations[0].rule_id.as_str(), "EXY-RESPONSE-BODY");
+
+        // The body rule is not evaluated in the headers phase.
+        let mut txn = WafTransactionState::default();
+        assert_eq!(
+            engine
+                .inspect_response_with_state(
+                    WafPhase::ResponseHeaders,
+                    &request,
+                    &body_response,
+                    &mut txn
+                )
+                .action,
+            WafAction::Allow
+        );
+    }
+
+    /// FIX-02/FIX-04: an `allow` in `response_headers` exempts its own ruleset's
+    /// later response-body rules but not another ruleset's body rule.
+    #[test]
+    fn response_allow_exempts_same_ruleset_body_phase() {
+        let mut input = base_input();
+        input.rulesets = vec![
+            ruleset(
+                "first",
+                vec![
+                    rule(
+                        "EXY-ALLOW-RESPONSE",
+                        vec![WafPhase::ResponseHeaders],
+                        MatchTarget::Status,
+                        "200",
+                        WafAction::Allow,
+                    ),
+                    rule(
+                        "EXY-FIRST-BODY",
+                        vec![WafPhase::ResponseBodyChunk],
+                        MatchTarget::ResponseBody,
+                        "weird",
+                        WafAction::Block,
+                    ),
+                ],
+            ),
+            ruleset(
+                "second",
+                vec![rule(
+                    "EXY-SECOND-BODY",
+                    vec![WafPhase::ResponseBodyChunk],
+                    MatchTarget::ResponseBody,
+                    "weird",
+                    WafAction::Block,
+                )],
+            ),
+        ];
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let request_headers = EmptyHeaders;
+        let request = req("/", None, &request_headers);
+        let response_headers = EmptyHeaders;
+        let headers_response = WafResponse {
+            status: 200,
+            headers: &response_headers,
+            body: None,
+        };
+        let mut txn = WafTransactionState::default();
+        assert_eq!(
+            engine
+                .inspect_response_with_state(
+                    WafPhase::ResponseHeaders,
+                    &request,
+                    &headers_response,
+                    &mut txn
+                )
+                .action,
+            WafAction::Allow
+        );
+        assert!(txn.is_ruleset_exempt("first"));
+
+        let body_response = WafResponse {
+            status: 200,
+            headers: &response_headers,
+            body: Some(b"weird body"),
+        };
+        let decision = engine.inspect_response_with_state(
+            WafPhase::ResponseBodyChunk,
+            &request,
+            &body_response,
+            &mut txn,
+        );
+        assert_eq!(decision.action, WafAction::Block);
+        assert_eq!(decision.violations[0].rule_id.as_str(), "EXY-SECOND-BODY");
+        assert!(decision
+            .violations
+            .iter()
+            .all(|v| v.rule_id.as_str() != "EXY-FIRST-BODY"));
+    }
+
+    /// FIX-04: `connection` rules run with connection context (peer + GeoIP).
+    #[test]
+    fn connection_phase_rules_use_peer_and_country() {
+        let mut input = base_input();
+        input.rulesets = vec![ruleset(
+            "conn",
+            vec![
+                rule(
+                    "EXY-CONN-IP",
+                    vec![WafPhase::Connection],
+                    MatchTarget::ClientIp,
+                    "127.0.0.0/8",
+                    WafAction::Block,
+                ),
+                rule(
+                    "EXY-CONN-COUNTRY",
+                    vec![WafPhase::Connection],
+                    MatchTarget::Country,
+                    "US",
+                    WafAction::Block,
+                ),
+            ],
+        )];
+        input.rulesets[0].rules[0].operator = MatchOperator::IpMatch;
+        let engine = NativeWafEngine::compile(input).unwrap();
+        let headers = EmptyHeaders;
+        let mut txn = WafTransactionState::default();
+        let decision =
+            engine.inspect_with_state(WafPhase::Connection, &req("/", None, &headers), &mut txn);
+        assert_eq!(decision.action, WafAction::Block);
+        assert!(decision
+            .violations
+            .iter()
+            .any(|v| v.rule_id.as_str() == "EXY-CONN-IP"));
+
+        let mut txn = WafTransactionState::default();
+        txn.set_geo(WafGeoContext::resolved(Some("US"), Some("NA")));
+        let mut request = req("/", None, &headers);
+        request.client_ip = "198.51.100.7".parse().unwrap();
+        let decision = engine.inspect_with_state(WafPhase::Connection, &request, &mut txn);
+        assert_eq!(decision.action, WafAction::Block);
+        assert!(decision
+            .violations
+            .iter()
+            .any(|v| v.rule_id.as_str() == "EXY-CONN-COUNTRY"));
+
+        let mut txn = WafTransactionState::default();
+        let mut clean = req("/", None, &headers);
+        clean.client_ip = "198.51.100.7".parse().unwrap();
+        let decision = engine.inspect_with_state(WafPhase::Connection, &clean, &mut txn);
+        assert!(!decision.is_blocking());
+        assert!(
+            decision
+                .violations
+                .iter()
+                .any(|v| v.rule_id.as_str() == RULE_ID_GEOIP_CONTEXT_UNAVAILABLE),
+            "a connection country rule without GeoIP context must be observable: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn snapshot_reports_connection_and_response_native_rules() {
+        let mut input = base_input();
+        input.rulesets = vec![ruleset(
+            "native-phases",
+            vec![
+                rule(
+                    "CONN",
+                    vec![WafPhase::Connection],
+                    MatchTarget::ClientIp,
+                    "127.0.0.0/8",
+                    WafAction::Block,
+                ),
+                rule(
+                    "RESP",
+                    vec![WafPhase::ResponseHeaders],
+                    MatchTarget::Status,
+                    "500",
+                    WafAction::Block,
+                ),
+            ],
+        )];
+        input.rulesets[0].rules[0].operator = MatchOperator::IpMatch;
+        let engine = NativeWafEngine::compile(input).unwrap();
+        assert!(engine.inspects_connection());
+        assert!(engine.inspects_responses());
+        assert!(!engine.inspects_response_body());
     }
 }

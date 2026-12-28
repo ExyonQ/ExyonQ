@@ -29,6 +29,7 @@ use std::{
 };
 
 use dashmap::DashMap;
+use ring::signature::{UnparsedPublicKey, ED25519};
 use wasmtime::{
     Config, Engine, InstanceAllocationStrategy, Linker, Module, PoolingAllocationConfig, Store,
 };
@@ -45,6 +46,10 @@ pub enum WasmHostError {
     InvalidLimits(String),
     #[error("Plugin artifact rejected: {0}")]
     ArtifactRejected(String),
+    #[error("Plugin artifact signature rejected: {0}")]
+    ArtifactSignatureRejected(String),
+    #[error("Invalid plugin trust store: {0}")]
+    InvalidTrustStore(String),
     #[error("Plugin execution timeout: {0}ms")]
     Timeout(u64),
     #[error("Memory limit exceeded: {0} bytes")]
@@ -243,6 +248,9 @@ impl Default for PluginLimits {
 pub const HOST_PLUGIN_ABI: &str = "exyonq:plugin@0.1.0";
 /// Artifact manifest file expected next to the plugin's `.wasm`.
 pub const MANIFEST_FILE: &str = "plugin.toml";
+/// Domain-separation prefix of the canonical statement an artifact signature
+/// covers. Bump the `vN` suffix if the statement layout ever changes.
+pub const ARTIFACT_SIGNING_DOMAIN: &str = "exyonq-plugin-artifact/v1";
 
 /// Verified identity of a plugin artifact on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -251,6 +259,155 @@ pub struct ArtifactInfo {
     pub abi: String,
     pub sha256: String,
     pub wasm_path: std::path::PathBuf,
+    /// Id of the trusted key whose Ed25519 signature accepted this artifact.
+    pub key_id: String,
+}
+
+/// An artifact whose manifest, digest and Ed25519 signature verified, together
+/// with the exact wasm bytes those checks covered.
+///
+/// [`WasmPlugin::load_artifact`] compiles [`Self::wasm_bytes`] rather than
+/// reopening the path, so the bytes that were verified are the bytes Wasmtime
+/// compiles.
+#[derive(Debug, Clone)]
+pub struct VerifiedArtifact {
+    /// Verified manifest identity.
+    pub info: ArtifactInfo,
+    wasm_bytes: Vec<u8>,
+}
+
+impl VerifiedArtifact {
+    /// Byte-for-byte content that the digest and signature covered.
+    pub fn wasm_bytes(&self) -> &[u8] {
+        &self.wasm_bytes
+    }
+
+    /// Consume the artifact, keeping the verified identity and wasm bytes.
+    pub fn into_parts(self) -> (ArtifactInfo, Vec<u8>) {
+        (self.info, self.wasm_bytes)
+    }
+}
+
+/// Public half of a plugin signing key trusted by this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrustedPluginKey {
+    /// Stable identifier written in `plugin.toml` as `key_id`.
+    pub id: String,
+    /// Raw Ed25519 public key (32 bytes).
+    pub public_key: [u8; 32],
+}
+
+/// Trusted plugin signing keys and the ids that have been revoked.
+///
+/// Constructed from a TOML key file or programmatically. An empty store trusts
+/// nobody, so every signed artifact is refused. The host never derives a key
+/// from a release identity or a private key automatically: the operator
+/// registers the public halves explicitly.
+#[derive(Debug, Clone, Default)]
+pub struct PluginTrust {
+    keys: Vec<TrustedPluginKey>,
+    revoked: Vec<String>,
+}
+
+impl PluginTrust {
+    /// Empty trust store; every artifact is refused until a key is added.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a trusted key. Refuses an empty id or a duplicate id.
+    pub fn add_key(&mut self, id: impl Into<String>, public_key: [u8; 32]) -> Result<()> {
+        let id = id.into();
+        let id = id.trim();
+        if id.is_empty() {
+            return Err(WasmHostError::InvalidTrustStore(
+                "trusted key id must not be empty".into(),
+            ));
+        }
+        if self.keys.iter().any(|key| key.id == id) {
+            return Err(WasmHostError::InvalidTrustStore(format!(
+                "duplicate trusted key id: {id}"
+            )));
+        }
+        self.keys.push(TrustedPluginKey {
+            id: id.to_string(),
+            public_key,
+        });
+        Ok(())
+    }
+
+    /// Revoke a key id. Revocation wins over a present public key and does not
+    /// require the key to be in the store.
+    pub fn revoke(&mut self, id: impl Into<String>) {
+        let id = id.into();
+        let id = id.trim();
+        if !id.is_empty() && !self.revoked.iter().any(|revoked| revoked == id) {
+            self.revoked.push(id.to_string());
+        }
+    }
+
+    /// Parse a trust store:
+    ///
+    /// ```toml
+    /// revoked = ["old-key"]
+    ///
+    /// [[key]]
+    /// id = "release-2026"
+    /// public_key = "<64 hex chars>"
+    /// ```
+    pub fn from_toml(raw: &str) -> Result<Self> {
+        let file: TrustFile = toml::from_str(raw)
+            .map_err(|err| WasmHostError::InvalidTrustStore(format!("invalid TOML: {err}")))?;
+        let mut trust = Self::new();
+        for key in file.key {
+            let public_key = decode_hex::<32>(key.public_key.trim()).ok_or_else(|| {
+                WasmHostError::InvalidTrustStore(format!(
+                    "public_key for {:?} must be 64 hex characters",
+                    key.id
+                ))
+            })?;
+            trust.add_key(key.id, public_key)?;
+        }
+        for id in file.revoked {
+            trust.revoke(id);
+        }
+        Ok(trust)
+    }
+
+    /// Load and parse a trust store file.
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            WasmHostError::InvalidTrustStore(format!("cannot read {}: {err}", path.display()))
+        })?;
+        Self::from_toml(&raw)
+    }
+
+    fn key(&self, id: &str) -> Option<&[u8; 32]> {
+        self.keys
+            .iter()
+            .find(|key| key.id == id)
+            .map(|key| &key.public_key)
+    }
+
+    fn is_revoked(&self, id: &str) -> bool {
+        self.revoked.iter().any(|revoked| revoked == id)
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustFile {
+    #[serde(default)]
+    revoked: Vec<String>,
+    #[serde(default)]
+    key: Vec<TrustKeyFile>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustKeyFile {
+    id: String,
+    public_key: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -265,6 +422,10 @@ struct ManifestTable {
     sha256: String,
     #[serde(default)]
     abi: Option<String>,
+    #[serde(default)]
+    key_id: Option<String>,
+    #[serde(default)]
+    signature: Option<String>,
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -275,14 +436,77 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Verify a plugin artifact directory: manifest, wasm digest and ABI.
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
+    let bytes = value.as_bytes();
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    // The length is already checked to be exactly `N * 2`, so every chunk is
+    // a full pair.
+    for (index, pair) in bytes.chunks(2).enumerate() {
+        out[index] = (hex_value(pair[0])? << 4) | hex_value(pair[1])?;
+    }
+    Some(out)
+}
+
+fn statement_field(out: &mut Vec<u8>, label: &str, value: &str) {
+    out.extend_from_slice(label.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(value.len().to_string().as_bytes());
+    out.push(b':');
+    out.extend_from_slice(value.as_bytes());
+    out.push(b'\n');
+}
+
+/// Canonical byte string covered by an artifact Ed25519 signature.
 ///
-/// Identity half of NG-23: the loader refuses a `.wasm` whose bytes do not
-/// match the digest in its `plugin.toml`, an absolute or `..`-escaping wasm
-/// path, a missing manifest and an ABI that does not match
-/// [`HOST_PLUGIN_ABI`]. Cryptographic signatures (Ed25519) are the remaining
-/// half and are not implemented yet.
-pub fn verify_artifact(dir: &Path) -> Result<ArtifactInfo> {
+/// Layout (UTF-8, `\n` is one byte, `<len>` is decimal byte length):
+///
+/// ```text
+/// exyonq-plugin-artifact/v1\n
+/// name <len>:<name>\n
+/// wasm <len>:<wasm>\n
+/// sha256 <len>:<lowercase sha256 hex of the wasm bytes>\n
+/// abi <len>:<declared abi, empty when the manifest omits it>\n
+/// ```
+///
+/// Length prefixes make the statement unambiguous for any field content; the
+/// digest binds the wasm bytes and the remaining fields bind the manifest.
+fn signing_statement(name: &str, wasm: &str, sha256: &str, abi: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(96 + name.len() + wasm.len() + sha256.len() + abi.len());
+    out.extend_from_slice(ARTIFACT_SIGNING_DOMAIN.as_bytes());
+    out.push(b'\n');
+    statement_field(&mut out, "name", name);
+    statement_field(&mut out, "wasm", wasm);
+    statement_field(&mut out, "sha256", sha256);
+    statement_field(&mut out, "abi", abi);
+    out
+}
+
+fn rejected_signature(reason: impl Into<String>) -> WasmHostError {
+    WasmHostError::ArtifactSignatureRejected(reason.into())
+}
+
+/// Verify a plugin artifact directory end to end: manifest, wasm digest, ABI
+/// and Ed25519 signature over the canonical statement.
+///
+/// NG-23 identity and signature half: the loader refuses a `.wasm` whose bytes
+/// do not match the digest in `plugin.toml`, an absolute or `..`-escaping wasm
+/// path, a missing manifest, an ABI that does not match [`HOST_PLUGIN_ABI`], a
+/// missing or malformed signature, and a signature from an unknown or revoked
+/// key. Every check runs before Wasmtime compiles anything, and the returned
+/// [`VerifiedArtifact`] carries the exact bytes that were hashed and verified.
+pub fn verify_artifact(dir: &Path, trust: &PluginTrust) -> Result<VerifiedArtifact> {
     let manifest_path = dir.join(MANIFEST_FILE);
     let raw = std::fs::read_to_string(&manifest_path).map_err(|err| {
         WasmHostError::ArtifactRejected(format!("cannot read {}: {err}", manifest_path.display()))
@@ -311,6 +535,8 @@ pub fn verify_artifact(dir: &Path) -> Result<ArtifactInfo> {
         ));
     }
     let wasm_path = dir.join(relative);
+    // Read the wasm exactly once. The digest and the signature cover these
+    // bytes, and the loader compiles these same bytes (never the path again).
     let bytes = std::fs::read(&wasm_path).map_err(|err| {
         WasmHostError::ArtifactRejected(format!("cannot read {}: {err}", wasm_path.display()))
     })?;
@@ -322,18 +548,56 @@ pub fn verify_artifact(dir: &Path) -> Result<ArtifactInfo> {
             table.sha256
         )));
     }
-    if let Some(abi) = table.abi.as_deref() {
-        if abi != HOST_PLUGIN_ABI {
+
+    let signature_hex = table
+        .signature
+        .as_deref()
+        .ok_or_else(|| rejected_signature("artifact has no signature"))?;
+    let key_id = table
+        .key_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| rejected_signature("manifest has no key_id"))?;
+    if trust.is_revoked(key_id) {
+        return Err(rejected_signature(format!("signing key revoked: {key_id}")));
+    }
+    let public_key = trust
+        .key(key_id)
+        .ok_or_else(|| rejected_signature(format!("unknown signing key: {key_id}")))?;
+    let signature = decode_hex::<64>(signature_hex.trim())
+        .ok_or_else(|| rejected_signature("signature must be 64 bytes of hex"))?;
+    let statement = signing_statement(
+        &table.name,
+        &table.wasm,
+        &observed,
+        table.abi.as_deref().unwrap_or(""),
+    );
+    UnparsedPublicKey::new(&ED25519, public_key.as_slice())
+        .verify(&statement, &signature)
+        .map_err(|_| {
+            rejected_signature(format!("signature verification failed for key {key_id}"))
+        })?;
+
+    let abi = match table.abi.as_deref() {
+        Some(abi) if abi == HOST_PLUGIN_ABI => abi.to_string(),
+        Some(abi) => {
             return Err(WasmHostError::ArtifactRejected(format!(
                 "ABI mismatch: manifest={abi} host={HOST_PLUGIN_ABI}"
-            )));
+            )))
         }
-    }
-    Ok(ArtifactInfo {
-        name: table.name,
-        abi: table.abi.unwrap_or_else(|| HOST_PLUGIN_ABI.to_string()),
-        sha256: observed,
-        wasm_path,
+        None => HOST_PLUGIN_ABI.to_string(),
+    };
+
+    Ok(VerifiedArtifact {
+        info: ArtifactInfo {
+            name: table.name,
+            abi,
+            sha256: observed,
+            wasm_path,
+            key_id: key_id.to_string(),
+        },
+        wasm_bytes: bytes,
     })
 }
 
@@ -347,6 +611,12 @@ pub struct WasmPlugin {
 }
 
 impl WasmPlugin {
+    /// Load a plugin directly from a wasm path **without** artifact
+    /// verification.
+    ///
+    /// Only for tests and embedding experiments that build the module bytes in
+    /// process. Deployed artifacts must go through [`Self::load_artifact`],
+    /// which verifies the manifest, digest and Ed25519 signature first.
     pub fn load(
         name: &str,
         wasm_path: &Path,
@@ -365,10 +635,25 @@ impl WasmPlugin {
         })
     }
 
-    /// Load a plugin only after its artifact manifest and wasm digest verify.
-    pub fn load_artifact(dir: &Path, config_json: &str, limits: PluginLimits) -> Result<Self> {
-        let artifact = verify_artifact(dir)?;
-        Self::load(&artifact.name, &artifact.wasm_path, config_json, limits)
+    /// Load a plugin only after its manifest, wasm digest and Ed25519 signature
+    /// verify, then compile the exact bytes that were verified.
+    pub fn load_artifact(
+        dir: &Path,
+        config_json: &str,
+        limits: PluginLimits,
+        trust: &PluginTrust,
+    ) -> Result<Self> {
+        let artifact = verify_artifact(dir, trust)?;
+        limits.validate()?;
+        let engine = create_engine_with_memory_limit(limits.max_memory_bytes)?;
+        let module = Module::new(&engine, artifact.wasm_bytes())?;
+        Ok(Self {
+            name: artifact.info.name,
+            module,
+            config_json: config_json.to_string(),
+            engine,
+            limits,
+        })
     }
 
     pub fn name(&self) -> &str {
@@ -786,15 +1071,18 @@ impl WasmPluginManager {
         }
     }
 
+    /// Load a plugin artifact after manifest, digest, ABI and signature
+    /// verification. This is the manager's only loader entry point: there is no
+    /// unverified path into the plugin map.
     pub fn load_plugin(
         &mut self,
-        name: &str,
-        wasm_path: &Path,
+        dir: &Path,
         config_json: &str,
         limits: PluginLimits,
+        trust: &PluginTrust,
     ) -> Result<()> {
-        let plugin = WasmPlugin::load(name, wasm_path, config_json, limits)?;
-        self.plugins.insert(name.to_string(), plugin);
+        let plugin = WasmPlugin::load_artifact(dir, config_json, limits, trust)?;
+        self.plugins.insert(plugin.name().to_string(), plugin);
         Ok(())
     }
 

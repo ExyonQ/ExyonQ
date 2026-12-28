@@ -9,26 +9,29 @@
 # a clean checkout of that exact commit. The corpus is vendored under
 # scripts/gates/fixtures so the requests do not drift with the upstream repo.
 #
-# Current status: green on native Netcup amd64 and Oracle arm64 over CRS
-# v4.25.0 (2026-11-04), and re-measured green on macOS arm64 on 2026-11-17 over
-# source_revision cfd84c2 (debug binary sha256 691d379c...): block mode
-# failures=0/4628 with 32 evidence-backed exclusions (33 until 2026-11-29: EXQ-11
-# rejects an empty HTTP/1.1 Host with 400, which made the CRS-920290-t1 parser
-# difference disappear and its exclusion stale), and the dry-run pass
-# failures=0/4628 with real rule hits (violations_949110=5947). The earlier
-# 10/4628 red was a request-pipeline defect, not this harness: the canonical
-# path was returned decoded and re-injected into `http::Uri`, so requests whose
-# path carried `%20`/`%FF` answered 400 before the WAF ran (hits=0) while
-# ModSecurity served the same bytes 200/hits=1; `b10d524` keeps the canonical
-# path in URI form and those ten cases now match the reference. Do not add a
-# product defect to the exclusion list. The "in CI" clause remains open because
-# .github/workflows/crs-diff.yml has not run in GitHub Actions; it requires a
-# push to a configured upstream. The workflow obtains the pinned tree with
-# scripts/gates/crs-fetch.sh (repository + tag + commit, fail-closed) and pins
-# the reference engine image by digest, so the differential cannot drift with a
-# floating tag. The local default is pinned to the same digest. The exclusions
-# cover parser/reference differences only; do not add a product defect to that
-# list.
+# Current status (2026-12-27): green with final 0.9.4 release binaries on
+# Netcup amd64 (71e4258b...) and Oracle arm64 (9014f9c6...) over CRS v4.25.0:
+# block failures=0/4628 with 32 evidence-backed exclusions; dry-run
+# failures=0/4628 (would_block=3900). A real GitHub Actions run of
+# .github/workflows/crs-diff.yml (run 46301214443, 2026-11-29) passed at committed
+# head df5c152 (binary 9e956186...) with the same 32 exclusions and dry-run
+# would_block=3900. That CI run does NOT cover the uncommitted 0.9.4 worktree;
+# its CI clause remains pending until a commit/push is authorized and a new run
+# is recorded. See docs/waf/crs-subset-profile.md and
+# report/evidence/dod04-f8a-20261227/. The earlier 33-exclusion figure (until
+# 2026-11-29) was historical: EXQ-11 rejects an empty HTTP/1.1 Host with 400,
+# which made the CRS-920290-t1 parser difference disappear and its exclusion
+# stale. The earlier 10/4628 red was a request-pipeline defect, not this
+# harness: the canonical path was returned decoded and re-injected into
+# `http::Uri`, so requests whose path carried `%20`/`%FF` answered 400 before the
+# WAF ran (hits=0) while ModSecurity served the same bytes 200/hits=1;
+# `b10d524` keeps the canonical path in URI form and those ten cases now match
+# the reference. Do not add a product defect to the exclusion list. The
+# workflow obtains the pinned tree with scripts/gates/crs-fetch.sh (repository +
+# tag + commit, fail-closed) and pins the reference engine image by digest, so
+# the differential cannot drift with a floating tag. The local default is pinned
+# to the same digest. The exclusions cover parser/reference differences only; do
+# not add a product defect to that list.
 #
 # Set CRS_DRY_RUN=1 for the monitor-mode pass: ExyonQ must not block any of the
 # 4628 requests (no 403/429) and must still record real CRS rule hits; the

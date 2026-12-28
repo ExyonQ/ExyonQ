@@ -128,6 +128,9 @@ pub struct Http3ConnectionLease {
     token: ConnectionLifecycleToken,
     /// OL-03 connection-level slot, held for the QUIC connection lifetime.
     _throttle: Option<crate::client_throttle::ClientGuard>,
+    /// FIX-11 process-wide connection permit, held for the QUIC connection
+    /// lifetime so an H3 connection counts against `tuning.max_connections`.
+    _connection: Option<crate::server::global_limits::ConnectionPermit>,
 }
 
 /// Core implementation of kernel QUIC connection admission.
@@ -152,12 +155,14 @@ impl CoreHttp3Lifecycle {
     fn lease(
         &self,
         throttle: Option<crate::client_throttle::ClientGuard>,
+        connection: Option<crate::server::global_limits::ConnectionPermit>,
     ) -> Result<Http3ConnectionLease, Http3DrainRejected> {
         self.ops
             .try_enter()
             .map(|token| Http3ConnectionLease {
                 token,
                 _throttle: throttle,
+                _connection: connection,
             })
             .map_err(|_| Http3DrainRejected)
     }
@@ -166,10 +171,26 @@ impl CoreHttp3Lifecycle {
 impl Http3ConnectionLifecycle for CoreHttp3Lifecycle {
     type Lease = Http3ConnectionLease;
 
+    /// Admission-only entry point for tests and drain checks; the production
+    /// listener calls [`Self::try_enter_connection_for`] with the peer address.
+    /// It intentionally has no WAF/global-limit context (no peer address).
     fn try_enter_connection(&self) -> Result<Http3ConnectionLease, Http3DrainRejected> {
-        self.lease(None)
+        self.lease(None, None)
     }
 
+    /// FIX-04/FIX-11: H3 connection admission, called by every provider after
+    /// the QUIC connection is accepted and before any stream is dispatched.
+    ///
+    /// This is post-accept/pre-dispatch, **not** pre-handshake: the QUIC/TLS
+    /// handshake has already completed when providers invoke this hook. A WAF
+    /// `connection`-phase block, an exhausted global `max_connections` budget,
+    /// the per-client throttle or a draining lifecycle rejects the connection;
+    /// providers then close/drop it without serving a request.
+    ///
+    /// The global connection permit is moved into the returned lease and is
+    /// released only when the lease is dropped, so rejected connections (and
+    /// failures before the lease is built) never retain a permit or leave the
+    /// lifecycle counter incremented.
     fn try_enter_connection_for(
         &self,
         peer_ip: &str,
@@ -181,10 +202,33 @@ impl Http3ConnectionLifecycle for CoreHttp3Lifecycle {
             .parse()
             .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
         let state = read_state(shared);
+        // FIX-04: connection-phase WAF at admission, mirroring the H1/H2
+        // accept paths. Only connection rules run; GeoIP is resolved from the
+        // same generation snapshot the request path uses.
+        if state.waf_wire_inspection_active && state.waf.inspects_connection() {
+            let geo = state.snapshot.geoip_country(ip);
+            let verdict = crate::waf::inspect_connection(
+                state.waf.as_ref(),
+                ip,
+                geo.as_ref().map(|country| country.iso_code.as_str()),
+                geo.as_ref()
+                    .and_then(|country| country.continent_code.as_deref()),
+                state.waf_enforce,
+            );
+            if verdict == crate::waf::ConnectionAdmission::Drop {
+                return Err(Http3DrainRejected);
+            }
+        }
+        // FIX-11: process-wide connection budget. The permit rides in the lease
+        // and is released on drop (normal close, error or rejection).
+        let connection = crate::server::global_limits::try_acquire_connection(
+            state.config.tuning.max_connections,
+        )
+        .ok_or(Http3DrainRejected)?;
         let guard =
             crate::client_throttle::acquire_connection(&state.config.modules.ratelimit.client, ip)
                 .map_err(|_| Http3DrainRejected)?;
-        self.lease(guard)
+        self.lease(guard, Some(connection))
     }
 }
 
@@ -234,6 +278,13 @@ impl Http3DispatchService for CoreHttp3Dispatcher {
             req,
         )
         .await;
+        if response
+            .extensions()
+            .get::<crate::waf::WafCloseConnection>()
+            .is_some()
+        {
+            return Err(Box::new(exyonq_module_api::http3_runtime::Http3StreamAbort));
+        }
         materialize_response(response)
             .await
             .map_err(|err| -> Http3DispatchError {

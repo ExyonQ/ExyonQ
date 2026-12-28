@@ -1,0 +1,14 @@
+# Pinned generator options for the ExyonQ Admin API v2 client.
+# Run `python3 scripts/control-api/generate-v2-client.py --update` from the
+# repository root; `--check` regenerates into a temporary directory and
+# compares. See scripts/control-api/patches/v2-client-transport.py.
+[generator]
+spec_path = "../../docs/control-api/openapi-v2.json"
+output_dir = "../../crates/exyonq-control-api-client/src/generated_v2"
+module_name = "generated_v2"
+
+[features]
+enable_async_client = true
+
+[http_client.tracing]
+enabled = false

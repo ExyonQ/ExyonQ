@@ -146,7 +146,7 @@ run_step files-xml env \
     "$PYTHON" -u "$ROOT/scripts/gates/crs-files-xml-diff.py" || true
 
 check_log block.log '^failures=0/4628$' 'block failures=0/4628'
-check_log block.log '^excluded_with_evidence=33/4628$' 'block 33 evidence-backed exclusions'
+check_log block.log '^excluded_with_evidence=32/4628$' 'block 32 evidence-backed exclusions'
 check_log block.log '^mode=block$' 'block mode marker'
 check_log dryrun.log '^failures=0/4628$' 'dry-run failures=0/4628'
 check_log dryrun.log '^excluded_with_evidence=0/4628$' 'dry-run zero exclusions'

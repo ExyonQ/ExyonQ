@@ -46,9 +46,12 @@ pub mod pipeline_registry;
 pub mod platform;
 pub mod reload;
 pub mod server;
+mod ssi;
 pub mod stream_proxy;
 pub mod structural_route_rules;
 mod sub_filter;
+pub mod tls_identity_context;
+pub mod tls_metrics;
 pub mod waf;
 mod waf_body;
 mod waf_metrics;
@@ -63,6 +66,7 @@ pub use exyonq_mod_tls as tls;
 #[cfg(feature = "test-utils")]
 pub use exyonq_waf_api::{WafAbuseGate, WafDecision, WafPhase};
 pub use mirror::append_mirror_prometheus;
+pub use tls_metrics::append_tls_prometheus;
 pub use waf::{
     clear_waf_abuse_gate, commit_staged_waf_binding, commit_waf_reload,
     compute_wire_inspection_active, current_waf_engine, discard_staged_waf_binding,
@@ -102,6 +106,8 @@ pub use fcgi_cache_registry::{
     FcgiCacheHooks, FcgiCacheMetricsFns, ServeFn,
 };
 pub use http_cache::{apply_plan10b_cache_headers, plan10b_cache_headers_enabled};
+/// FIX-11: global connection/stream limit gauges and rejection counters for `/metrics`.
+pub use server::global_limits::append_global_limits_prometheus;
 
 /// Backward-compat type alias (KD4.1 — store lives in `exyonq-cache`).
 pub type CachedHttpResponse = CachedEntry;

@@ -15,29 +15,41 @@
  */
 //! ACME integration runtime — HTTP-01 store, bootstrap, renewal.
 
-use crate::{ensure_certificates, spawn_renewal_loop, AcmeRenewalOutcome, ChallengeStore};
+use crate::{
+    ensure_certificates, revoke_certificate, spawn_renewal_loop, AcmeRenewalOutcome, ChallengeStore,
+};
 use async_trait::async_trait;
-use exyonq_config_ir::AppConfig;
+use exyonq_config_ir::{AcmeConfig, AppConfig, TlsConfig};
 use exyonq_module_api::acme_integration::{
     register_acme_integration_service, AcmeIntegrationRegisterError, AcmeIntegrationService,
-    CertificatePublicationPort, ACME_HTTP01_WELL_KNOWN_PREFIX,
+    AcmeOperationResult, CertificatePublicationPort, ACME_HTTP01_WELL_KNOWN_PREFIX,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tracing::{info, warn};
 
 pub struct AcmeIntegrationRuntime {
     challenges: ChallengeStore,
+    publication: Mutex<Option<Arc<dyn CertificatePublicationPort>>>,
 }
 
 impl AcmeIntegrationRuntime {
     pub fn new() -> Self {
         Self {
             challenges: ChallengeStore::new(),
+            publication: Mutex::new(None),
         }
     }
 
     pub fn challenge_store(&self) -> &ChallengeStore {
         &self.challenges
+    }
+
+    fn publication(&self) -> Result<Arc<dyn CertificatePublicationPort>, String> {
+        self.publication
+            .lock()
+            .map_err(|_| "ACME publication lock poisoned".to_owned())?
+            .clone()
+            .ok_or_else(|| "ACME runtime has no certificate publication port yet".to_owned())
     }
 
     fn lookup_token(path: &str) -> Option<&str> {
@@ -67,6 +79,7 @@ impl AcmeIntegrationService for AcmeIntegrationRuntime {
         config: &AppConfig,
         publication: Arc<dyn CertificatePublicationPort>,
     ) {
+        *self.publication.lock().expect("acme publication") = Some(Arc::clone(&publication));
         // One order per `[[server]]` block: each block owns its cert/key files,
         // so a multi-domain listener issues and renews every certificate.
         let jobs = crate::manager::acme_jobs(config);
@@ -113,6 +126,32 @@ impl AcmeIntegrationService for AcmeIntegrationRuntime {
             },
         )
         .await;
+    }
+
+    async fn issue_certificate(
+        &self,
+        tls: &TlsConfig,
+        acme: &AcmeConfig,
+        force: bool,
+    ) -> Result<AcmeOperationResult, String> {
+        let publication = self.publication()?;
+        match ensure_certificates(tls, acme, &self.challenges, publication.as_ref(), force).await {
+            Ok(AcmeRenewalOutcome::Issued(paths)) => Ok(AcmeOperationResult {
+                cert: paths.cert,
+                issued: true,
+            }),
+            Ok(AcmeRenewalOutcome::SkippedExisting) => Ok(AcmeOperationResult {
+                cert: tls.cert.clone(),
+                issued: false,
+            }),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    async fn revoke_certificate(&self, tls: &TlsConfig, acme: &AcmeConfig) -> Result<(), String> {
+        revoke_certificate(tls, acme)
+            .await
+            .map_err(|err| err.to_string())
     }
 }
 

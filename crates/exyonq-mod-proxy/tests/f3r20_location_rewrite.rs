@@ -85,6 +85,9 @@ fn slot(port: u16, rewrites: Vec<(String, String)>) -> ProxyCompiledSlot {
         sticky_header: None,
         dns_refresh_ms: 0,
         location_rewrites: rewrites,
+        retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+            std::time::Duration::ZERO,
+        ),
     }
 }
 

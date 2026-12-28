@@ -234,6 +234,8 @@ struct PurgeResponseJson {
     generation: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<&'static str>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    not_found: bool,
 }
 
 fn outcome_json(outcome: &CachePurgeOutcome) -> PurgeResponseJson {
@@ -245,6 +247,7 @@ fn outcome_json(outcome: &CachePurgeOutcome) -> PurgeResponseJson {
         purged_bytes: outcome.purged_bytes,
         generation: outcome.generation,
         error: outcome.error,
+        not_found: outcome.not_found,
     }
 }
 
@@ -288,6 +291,7 @@ async fn handle_client(
             purged_bytes: 0,
             generation: 0,
             error: Some("invalid_key"),
+            not_found: false,
         })? + "\n";
         stream.write_all(payload.as_bytes()).await?;
         return Ok(());

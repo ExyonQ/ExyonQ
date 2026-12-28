@@ -47,6 +47,9 @@ pub struct ModulesConfig {
     /// NG-18 / ADR-064 Phase C: nginx `sub_filter` rules per route.
     #[serde(default, skip_serializing_if = "SubFilterConfig::is_default")]
     pub sub_filter: SubFilterConfig,
+    /// NG-22: nginx-compatible SSI (`ssi on`) per static route.
+    #[serde(default, skip_serializing_if = "SsiConfig::is_default")]
+    pub ssi: SsiConfig,
     /// NG-18 / ADR-064 Phase D: nginx `mirror` per route.
     #[serde(default, skip_serializing_if = "MirrorConfig::is_default")]
     pub mirror: MirrorConfig,
@@ -319,6 +322,111 @@ impl SubFilterConfig {
         }
         Ok(())
     }
+}
+
+/// Default nginx SSI error message.
+pub const DEFAULT_SSI_ERRMSG: &str = "[an error occurred while processing the directive]";
+/// Default nginx SSI time format (DATE_LOCAL / DATE_GMT / LAST_MODIFIED).
+pub const DEFAULT_SSI_TIMEFMT: &str = "%A, %d-%b-%Y %H:%M:%S %Z";
+/// Default include recursion ceiling.
+pub const DEFAULT_SSI_MAX_INCLUDE_DEPTH: u32 = 32;
+/// Absolute ceiling accepted for `modules.ssi.routes.<name>.max_include_depth`.
+pub const MAX_SSI_INCLUDE_DEPTH: u32 = 64;
+/// Default SSI output ceiling (8 MiB).
+pub const DEFAULT_SSI_MAX_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+/// Absolute ceiling accepted for `modules.ssi.routes.<name>.max_output_bytes`.
+pub const MAX_SSI_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// NG-22: nginx-compatible server-side includes for static routes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SsiConfig {
+    #[serde(default)]
+    pub routes: std::collections::BTreeMap<String, SsiRouteConfig>,
+}
+
+impl SsiConfig {
+    pub fn is_default(&self) -> bool {
+        self.routes.is_empty()
+    }
+
+    pub fn validate(&self) -> Result<(), crate::ConfigError> {
+        for (route, cfg) in &self.routes {
+            cfg.validate(route)?;
+        }
+        Ok(())
+    }
+}
+
+/// Per-route SSI policy. The route must be a static route with a `root`; SSI
+/// and the response cache (or `sub_filter`) are mutually exclusive there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SsiRouteConfig {
+    /// MIME types the filter applies to (default `text/html`).
+    #[serde(default = "default_ssi_types")]
+    pub types: Vec<String>,
+    /// Error text emitted in place of a malformed/failed directive.
+    #[serde(default)]
+    pub errmsg: Option<String>,
+    /// `strftime` format for DATE_LOCAL / DATE_GMT / LAST_MODIFIED.
+    #[serde(default)]
+    pub timefmt: Option<String>,
+    #[serde(default = "default_ssi_max_include_depth")]
+    pub max_include_depth: u32,
+    #[serde(default = "default_ssi_max_output_bytes")]
+    pub max_output_bytes: usize,
+}
+
+impl SsiRouteConfig {
+    pub fn errmsg(&self) -> &str {
+        self.errmsg.as_deref().unwrap_or(DEFAULT_SSI_ERRMSG)
+    }
+
+    pub fn timefmt(&self) -> &str {
+        self.timefmt.as_deref().unwrap_or(DEFAULT_SSI_TIMEFMT)
+    }
+
+    fn validate(&self, route: &str) -> Result<(), crate::ConfigError> {
+        if self.types.is_empty() || self.types.iter().any(|t| t.trim().is_empty()) {
+            return Err(crate::ConfigError::Parse(format!(
+                "modules.ssi.routes.{route}: types must be a non-empty list of MIME types"
+            )));
+        }
+        if !(1..=MAX_SSI_INCLUDE_DEPTH).contains(&self.max_include_depth) {
+            return Err(crate::ConfigError::Parse(format!(
+                "modules.ssi.routes.{route}.max_include_depth must be 1..={MAX_SSI_INCLUDE_DEPTH}"
+            )));
+        }
+        if !(1024..=MAX_SSI_OUTPUT_BYTES).contains(&self.max_output_bytes) {
+            return Err(crate::ConfigError::Parse(format!(
+                "modules.ssi.routes.{route}.max_output_bytes must be 1024..={MAX_SSI_OUTPUT_BYTES}"
+            )));
+        }
+        if self.errmsg.as_deref().is_some_and(|m| m.len() > 1024) {
+            return Err(crate::ConfigError::Parse(format!(
+                "modules.ssi.routes.{route}.errmsg must be at most 1024 bytes"
+            )));
+        }
+        if self.timefmt.as_deref().is_some_and(|f| f.len() > 1024) {
+            return Err(crate::ConfigError::Parse(format!(
+                "modules.ssi.routes.{route}.timefmt must be at most 1024 bytes"
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn default_ssi_types() -> Vec<String> {
+    vec!["text/html".to_string()]
+}
+
+fn default_ssi_max_include_depth() -> u32 {
+    DEFAULT_SSI_MAX_INCLUDE_DEPTH
+}
+
+fn default_ssi_max_output_bytes() -> usize {
+    DEFAULT_SSI_MAX_OUTPUT_BYTES
 }
 
 /// NG-11: trust-aware client-IP resolution (nginx `set_real_ip_from` +

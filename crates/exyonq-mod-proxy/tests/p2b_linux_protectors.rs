@@ -288,6 +288,9 @@ fn single_slot(target: &str) -> ProxyCompiledSlot {
         sticky_header: None,
         dns_refresh_ms: 0,
         location_rewrites: Vec::new(),
+        retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+            std::time::Duration::ZERO,
+        ),
     }
 }
 
@@ -318,6 +321,9 @@ fn multi_one_slot(target: &str) -> ProxyCompiledSlot {
         sticky_header: None,
         dns_refresh_ms: 0,
         location_rewrites: Vec::new(),
+        retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+            std::time::Duration::ZERO,
+        ),
     }
 }
 

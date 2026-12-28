@@ -33,6 +33,8 @@ pub struct UpstreamTarget {
     pub timeout: Duration,
     /// Cap021 connect-only retry budget (bound from compiled slot / generation).
     pub max_connect_retries: u8,
+    /// FIX-11 bounded retry/failover policy (bound from compiled slot / generation).
+    pub retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy,
     /// Stable peer key for request-local exclusion on retry (`scheme://host:port`).
     pub peer_key: String,
     /// NG-08: passive health peer state (ban/ramp). Transport paths record
@@ -67,6 +69,7 @@ impl UpstreamTarget {
             host,
             timeout: desc.timeout,
             max_connect_retries: desc.max_connect_retries,
+            retry: desc.retry,
             peer_key,
             passive: Arc::new(PassivePeer::disabled()),
             admin: Arc::new(EndpointAdmin::new(true, 1)),

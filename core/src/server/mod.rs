@@ -22,6 +22,7 @@ pub(crate) mod connection_errors;
 #[cfg(target_os = "linux")]
 pub(crate) mod connection_executor;
 pub(crate) mod drain_probes;
+pub mod global_limits;
 pub mod handler;
 #[cfg(target_os = "linux")]
 mod hyper_handoff;
@@ -89,12 +90,11 @@ use exyonq_mod_tls::{install_rustls_provider, SharedTlsAcceptor, TlsSessionCache
 use exyonq_module_api::acme_integration::acme_integration_service;
 use exyonq_module_api::kernel_control::control_plane_service;
 use exyonq_module_api::reload_runtime::reload_runtime_service;
-use handler::{serve_connection, ConnectionContext};
+use handler::{serve_connection, ConnectionContext, WafHandlerError};
 use hyper::header::{HeaderValue, CONNECTION};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as ServerBuilder;
 use state::ServerState;
-use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -109,6 +109,78 @@ use wire_dispatch::{dispatch_stream, dispatch_tcp, WireDispatchContext};
 /// address and gets its own socket (NG-25). Do not route this through
 /// [`run_on`] — that helper pins all servers to one address for tests and
 /// would silently collapse a multi-listener config into the primary one.
+/// #132: build the QUIC TLS settings for every effective HTTP/3 endpoint from
+/// a config (startup and reload). The reload path uses the same rules: one TLS
+/// policy per shared UDP socket, every certificate on disk, first pair default.
+pub(crate) fn http3_settings_for_reload(
+    config: &exyonq_config_ir::AppConfig,
+) -> anyhow::Result<Vec<exyonq_mod_http3::Http3Settings>> {
+    if !config.http3.enabled {
+        return Ok(Vec::new());
+    }
+    let mut endpoints: std::collections::BTreeMap<String, Vec<usize>> =
+        std::collections::BTreeMap::new();
+    for (idx, server) in config.servers.iter().enumerate() {
+        if let Some(addr) = config.http3.effective_listen_for(server) {
+            endpoints.entry(addr.to_string()).or_default().push(idx);
+        }
+    }
+    let mut out = Vec::new();
+    for (listen, indexes) in endpoints {
+        let addr = listen
+            .parse::<SocketAddr>()
+            .map_err(|_| anyhow::anyhow!("http3_listen {listen}: not a socket address"))?;
+        let mut tls_certs = Vec::new();
+        let mut missing = Vec::new();
+        let mut quic_policy: Option<(exyonq_mod_http3::Http3TlsPolicy, Vec<String>)> = None;
+        for idx in &indexes {
+            let server = &config.servers[*idx];
+            let Some(tls) = server.tls.as_ref() else {
+                continue;
+            };
+            let candidate = crate::reload::http3_tls_policy(tls);
+            match &quic_policy {
+                None => quic_policy = Some(candidate),
+                Some(existing) if *existing == candidate => {}
+                Some(_) => anyhow::bail!(
+                    "http3_listen {listen}: servers sharing the QUIC endpoint declare \
+                     different tls.pqc/tls.groups; the endpoint has a single TLS policy"
+                ),
+            }
+            if tls.cert.exists() && tls.key.exists() {
+                tls_certs.push(crate::tls::TlsSettings {
+                    cert_path: tls.cert.clone(),
+                    key_path: tls.key.clone(),
+                });
+            } else {
+                missing.push(tls.cert.display().to_string());
+            }
+        }
+        if tls_certs.is_empty() || !missing.is_empty() {
+            anyhow::bail!(
+                "http3_listen {listen}: certificates missing ({missing:?}); QUIC TLS reload \
+                 needs every pair on disk"
+            );
+        }
+        let (tls_policy, tls_groups) =
+            quic_policy.unwrap_or((exyonq_mod_http3::Http3TlsPolicy::Default, Vec::new()));
+        out.push(exyonq_mod_http3::Http3Settings {
+            listen: addr,
+            tls_certs,
+            provider: config.http3.provider.clone(),
+            max_ack_delay_ms: config.http3.max_ack_delay_ms,
+            request_body_drain_cap_bytes: config
+                .http3
+                .request_body_drain_cap_bytes
+                .min(usize::MAX as u64) as usize,
+            qlog_enabled: config.http3.qlog,
+            tls_policy,
+            tls_groups,
+        });
+    }
+    Ok(out)
+}
+
 pub async fn run(config: AppConfig) -> anyhow::Result<()> {
     install_rustls_provider();
     let listen = config.primary_listen_addr()?;
@@ -169,6 +241,7 @@ async fn serve_hyper<S>(
     scheme: &'static str,
     local_port: Option<u16>,
     client_guard: Option<crate::client_throttle::ClientGuard>,
+    tls_identity: Option<std::sync::Arc<exyonq_module_api::tls_identity::TlsPeerIdentity>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -223,6 +296,15 @@ async fn serve_hyper<S>(
     let ops_for_service = Arc::clone(&ops);
     // Cap057 LA-CAP057-002: refresh live SharedServerState per request (mirror H3).
     // Accept-time Arc pin made FPC HITs survive reload disable / live purge on keep-alive.
+    let h2_max_streams = reload::read_state(&shared)
+        .config
+        .tuning
+        .http2_max_concurrent_streams;
+    // FIX-10: the verified identity is scoped around the *service future*
+    // itself, not only around the connection future. Hyper may poll the
+    // service from a different task (upgrade/handoff machinery), and a
+    // task-local scope only holds while its own future is being polled.
+    let conn_identity = tls_identity;
     let service = hyper::service::service_fn(move |req| {
         let headers_delivered = Arc::clone(&headers_delivered);
         let conn_state = reload::read_state(&shared);
@@ -234,26 +316,35 @@ async fn serve_hyper<S>(
             .get(CONNECTION)
             .and_then(|value| value.to_str().ok())
             .is_some_and(|value| value.eq_ignore_ascii_case("close"));
+        let identity = conn_identity.clone();
         async move {
-            headers_delivered.store(true, std::sync::atomic::Ordering::Release);
-            let mut response = serve_connection(
-                ConnectionContext {
-                    state: conn_state,
-                    scheme,
-                    local_port,
-                    proxy_client,
-                    x_forwarded_for,
-                    ops,
-                },
-                req,
-            )
-            .await?;
-            if client_wants_close {
-                response
-                    .headers_mut()
-                    .insert(CONNECTION, HeaderValue::from_static("close"));
+            let request = async move {
+                headers_delivered.store(true, std::sync::atomic::Ordering::Release);
+                let mut response = serve_connection(
+                    ConnectionContext {
+                        state: conn_state,
+                        scheme,
+                        local_port,
+                        proxy_client,
+                        x_forwarded_for,
+                        ops,
+                    },
+                    req,
+                )
+                .await?;
+                if client_wants_close {
+                    response
+                        .headers_mut()
+                        .insert(CONNECTION, HeaderValue::from_static("close"));
+                }
+                Ok::<_, WafHandlerError>(response)
+            };
+            match identity {
+                Some(identity) => {
+                    crate::tls_identity_context::with_connection_identity(identity, request).await
+                }
+                None => request.await,
             }
-            Ok::<_, Infallible>(response)
         }
     });
 
@@ -280,6 +371,9 @@ async fn serve_hyper<S>(
         // block is refused before the service sees a request, exactly as the H1
         // pre-parser refuses one: no response is served.
         let mut http2 = builder.http2();
+        if let Some(streams) = h2_max_streams {
+            http2.max_concurrent_streams(Some(streams));
+        }
         http2.max_header_list_size(io::max_header_cap() as u32);
         http2.timer(hyper_util::rt::TokioTimer::new());
         // NG-21 remainder: the IO deadline above only covers the first head.
@@ -329,6 +423,72 @@ fn wire_dispatch_ctx(
     }
 }
 
+/// #132: peek the ClientHello without consuming it and report whether the
+/// client offered a server hybrid group over TLS 1.3.
+///
+/// Security-first on uncertainty: a closed/errored stream, a malformed
+/// ClientHello or a peek timeout selects the hybrid acceptor when one exists
+/// (a classic-only client that sends an unparseable hello fails the handshake
+/// instead of silently downgrading).
+async fn client_hello_offers_hybrid(stream: &tokio::net::TcpStream, hybrid_ids: &[u16]) -> bool {
+    use exyonq_module_api::tls_runtime::{peek_client_hello, ClientHelloPeek};
+    if hybrid_ids.is_empty() {
+        return false;
+    }
+    let mut buf = vec![0u8; 32 * 1024];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match stream.peek(&mut buf).await {
+            Ok(0) => return true,
+            Ok(n) => match peek_client_hello(&buf[..n]) {
+                ClientHelloPeek::Complete(info) => {
+                    return info.supports_tls13
+                        && info
+                            .supported_groups
+                            .iter()
+                            .any(|group| hybrid_ids.contains(group));
+                }
+                ClientHelloPeek::NeedMore => {}
+                ClientHelloPeek::Malformed => return true,
+            },
+            Err(_) => return true,
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+/// FIX-11: refuse an accepted connection when the global TCP budget is full.
+///
+/// Cleartext listeners get a minimal `503` + `Retry-After` so the rejection is
+/// observable by the client; TLS listeners are closed before the handshake
+/// (no plaintext can be sent over a socket the client expects to be encrypted).
+async fn reject_global_connection(stream: &mut tokio::net::TcpStream, tls: bool) {
+    tracing::warn!(
+        limit = "max_connections",
+        tls,
+        "global connection limit reached; refusing accepted connection"
+    );
+    if !tls {
+        // Drain whatever the client already sent before answering, otherwise a
+        // close with unread bytes becomes a TCP reset and the 503 is lost.
+        let mut discard = [0u8; 1024];
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            stream.read(&mut discard),
+        )
+        .await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+    }
+    let _ = stream.shutdown().await;
+}
+
 async fn accept_loop(
     listener: TcpListener,
     state: reload::SharedServerState,
@@ -360,7 +520,7 @@ async fn accept_loop(
                 continue;
             }
         };
-        let (stream, mut peer) = match accept_result {
+        let (mut stream, mut peer) = match accept_result {
             Ok(conn) => conn,
             Err(err) => {
                 warn!(%err, "accept error");
@@ -368,6 +528,16 @@ async fn accept_loop(
             }
         };
         let _ = stream.set_nodelay(true);
+        // FIX-11: process-wide TCP connection budget. The permit is moved into
+        // the connection task and released when that task ends (success, error
+        // or cancellation). A refusal is answered 503 on cleartext listeners and
+        // closed before the TLS handshake otherwise; both are counted on /metrics.
+        let connection_limit = reload::read_state(&state).config.tuning.max_connections;
+        let Some(connection_permit) = global_limits::try_acquire_connection(connection_limit)
+        else {
+            reject_global_connection(&mut stream, tls_acceptor.is_some()).await;
+            continue;
+        };
         let conn_state = reload::SharedServerState::clone(&state);
         let proxy_client = proxy_client.clone();
 
@@ -390,17 +560,41 @@ async fn accept_loop(
                 }
             };
 
+        // FIX-04: connection-phase WAF at admission, before TLS and before any
+        // request is parsed or served. Only configured `connection` rules run;
+        // the check is skipped entirely when none exist. The verdict is a
+        // connection drop (TCP-level enforcement), not an HTTP response.
+        {
+            let admission_state = reload::read_state(&conn_state);
+            if admission_state.waf_wire_inspection_active
+                && admission_state.waf.inspects_connection()
+            {
+                let geo = admission_state.snapshot.geoip_country(peer.ip());
+                let verdict = crate::waf::inspect_connection(
+                    admission_state.waf.as_ref(),
+                    peer.ip(),
+                    geo.as_ref().map(|country| country.iso_code.as_str()),
+                    geo.as_ref()
+                        .and_then(|country| country.continent_code.as_deref()),
+                    admission_state.waf_enforce,
+                );
+                if verdict == crate::waf::ConnectionAdmission::Drop {
+                    continue;
+                }
+            }
+        }
+
         let x_forwarded_for = HeaderValue::from_str(&peer.ip().to_string())
             .unwrap_or_else(|_| HeaderValue::from_static("0.0.0.0"));
-        let acceptor = tls_acceptor
+        let acceptor_set = tls_acceptor
             .as_ref()
-            .and_then(|acceptor| acceptor.snapshot());
+            .and_then(|acceptor| acceptor.snapshot_set());
         // Fail-closed on a TLS-intended listener with no cert material
         // installed (ACME bootstrap-from-zero pending): drop the connection
         // instead of serving cleartext on a port clients treat as HTTPS.
         // HTTP-01 is served on the cleartext listener only. Live config
         // check — a reload removing server.tls installs None intentionally.
-        if acceptor.is_none()
+        if acceptor_set.is_none()
             && tls_acceptor.is_some()
             && local_addr
                 .is_some_and(|addr| reload::read_state(&conn_state).config.listen_uses_tls(addr))
@@ -410,40 +604,133 @@ async fn accept_loop(
         let ops_conn = Arc::clone(&ops);
 
         tokio::spawn(async move {
-            if let Some(acceptor) = acceptor {
+            let _connection_permit = connection_permit;
+            if let Some(set) = acceptor_set {
+                // #132: `prefer` gives the server a hybrid preference by
+                // choosing the TLS 1.3-only hybrid acceptor when the client
+                // offers a hybrid group; otherwise the classic fallback runs.
+                let acceptor = match set.hybrid.as_ref() {
+                    Some(hybrid)
+                        if client_hello_offers_hybrid(&stream, &set.hybrid_group_ids).await =>
+                    {
+                        hybrid.clone()
+                    }
+                    _ => set.primary.clone(),
+                };
                 match acceptor.accept(stream).await {
                     Ok(tls_stream) => {
                         let alpn = tls_stream.get_ref().1.alpn_protocol();
-                        let ctx = wire_dispatch_ctx(
-                            reload::SharedServerState::clone(&conn_state),
-                            proxy_client,
-                            x_forwarded_for,
-                            ops_conn.clone(),
-                            "https",
-                            local_addr.map(|a| a.port()),
+                        // #132: negotiated group / PQ state from the TLS
+                        // provider itself, never inferred from configuration.
+                        let info = exyonq_mod_tls::handshake_info(tls_stream.get_ref().1);
+                        // `require` is a policy on the *negotiated* group, not
+                        // on what the client announced: never dispatch data
+                        // unless the completed handshake used a hybrid group.
+                        if set.require_hybrid && info.pq != Some(true) {
+                            crate::tls_metrics::record_tcp_failure();
+                            warn!(
+                                group = if info.group.is_empty() {
+                                    "unknown"
+                                } else {
+                                    info.group
+                                },
+                                "tls require policy not satisfied by the negotiated group; \
+                                 closing before dispatch"
+                            );
+                            return;
+                        }
+                        crate::tls_metrics::record_tcp_handshake(
+                            (!info.group.is_empty()).then_some(info.group),
                         );
-                        // Wire-cheap modules (ratelimit/metrics) keep Cap067/wire;
-                        // compression (or h2 / drain) still forces Hyper.
-                        if !ctx.state.hyper_required_for_modules()
-                            && alpn != Some(b"h2")
-                            && !ops_conn.is_draining()
-                        {
-                            dispatch_stream(tls_stream, ctx).await;
-                        } else {
-                            serve_hyper(
-                                tls_stream,
-                                reload::SharedServerState::clone(&ctx.shared),
-                                ctx.proxy_client,
-                                ctx.x_forwarded_for,
-                                ops_conn,
+                        tracing::debug!(
+                            transport = "tcp",
+                            tls_version = info.version,
+                            group = if info.group.is_empty() {
+                                "unknown"
+                            } else {
+                                info.group
+                            },
+                            pq = ?info.pq,
+                            resumed = info.resumed,
+                            "tls handshake complete"
+                        );
+                        // FIX-10: extract only the verified peer identity once
+                        // per connection, right after the handshake. `None`
+                        // covers client_auth disabled / no certificate; an
+                        // untrusted certificate never gets here (rustls aborts
+                        // the handshake). The value is public certificate
+                        // material only (subject, CN, SANs, SHA-256).
+                        let tls_identity = exyonq_mod_tls::peer_identity(tls_stream.get_ref().1)
+                            .map(std::sync::Arc::new);
+                        // FIX-10: never log certificate fields here; only the
+                        // presence of a verified identity (privacy + volume).
+                        tracing::debug!(
+                            transport = "tcp",
+                            verified_client_identity = tls_identity.is_some(),
+                            "tls client identity state"
+                        );
+                        let is_h2 = alpn == Some(b"h2");
+                        let draining = ops_conn.is_draining();
+                        let identity_for_service = tls_identity.clone();
+                        let dispatch = async move {
+                            let ctx = wire_dispatch_ctx(
+                                reload::SharedServerState::clone(&conn_state),
+                                proxy_client,
+                                x_forwarded_for,
+                                ops_conn.clone(),
                                 "https",
                                 local_addr.map(|a| a.port()),
-                                None,
-                            )
-                            .await;
+                            );
+                            // Wire-cheap modules (ratelimit/metrics) keep
+                            // Cap067/wire; compression (or h2 / drain) still
+                            // forces Hyper. A verified mTLS identity also
+                            // forces Hyper so WAF targets, ACL certificate
+                            // rules and access-log fields all evaluate on the
+                            // same attributed request path.
+                            let has_identity = crate::tls_identity_context::current().is_some();
+
+                            tracing::debug!(
+                                in_scope = has_identity,
+                                hyper_required = ctx.state.hyper_required_for_modules(),
+                                is_h2,
+                                draining,
+                                "fix10 dispatch branch"
+                            );
+                            if !has_identity
+                                && !ctx.state.hyper_required_for_modules()
+                                && !is_h2
+                                && !draining
+                            {
+                                dispatch_stream(tls_stream, ctx).await;
+                            } else {
+                                serve_hyper(
+                                    tls_stream,
+                                    reload::SharedServerState::clone(&ctx.shared),
+                                    ctx.proxy_client,
+                                    ctx.x_forwarded_for,
+                                    ops_conn,
+                                    "https",
+                                    local_addr.map(|a| a.port()),
+                                    None,
+                                    identity_for_service,
+                                )
+                                .await;
+                            }
+                        };
+                        match tls_identity {
+                            Some(identity) => {
+                                crate::tls_identity_context::with_connection_identity(
+                                    identity, dispatch,
+                                )
+                                .await
+                            }
+                            None => dispatch.await,
                         }
                     }
-                    Err(err) => warn!(%err, "tls accept failed"),
+                    Err(err) => {
+                        crate::tls_metrics::record_tcp_failure();
+                        warn!(%err, "tls accept failed");
+                    }
                 }
                 return;
             }
@@ -483,13 +770,30 @@ async fn read_proxy_header(
         _ => return Ok((stream, None)),
     };
 
-    // Trusted CIDRs: PROXY headers are only honored from these peers.
-    // Since the header is mandatory on an enabled listener, an untrusted
-    // peer effectively cannot connect here. Invalid CIDRs fail closed.
-    if !cfg.trusted.is_empty() {
-        let nets: Vec<ipnetwork::IpNetwork> =
-            cfg.trusted.iter().filter_map(|c| c.parse().ok()).collect();
-        if !nets.iter().any(|net| net.contains(peer_ip)) {
+    // Trusted CIDRs: PROXY headers are only honored from these peers. The
+    // configuration validator already rejects an empty list unless the explicit
+    // `allow_any` opt-in is set; keep the runtime check fail-closed as well.
+    if cfg.allow_any {
+        if !cfg.trusted.is_empty() {
+            anyhow::bail!("PROXY protocol: allow_any cannot be combined with trusted CIDRs");
+        }
+    } else {
+        if cfg.trusted.is_empty() {
+            anyhow::bail!(
+                "PROXY protocol: trusted peer list is empty and allow_any is not enabled"
+            );
+        }
+        let mut matched = false;
+        for cidr in &cfg.trusted {
+            let net: ipnetwork::IpNetwork = cidr
+                .parse()
+                .map_err(|_| anyhow::anyhow!("PROXY protocol: invalid trusted CIDR {cidr:?}"))?;
+            if net.contains(peer_ip) {
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
             anyhow::bail!("PROXY protocol: untrusted peer {peer_ip}");
         }
     }
@@ -586,6 +890,12 @@ async fn run_on_impl(
 
     let state = ServerState::new(config.clone(), proxy_client.clone()).await?;
     kernel_control_port::mark_process_started();
+    // FIX-01 (BUG-01): the L4 listener must resolve `access.country` against
+    // the same compiled MMDB snapshot as HTTP routes. Passing `None` here made
+    // every country-scoped `[[stream]]` fail startup with "country rules
+    // require geoip" even when `[geoip]` was configured and loaded.
+    let stream_country: std::sync::Arc<dyn crate::stream_proxy::StreamCountryResolver> =
+        state.snapshot.clone();
     let shared = reload::wrap_state(state);
 
     // ACME bootstrap must run *after* the listeners accept: HTTP-01 is
@@ -596,8 +906,13 @@ async fn run_on_impl(
 
     // NG-20: bind the L4 listeners before the HTTP accept path starts. A bad
     // stream listener is a startup error, never a silently absent surface.
-    crate::stream_proxy::start_streams(&config.streams, &config.upstreams, Arc::clone(&ops))
-        .await?;
+    crate::stream_proxy::start_streams_with_country(
+        &config.streams,
+        &config.upstreams,
+        Arc::clone(&ops),
+        Some(stream_country),
+    )
+    .await?;
 
     // NG-25: every distinct `listen` gets its own socket. Servers sharing an
     // address are SNI/certificate variants of one listener (NG-24); a server
@@ -617,7 +932,7 @@ async fn run_on_impl(
             // one only carries the certificates of the primary listen group.
             let acceptor = if config.listen_uses_tls(addr) {
                 let listen_acceptor = SharedTlsAcceptor::new();
-                let prepared = reload::prepare_tls_acceptor_for_listen(
+                let prepared = reload::prepare_tls_acceptor_set_for_listen(
                     &config,
                     &addr.to_string(),
                     &tls_session_cache,
@@ -628,7 +943,7 @@ async fn run_on_impl(
                         "listen {addr}: HTTP/TLS listener configured but no certificate material"
                     );
                 };
-                listen_acceptor.install(Some(prepared));
+                listen_acceptor.install_set(Some(prepared));
                 reload::register_listen_acceptor(addr.to_string(), listen_acceptor.clone());
                 Some(listen_acceptor)
             } else {
@@ -722,85 +1037,166 @@ async fn run_on_impl(
         }
     }
 
+    let control_api_cfg = reload::read_state(&shared).config.control_api.clone();
+    let control_config = reload::read_state(&shared).config.clone();
+    let api_socket_env = std::env::var("EXYONQ_API_SOCKET")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let api_tcp_env = std::env::var("EXYONQ_API_TCP")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let control_api_has_settings = control_api_cfg.enabled.is_some()
+        || control_api_cfg.unix_socket.is_some()
+        || control_api_cfg.tcp_loopback.is_some()
+        || control_api_cfg.token_file.is_some()
+        || control_api_cfg.read_token_file.is_some()
+        || control_api_cfg.write_token_file.is_some()
+        || control_api_cfg.max_connections.is_some()
+        || control_api_cfg.request_timeout_ms.is_some()
+        || control_api_cfg.state_dir.is_some()
+        || control_api_cfg.http2_max_concurrent_streams.is_some()
+        || control_api_cfg.http2_max_header_list_size.is_some();
     let _control_api_handle = {
-        let api_socket = std::env::var("EXYONQ_API_SOCKET").ok();
-        let api_tcp = std::env::var("EXYONQ_API_TCP").ok();
-        if api_socket.is_some() || api_tcp.is_some() {
+        let api_socket = api_socket_env
+            .clone()
+            .map(std::path::PathBuf::from)
+            .or_else(|| control_api_cfg.unix_socket.clone());
+        let api_tcp = api_tcp_env
+            .clone()
+            .or_else(|| control_api_cfg.tcp_loopback.clone());
+        let env_enabled = api_socket_env.is_some() || api_tcp_env.is_some();
+        if control_api_cfg.enabled == Some(false) {
+            if env_enabled
+                || control_api_cfg.unix_socket.is_some()
+                || control_api_cfg.tcp_loopback.is_some()
+            {
+                tracing::warn!(
+                    "control_api.enabled=false is explicit; ignoring EXYONQ_API_SOCKET/EXYONQ_API_TCP and declarative binds"
+                );
+            }
+            None
+        } else if control_api_cfg.enabled.is_none() && !env_enabled && control_api_has_settings {
+            return Err(anyhow::anyhow!(
+                "control_api settings are present but control_api.enabled is absent and \
+                 EXYONQ_API_SOCKET/EXYONQ_API_TCP is not set; set enabled=true/false explicitly"
+            ));
+        } else if control_api_cfg.enabled.is_none() && !env_enabled {
+            None
+        } else {
+            if api_socket.is_none() && api_tcp.is_none() {
+                return Err(anyhow::anyhow!(
+                    "control API is enabled but control_api.unix_socket/tcp_loopback and \
+                     EXYONQ_API_SOCKET/EXYONQ_API_TCP are all unset"
+                ));
+            }
+            let config_path = std::env::var("EXYONQ_CONFIG").map_err(|_| {
+                anyhow::anyhow!("control API requires EXYONQ_CONFIG to locate the effective config")
+            })?;
             let token_file = std::env::var("EXYONQ_SERVER_TOKEN_FILE")
                 .ok()
                 .filter(|value| !value.is_empty())
-                .map(std::path::PathBuf::from);
-            match (
-                std::env::var("EXYONQ_CONFIG"),
-                std::env::var("EXYONQ_SERVER_TOKEN"),
-            ) {
-                (Ok(config_path), token) if token.is_ok() || token_file.is_some() => {
-                    let token = match token {
-                        Ok(token) => token,
-                        Err(_) => {
-                            let path = token_file.as_ref().expect("token file checked above");
-                            String::from_utf8(
-                                exyonq_control_api::auth::read_token_file(path)?.to_vec(),
-                            )
+                .map(std::path::PathBuf::from)
+                .or_else(|| control_api_cfg.token_file.clone());
+            let read_token_file = std::env::var("EXYONQ_SERVER_READ_TOKEN_FILE")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| control_api_cfg.read_token_file.clone());
+            let write_token_file = std::env::var("EXYONQ_SERVER_WRITE_TOKEN_FILE")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| control_api_cfg.write_token_file.clone());
+            let token = match std::env::var("EXYONQ_SERVER_TOKEN") {
+                Ok(token) => token,
+                Err(_) => match &token_file {
+                    Some(path) => {
+                        String::from_utf8(exyonq_control_api::auth::read_token_file(path)?.to_vec())
                             .map_err(|_| anyhow::anyhow!("invalid control api token file"))?
-                        }
-                    };
-                    let unix_socket = api_socket.map(std::path::PathBuf::from);
-                    let control_socket = std::env::var_os("EXYONQ_CONTROL_SOCKET")
-                        .filter(|v| !v.is_empty())
-                        .map(std::path::PathBuf::from);
-                    if unix_socket.as_ref().is_some()
-                        && unix_socket.as_ref() == control_socket.as_ref()
-                    {
-                        return Err(anyhow::anyhow!(
-                            "EXYONQ_API_SOCKET must differ from EXYONQ_CONTROL_SOCKET"
-                        ));
-                    } else {
-                        let tcp_addr = match api_tcp {
-                            Some(raw) => match raw.parse::<SocketAddr>() {
-                                Ok(addr) => Some(addr),
-                                Err(err) => {
-                                    return Err(anyhow::anyhow!("invalid EXYONQ_API_TCP: {err}"));
-                                }
-                            },
-                            None => None,
-                        };
-                        match exyonq_control_api::spawn_control_api(
-                            kernel_port.clone(),
-                            exyonq_control_api::ControlApiSpawnConfig {
-                                config_path: std::path::PathBuf::from(config_path),
-                                unix_socket,
-                                tcp_addr,
-                                token,
-                                read_token: std::env::var("EXYONQ_SERVER_READ_TOKEN")
-                                    .ok()
-                                    .filter(|value| !value.is_empty()),
-                                write_token: std::env::var("EXYONQ_SERVER_WRITE_TOKEN")
-                                    .ok()
-                                    .filter(|value| !value.is_empty()),
-                                token_file,
-                            },
-                        )
-                        .await
-                        {
-                            Ok(handle) => {
-                                info!(tasks = handle.task_count(), "http control api started");
-                                Some(handle)
-                            }
-                            Err(err) => {
-                                return Err(anyhow::anyhow!("http control api not started: {err}"));
-                            }
-                        }
                     }
+                    None => {
+                        // ADM-02 bootstrap: the verifier store creates a
+                        // one-time admin token under the state dir. The legacy
+                        // full token is not required for a fresh declarative
+                        // deployment; this generated credential is never printed.
+                        random_legacy_token()?
+                    }
+                },
+            };
+            let read_token = match std::env::var("EXYONQ_SERVER_READ_TOKEN") {
+                Ok(token) => Some(token),
+                Err(_) => read_token_file
+                    .as_ref()
+                    .map(|path| {
+                        String::from_utf8(exyonq_control_api::auth::read_token_file(path)?.to_vec())
+                            .map_err(|_| anyhow::anyhow!("invalid control api read token file"))
+                    })
+                    .transpose()?,
+            };
+            let write_token = match std::env::var("EXYONQ_SERVER_WRITE_TOKEN") {
+                Ok(token) => Some(token),
+                Err(_) => write_token_file
+                    .as_ref()
+                    .map(|path| {
+                        String::from_utf8(exyonq_control_api::auth::read_token_file(path)?.to_vec())
+                            .map_err(|_| anyhow::anyhow!("invalid control api write token file"))
+                    })
+                    .transpose()?,
+            };
+            let unix_socket = api_socket;
+            let control_socket = std::env::var_os("EXYONQ_CONTROL_SOCKET")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from);
+            if unix_socket.as_ref().is_some() && unix_socket.as_ref() == control_socket.as_ref() {
+                return Err(anyhow::anyhow!(
+                    "control API unix socket must differ from EXYONQ_CONTROL_SOCKET"
+                ));
+            }
+            let tcp_addr = match api_tcp {
+                Some(raw) => Some(raw.parse::<std::net::SocketAddr>().map_err(|err| {
+                    anyhow::anyhow!("invalid control API loopback address: {err}")
+                })?),
+                None => None,
+            };
+            let state_dir = std::env::var("EXYONQ_STATE_DIR")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .map(std::path::PathBuf::from)
+                .or_else(|| control_api_cfg.state_dir.clone());
+            let capabilities = control_api_capabilities(&control_config, &control_api_cfg);
+            match exyonq_control_api::spawn_control_api(
+                kernel_port.clone(),
+                exyonq_control_api::ControlApiSpawnConfig {
+                    config_path: std::path::PathBuf::from(config_path),
+                    unix_socket,
+                    tcp_addr,
+                    token,
+                    read_token,
+                    write_token,
+                    token_file,
+                    state_dir,
+                    max_connections: control_api_cfg.max_connections,
+                    request_timeout_ms: control_api_cfg.request_timeout_ms,
+                    capabilities,
+                    http2_max_concurrent_streams: control_api_cfg.http2_max_concurrent_streams,
+                    http2_max_header_list_size: control_api_cfg.http2_max_header_list_size,
+                    cache_admin: Some(std::sync::Arc::new(
+                        crate::cache_purge_port::CoreCacheAdminPort {
+                            shared: reload::SharedServerState::clone(&shared),
+                        },
+                    )),
+                },
+            )
+            .await
+            {
+                Ok(handle) => {
+                    info!(tasks = handle.task_count(), "http control api started");
+                    Some(handle)
                 }
-                _ => {
-                    return Err(anyhow::anyhow!(
-                        "EXYONQ_API_SOCKET/EXYONQ_API_TCP set but EXYONQ_CONFIG or EXYONQ_SERVER_TOKEN missing"
-                    ));
+                Err(err) => {
+                    return Err(anyhow::anyhow!("http control api not started: {err}"));
                 }
             }
-        } else {
-            None
         }
     };
 
@@ -814,8 +1210,16 @@ async fn run_on_impl(
         // writable. Derive the purge socket there so systemd deployments get the
         // WordPress sidecars without a second hand-written variable. The explicit
         // EXYONQ_CACHE_PURGE_SOCKET still wins.
+        // FIX-11: backend response caches (proxy/static/FastCGI) need the same
+        // authenticated purge socket even when full_page_cache is disabled.
+        let purge_configured = state.snapshot.full_page_cache.enabled
+            || state
+                .config
+                .routes
+                .iter()
+                .any(|route| route.cache.is_some());
         let purge_path = purge_env.clone().or_else(|| {
-            if !state.snapshot.full_page_cache.enabled {
+            if !purge_configured {
                 return None;
             }
             let control = std::env::var("EXYONQ_CONTROL_SOCKET").ok()?;
@@ -827,10 +1231,10 @@ async fn run_on_impl(
                     .into_owned()
             })
         });
-        if !state.snapshot.full_page_cache.enabled {
+        if !purge_configured {
             if purge_env.is_some() {
                 tracing::warn!(
-                    "EXYONQ_CACHE_PURGE_SOCKET is set but full_page_cache is disabled; purge socket not started"
+                    "EXYONQ_CACHE_PURGE_SOCKET is set but no cache is configured; purge socket not started"
                 );
             }
         } else if let Some(purge_path) = purge_path {
@@ -907,12 +1311,24 @@ async fn run_on_impl(
             let mut tls_certs = Vec::new();
             let mut missing = Vec::new();
             let mut hosts = Vec::new();
+            let mut quic_policy: Option<(exyonq_mod_http3::Http3TlsPolicy, Vec<String>)> = None;
             for idx in &indexes {
                 let server = &config.servers[*idx];
                 hosts.extend(server.server_name_list());
                 let Some(tls) = server.tls.as_ref() else {
                     continue;
                 };
+                // #132: one QUIC endpoint has one TLS policy; every server on
+                // the socket must declare the same one.
+                let candidate = reload::http3_tls_policy(tls);
+                match &quic_policy {
+                    None => quic_policy = Some(candidate),
+                    Some(existing) if *existing == candidate => {}
+                    Some(_) => anyhow::bail!(
+                        "http3_listen {listen}: servers sharing the QUIC endpoint declare \
+                         different tls.pqc/tls.groups; the endpoint has a single TLS policy"
+                    ),
+                }
                 if tls.cert.exists() && tls.key.exists() {
                     tls_certs.push(TlsSettings {
                         cert_path: tls.cert.clone(),
@@ -948,7 +1364,17 @@ async fn run_on_impl(
                     .request_body_drain_cap_bytes
                     .min(usize::MAX as u64) as usize,
                 qlog_enabled: config.http3.qlog,
+                tls_policy: quic_policy
+                    .as_ref()
+                    .map(|(policy, _)| *policy)
+                    .unwrap_or(exyonq_mod_http3::Http3TlsPolicy::Default),
+                tls_groups: quic_policy.map(|(_, groups)| groups).unwrap_or_default(),
             };
+            // #132: fail closed before spawning. A provider/version that
+            // cannot implement the configured PQ policy must stop startup, not
+            // silently run without HTTP/3.
+            exyonq_mod_http3::validate_tls_policy(&settings)
+                .map_err(|err| anyhow::anyhow!("http3_listen {listen}: {err}"))?;
             http3_runtime_registry::spawn_http3_listener(
                 settings,
                 reload::SharedServerState::clone(&shared),
@@ -1449,5 +1875,150 @@ mod run_on_pins_listen {
             );
         }
         server.abort();
+    }
+}
+
+fn random_legacy_token() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|err| anyhow::anyhow!("control API bootstrap randomness failed: {err}"))?;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("exq_sk_v1_{hex}"))
+}
+
+fn capability(
+    compiled: bool,
+    configured: bool,
+    detail: Option<&str>,
+) -> exyonq_control_api::CapabilityStatus {
+    exyonq_control_api::CapabilityStatus {
+        compiled,
+        configured,
+        active: compiled && configured,
+        detail: detail.map(ToOwned::to_owned),
+    }
+}
+
+fn control_api_capabilities(
+    config: &exyonq_config_ir::AppConfig,
+    control: &exyonq_config_ir::ControlApiConfig,
+) -> exyonq_control_api::Capabilities {
+    use std::collections::BTreeMap;
+    let mut features = BTreeMap::new();
+    let http3_configured = config
+        .servers
+        .iter()
+        .any(|server| server.http3_listen.is_some());
+    let tls_configured = config.servers.iter().any(|server| server.tls.is_some());
+    features.insert(
+        "http3.s2n".to_owned(),
+        capability(
+            cfg!(feature = "http3-provider-s2n"),
+            http3_configured,
+            Some("compiled provider; active when a server declares http3_listen"),
+        ),
+    );
+    features.insert(
+        "http3.quiche".to_owned(),
+        capability(
+            false,
+            http3_configured,
+            Some("optional provider excluded from the 0.9.4 s2n-only distribution"),
+        ),
+    );
+    features.insert(
+        "http3.quinn_legacy".to_owned(),
+        capability(
+            cfg!(feature = "http3-provider-quinn-legacy"),
+            http3_configured,
+            Some("rollback-only provider"),
+        ),
+    );
+    features.insert(
+        "tls".to_owned(),
+        capability(
+            cfg!(feature = "tls-openssl"),
+            tls_configured,
+            Some("TLS listener configured"),
+        ),
+    );
+    features.insert(
+        "waf".to_owned(),
+        capability(true, config.waf.enabled, Some("native WAF engine")),
+    );
+    features.insert(
+        "waf.crs".to_owned(),
+        capability(
+            true,
+            config
+                .waf
+                .rulesets
+                .iter()
+                .any(|ruleset| ruleset.rules_file.is_some()),
+            Some("CRS rules file loaded only when configured"),
+        ),
+    );
+    features.insert(
+        "cache.full_page".to_owned(),
+        capability(
+            true,
+            config.full_page_cache.enabled,
+            Some("full-page cache"),
+        ),
+    );
+    features.insert(
+        "proxy".to_owned(),
+        capability(true, !config.upstreams.is_empty(), Some("upstream proxy")),
+    );
+    features.insert(
+        "fastcgi".to_owned(),
+        capability(true, !config.pools_fcgi.is_empty(), Some("FastCGI/PHP-FPM")),
+    );
+    features.insert(
+        "metrics.prometheus".to_owned(),
+        capability(
+            true,
+            config.modules.metrics.enabled,
+            Some("metrics surface"),
+        ),
+    );
+    features.insert(
+        "docker".to_owned(),
+        exyonq_control_api::CapabilityStatus {
+            compiled: false,
+            configured: false,
+            active: false,
+            detail: Some("not a compiled product component in this binary".to_owned()),
+        },
+    );
+    features.insert(
+        "kubernetes".to_owned(),
+        exyonq_control_api::CapabilityStatus {
+            compiled: false,
+            configured: false,
+            active: false,
+            detail: Some("not a compiled product component in this binary".to_owned()),
+        },
+    );
+    exyonq_control_api::Capabilities {
+        contract_version: "2.0.0".to_owned(),
+        api_versions: vec!["v1".to_owned(), "v2".to_owned()],
+        build: exyonq_control_api::BuildInfo {
+            package_version: env!("CARGO_PKG_VERSION").to_owned(),
+            build_profile: if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+            .to_owned(),
+            target: std::env::consts::ARCH.to_owned(),
+            source_revision: option_env!("EXYONQ_GIT_REVISION").map(ToOwned::to_owned),
+        },
+        features,
+        limits: exyonq_control_api::ControlLimits {
+            max_body_bytes: 1024 * 1024,
+            max_connections: control.max_connections.unwrap_or(64) as u64,
+            request_timeout_ms: control.request_timeout_ms.unwrap_or(10_000),
+        },
     }
 }

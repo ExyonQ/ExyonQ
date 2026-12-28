@@ -372,6 +372,10 @@ pub fn map_to_ir(
             proxy_protocol: proxy_protocol_flag.then(|| ProxyProtocolConfig {
                 enabled: true,
                 trusted: Vec::new(),
+                // nginx `proxy_protocol on` has no trusted-peer directive and
+                // relies on the network boundary; keep that intent explicit in
+                // the imported IR instead of treating an empty list as trust.
+                allow_any: true,
             }),
         });
     }
@@ -381,6 +385,7 @@ pub fn map_to_ir(
         config_version: CONFIG_VERSION_V1,
         includes: Vec::new(),
         tuning: Default::default(),
+        control_api: Default::default(),
         streams: Vec::new(),
         servers,
         routes,
@@ -649,6 +654,8 @@ fn map_server_tls(server: &ParsedServer, report: &mut CompatibilityReport) -> Op
                 protocols: Vec::new(),
                 ciphers: Vec::new(),
                 curves: Vec::new(),
+                pqc: None,
+                groups: None,
                 ocsp_stapling: None,
                 must_staple: false,
                 client_auth: false,
@@ -3241,8 +3248,8 @@ fn render_toml(app: &AppConfig, pools: &HashMap<String, FcgiPoolConfig>) -> Stri
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push_str(&format!(
-                "proxy_protocol = {{ enabled = {}, trusted = [{}] }}\n",
-                pp.enabled, trusted
+                "proxy_protocol = {{ enabled = {}, trusted = [{}], allow_any = {} }}\n",
+                pp.enabled, trusted, pp.allow_any
             ));
         }
         out.push('\n');

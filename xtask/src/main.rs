@@ -213,6 +213,63 @@ fn ci() -> anyhow::Result<()> {
         "bash",
         &["scripts/gates/config-examples-validate.sh"],
     )?;
+    // FIX-15: four contract gates must run, not just exist. The binaries they
+    // execute are debug artifacts, built explicitly so a missing binary is a
+    // hard failure instead of an accidental skip.
+    run(
+        "cargo",
+        &[
+            "build",
+            "--locked",
+            "-p",
+            "exyonq",
+            "-p",
+            "exyonqctl",
+            "-p",
+            "exyonq-compat-cli",
+        ],
+    )?;
+    run_in_env(
+        root.clone(),
+        "bash",
+        &["scripts/gates/q13-docs-audit.sh"],
+        &[("EXYONQ_BIN", "target/debug/exyonq")],
+    )?;
+    run_in(
+        root.clone(),
+        "bash",
+        &["scripts/gates/migration-corpus-gate.sh"],
+    )?;
+    run_in(
+        root.clone(),
+        "bash",
+        &["scripts/gates/migration-corpus-gate.sh", "--selftest"],
+    )?;
+    run_in(
+        root.clone(),
+        "bash",
+        &["scripts/gates/compat-matrices-gate.sh"],
+    )?;
+    run_in(
+        root.clone(),
+        "bash",
+        &["scripts/gates/compat-matrices-gate.sh", "--selftest"],
+    )?;
+    run_in(
+        root.clone(),
+        "bash",
+        &["scripts/gates/config-compat-promise-gate.sh"],
+    )?;
+    run_in(
+        root.clone(),
+        "bash",
+        &["scripts/gates/docs-claims-consistency.sh"],
+    )?;
+    run_in(
+        root.clone(),
+        "bash",
+        &["scripts/gates/docs-claims-consistency.sh", "--selftest"],
+    )?;
     run_in(
         root.clone(),
         "bash",
@@ -574,6 +631,24 @@ fn repo_root() -> anyhow::Result<PathBuf> {
         .parent()
         .context("xtask parent")?
         .to_path_buf())
+}
+
+fn run_in_env(
+    cwd: impl AsRef<Path>,
+    cmd: &str,
+    args: &[&str],
+    envs: &[(&str, &str)],
+) -> anyhow::Result<()> {
+    let status = Command::new(cmd)
+        .args(args)
+        .envs(envs.iter().copied())
+        .current_dir(cwd.as_ref())
+        .status()
+        .with_context(|| format!("failed to run {cmd}"))?;
+    if !status.success() {
+        anyhow::bail!("{cmd} failed");
+    }
+    Ok(())
 }
 
 fn run_in(cwd: impl AsRef<Path>, cmd: &str, args: &[&str]) -> anyhow::Result<()> {

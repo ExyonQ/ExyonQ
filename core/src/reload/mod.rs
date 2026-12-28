@@ -24,7 +24,7 @@
 use crate::config::AppConfig;
 use crate::discovery_overlay;
 use crate::server::state::ServerState;
-use crate::tls::{AcmeTlsAlpnStore, SharedTlsAcceptor, SniCert, TlsSessionCache};
+use crate::tls::{AcceptorSet, AcmeTlsAlpnStore, SharedTlsAcceptor, SniCert, TlsSessionCache};
 use exyonq_mod_proxy::ProxyClient;
 use exyonq_mod_tls::TlsAcceptor;
 use exyonq_runtime_plan::{compile_runtime_plan, load_config_for_reload};
@@ -161,18 +161,32 @@ pub async fn reload_from_path(
     config = discovery_overlay::apply_env_discovery_overlay(config);
 
     reject_listen_bind_changes(&current.config, &config)?;
+    reject_restart_only_changes(&current.config, &config)?;
+
+    // #132: QUIC TLS policies are hot-swappable: prepare the candidate
+    // settings and the current ones (for rollback) before publishing.
+    let old_http3 = crate::server::http3_settings_for_reload(&current.config)?;
+    let new_http3 = crate::server::http3_settings_for_reload(&config)?;
+    for settings in &new_http3 {
+        exyonq_mod_http3::validate_tls_policy(settings)
+            .map_err(|err| anyhow::anyhow!("http3 reload validate: {err}"))?;
+    }
 
     // Fingerprint compare uses compiled plan content (generation-independent).
     let candidate_plan = compile_runtime_plan(current.generation, config.clone())?;
     if candidate_plan.fingerprint.as_str() == current.fingerprint() {
         // File-backed TLS material (cert/key/OCSP staple) is outside the
         // fingerprint: same-path replacement must still take effect on reload.
-        let prepared_tls = prepare_tls_acceptor_with_acme(
+        let prepared_tls = prepare_tls_acceptor_set_with_acme(
             &config,
             tls_session_cache,
             &tls_acceptor.acme_alpn_store(),
         )?;
-        tls_acceptor.install(prepared_tls);
+        tls_acceptor.install_set(prepared_tls);
+        for settings in &new_http3 {
+            exyonq_mod_http3::reload_tls(settings)
+                .map_err(|err| anyhow::anyhow!("http3 reload: {err}"))?;
+        }
         return Ok(ReloadResult {
             state: current,
             identical_no_op: true,
@@ -180,7 +194,7 @@ pub async fn reload_from_path(
     }
 
     // Offline TLS prepare — does not mutate the live acceptor.
-    let prepared_tls = prepare_tls_acceptor_with_acme(
+    let prepared_tls = prepare_tls_acceptor_set_with_acme(
         &config,
         tls_session_cache,
         &tls_acceptor.acme_alpn_store(),
@@ -231,9 +245,26 @@ pub async fn reload_from_path(
         ));
     }
 
+    // #132: publish the new QUIC TLS policy for new connections before the
+    // generation commit. A failure leaves the previous policy live.
+    let mut applied = Vec::new();
+    for settings in &new_http3 {
+        if let Err(err) = exyonq_mod_http3::reload_tls(settings) {
+            for rollback in applied.iter().rev() {
+                let _ = exyonq_mod_http3::reload_tls(rollback);
+            }
+            crate::waf::discard_waf_reload();
+            return Err(anyhow::anyhow!("http3 reload: {err}"));
+        }
+        applied.push(settings.clone());
+    }
+
     // COMMIT — Cap048: bind module slots here (not during prepare). On bind failure,
     // restore the previous generation's slots and discard staged WAF.
     if let Err(err) = state.publish_compiled_module_slots() {
+        for rollback in &old_http3 {
+            let _ = exyonq_mod_http3::reload_tls(rollback);
+        }
         let _ = current.publish_compiled_module_slots();
         crate::waf::discard_waf_reload();
         // LA-CAP061-002: never swallow observability rollback — KEEP_OLD must be honest.
@@ -251,7 +282,7 @@ pub async fn reload_from_path(
         }
         return Err(err);
     }
-    tls_acceptor.install(prepared_tls);
+    tls_acceptor.install_set(prepared_tls);
     // Cap067 LA-CAP067-R3-001: advertise WAF-on before shared becomes WAF-capable so Cap067
     // keepalive cannot early-exit skip while live ServerState already requires inspect.
     if state.waf_wire_inspection_active && !current.waf_wire_inspection_active {
@@ -288,7 +319,7 @@ pub async fn reload_from_path_standalone(
 
     let mut config = load_config_for_reload(path)?;
     config = discovery_overlay::apply_env_discovery_overlay(config);
-    let prepared_tls = prepare_tls_acceptor_with_acme(
+    let prepared_tls = prepare_tls_acceptor_set_with_acme(
         &config,
         tls_session_cache,
         &tls_acceptor.acme_alpn_store(),
@@ -325,7 +356,7 @@ pub async fn reload_from_path_standalone(
         crate::waf::discard_waf_reload();
         return Err(err);
     }
-    tls_acceptor.install(prepared_tls);
+    tls_acceptor.install_set(prepared_tls);
     publish_runtime_observe_authority(&state);
     crate::waf::commit_waf_reload(state.generation);
     exyonq_cache::global_response_cache()
@@ -333,7 +364,21 @@ pub async fn reload_from_path_standalone(
     Ok(state)
 }
 
+fn reject_restart_only_changes(current: &AppConfig, candidate: &AppConfig) -> anyhow::Result<()> {
+    if current.control_api != candidate.control_api {
+        return Err(anyhow::anyhow!(
+            "EXY-RELOAD-0005: control_api change requires a process restart"
+        ));
+    }
+    Ok(())
+}
+
 fn reject_listen_bind_changes(current: &AppConfig, candidate: &AppConfig) -> anyhow::Result<()> {
+    if current.http3.provider != candidate.http3.provider {
+        return Err(anyhow::anyhow!(
+            "EXY-RELOAD-0005: http3 provider change requires a process restart"
+        ));
+    }
     if current.http3.listen != candidate.http3.listen {
         return Err(anyhow::anyhow!(
             "EXY-RELOAD-0005: http3.listen bind change requires restart ({} → {})",
@@ -396,6 +441,29 @@ fn reject_listen_bind_changes(current: &AppConfig, candidate: &AppConfig) -> any
     Ok(())
 }
 
+/// #132: effective QUIC TLS policy for one `[server.tls]` block.
+pub fn http3_tls_policy(
+    tls: &exyonq_config_ir::TlsConfig,
+) -> (exyonq_mod_http3::Http3TlsPolicy, Vec<String>) {
+    use exyonq_mod_http3::Http3TlsPolicy;
+    let policy = match exyonq_config_ir::tls_effective_pqc(tls) {
+        "off" => Http3TlsPolicy::Off,
+        "prefer" => Http3TlsPolicy::Prefer,
+        "require" => Http3TlsPolicy::Require,
+        // No `tls.pqc`/`tls.groups`: keep the provider's previous defaults.
+        _ => Http3TlsPolicy::Default,
+    };
+    let groups = if tls.groups.is_some() {
+        exyonq_config_ir::tls_effective_groups(tls)
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (policy, groups)
+}
+
 /// Prepare a TLS acceptor offline (or `None` to clear on commit).
 /// NG-15: every `[[server]]` sharing the primary `listen` contributes its
 /// certificate to the SNI resolver; `servers[0]` remains the default.
@@ -414,7 +482,19 @@ pub fn prepare_tls_acceptor_with_acme(
     tls_session_cache: &TlsSessionCache,
     acme_alpn: &AcmeTlsAlpnStore,
 ) -> anyhow::Result<Option<TlsAcceptor>> {
-    prepare_tls_acceptor_for_listen(
+    Ok(
+        prepare_tls_acceptor_set_with_acme(config, tls_session_cache, acme_alpn)?
+            .map(|set| set.primary),
+    )
+}
+
+/// #132: prepare the primary + hybrid acceptors for the primary listen.
+pub fn prepare_tls_acceptor_set_with_acme(
+    config: &AppConfig,
+    tls_session_cache: &TlsSessionCache,
+    acme_alpn: &AcmeTlsAlpnStore,
+) -> anyhow::Result<Option<AcceptorSet>> {
+    prepare_tls_acceptor_set_for_listen(
         config,
         config.primary_server().listen.as_str(),
         tls_session_cache,
@@ -426,12 +506,12 @@ pub fn prepare_tls_acceptor_with_acme(
 /// address). Every distinct listener gets its own acceptor: a certificate
 /// configured on a non-primary listener must not be served on the primary
 /// listener, and vice versa.
-pub fn prepare_tls_acceptor_for_listen(
+pub fn prepare_tls_acceptor_set_for_listen(
     config: &AppConfig,
     listen: &str,
     tls_session_cache: &TlsSessionCache,
     acme_alpn: &AcmeTlsAlpnStore,
-) -> anyhow::Result<Option<TlsAcceptor>> {
+) -> anyhow::Result<Option<AcceptorSet>> {
     let group: Vec<&exyonq_config_ir::ServerConfig> = config
         .servers
         .iter()
@@ -500,6 +580,18 @@ pub fn prepare_tls_acceptor_for_listen(
                             crl_path: tls.crl.clone(),
                         }
                     }),
+                    // #132: effective PQ policy and ordered group list. Empty
+                    // groups = legacy backend defaults (previous behaviour).
+                    pqc: tls
+                        .pqc
+                        .as_deref()
+                        .map(|p| p.trim().to_ascii_lowercase())
+                        .unwrap_or_default(),
+                    groups: exyonq_config_ir::tls_effective_groups(tls)
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect(),
+                    session_policy: String::new(),
                 },
             )
         })
@@ -510,7 +602,7 @@ pub fn prepare_tls_acceptor_for_listen(
         &[b"h2", b"http/1.1"]
     };
     let acceptor = if tls_alpn01 {
-        SharedTlsAcceptor::prepare_multi_with_acme(
+        SharedTlsAcceptor::prepare_multi_set_with_acme(
             &certs,
             strict_sni,
             &crypto,
@@ -519,7 +611,7 @@ pub fn prepare_tls_acceptor_for_listen(
             acme_alpn.clone(),
         )
     } else {
-        SharedTlsAcceptor::prepare_multi(&certs, strict_sni, &crypto, tls_session_cache, alpn)
+        SharedTlsAcceptor::prepare_multi_set(&certs, strict_sni, &crypto, tls_session_cache, alpn)
     }
     .map_err(|err| anyhow::anyhow!("tls reload prepare: {err}"))?;
     Ok(Some(acceptor))
@@ -566,13 +658,13 @@ pub fn prepare_registered_listen_acceptors(
             .collect()
     };
     for (listen, acceptor) in acceptors {
-        let prepared = prepare_tls_acceptor_for_listen(
+        let prepared = prepare_tls_acceptor_set_for_listen(
             config,
             &listen,
             tls_session_cache,
             &acceptor.acme_alpn_store(),
         )?;
-        acceptor.install(prepared);
+        acceptor.install_set(prepared);
     }
     Ok(())
 }
@@ -583,9 +675,12 @@ pub fn reload_tls_acceptor(
     tls_acceptor: &SharedTlsAcceptor,
     tls_session_cache: &TlsSessionCache,
 ) -> anyhow::Result<()> {
-    let prepared =
-        prepare_tls_acceptor_with_acme(config, tls_session_cache, &tls_acceptor.acme_alpn_store())?;
-    tls_acceptor.install(prepared);
+    let prepared = prepare_tls_acceptor_set_with_acme(
+        config,
+        tls_session_cache,
+        &tls_acceptor.acme_alpn_store(),
+    )?;
+    tls_acceptor.install_set(prepared);
     prepare_registered_listen_acceptors(config, tls_session_cache)?;
     Ok(())
 }

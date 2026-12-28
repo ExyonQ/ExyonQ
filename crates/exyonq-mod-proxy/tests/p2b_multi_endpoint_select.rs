@@ -34,6 +34,9 @@ fn multi_slot() -> ProxyCompiledSlot {
         target: String::new(),
         timeout: Duration::from_millis(50),
         max_connect_retries: 1,
+        retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+            std::time::Duration::ZERO,
+        ),
         single_endpoint_executable: false,
         multi_endpoint_executable: true,
         endpoint_count: 2,
@@ -139,6 +142,10 @@ async fn empty_multi_binding_is_service_unavailable() {
             sticky_header: None,
             dns_refresh_ms: 0,
             location_rewrites: Vec::new(),
+
+            retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+                std::time::Duration::ZERO,
+            ),
         }],
     );
     let outcome = rt.dispatch(get_req(0)).await;
@@ -236,6 +243,9 @@ async fn open002_configured_multi_one_eligible_binds_single_path() {
         target: "http://10.0.0.1:8080".into(),
         timeout: Duration::from_millis(50),
         max_connect_retries: 1,
+        retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+            std::time::Duration::ZERO,
+        ),
         single_endpoint_executable: true,
         multi_endpoint_executable: false,
         endpoint_count: 2,
@@ -293,6 +303,9 @@ async fn open002_multi_flag_with_one_eligible_collapses_defense_in_depth() {
         target: String::new(),
         timeout: Duration::from_millis(50),
         max_connect_retries: 1,
+        retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+            std::time::Duration::ZERO,
+        ),
         single_endpoint_executable: false,
         multi_endpoint_executable: true,
         endpoint_count: 2,
@@ -407,6 +420,10 @@ fn websocket_and_helper_no_eligible_is_503() {
             sticky_header: None,
             dns_refresh_ms: 0,
             location_rewrites: Vec::new(),
+
+            retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+                std::time::Duration::ZERO,
+            ),
         }],
     );
     assert!(rt.upstream_for_cluster(0).is_none());
@@ -435,6 +452,10 @@ async fn cache_load_no_eligible_passthrough_is_503() {
             sticky_header: None,
             dns_refresh_ms: 0,
             location_rewrites: Vec::new(),
+
+            retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+                std::time::Duration::ZERO,
+            ),
         }],
     );
     wire_conn::pin_runtime(Arc::clone(&rt));

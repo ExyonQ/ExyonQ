@@ -104,6 +104,9 @@ fn health_slot(port: u16, hc: ProxyHealthCheckCompiled) -> ProxyCompiledSlot {
         sticky_header: None,
         dns_refresh_ms: 0,
         location_rewrites: Vec::new(),
+        retry: exyonq_module_api::proxy_dispatch::ProxyRetryPolicy::cap021_default(
+            std::time::Duration::ZERO,
+        ),
     }
 }
 

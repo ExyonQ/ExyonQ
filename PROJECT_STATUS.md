@@ -7,12 +7,12 @@ AUTHORITY = SOLE for the current release identity and public-release state
 ```
 
 <!-- BEGIN RELEASE_STATUS (generated from RELEASE_STATUS; do not edit) -->
-VERSION = 0.9.3
-PUBLICATION_STATUS = PUBLISHED
-PREVIOUS_PUBLIC_VERSION = 0.9.2
+VERSION = 0.9.4
+PUBLICATION_STATUS = NOT_PUBLISHED
+PREVIOUS_PUBLIC_VERSION = 0.9.3
 PUBLIC_RELEASE = v0.9.3
-RELEASE_NOTE = docs/release/v0.9.3.md
-AUDIT_NOTE = docs/security/audit-v0.9.3.md
+RELEASE_NOTE = docs/release/v0.9.4.md
+AUDIT_NOTE = docs/security/audit-v0.9.4.md
 <!-- END RELEASE_STATUS -->
 
 ## Current state

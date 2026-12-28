@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 dashmap.workspace = true
+# Ed25519 artifact signatures (NG-23). Same resolved version as the TLS stack.
+ring.workspace = true
 serde = { workspace = true, features = ["derive"] }
 sha2.workspace = true
 thiserror.workspace = true

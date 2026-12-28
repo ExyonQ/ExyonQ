@@ -14,8 +14,12 @@ clap.workspace = true
 exyonq-compat-nginx.workspace = true
 exyonq-config-cli.workspace = true
 exyonq-config-ir.workspace = true
+exyonq-control-api-client.workspace = true
 # workspace.dependencies.exyonq-core has default-features=false; select product H3 default (s2n).
 exyonq-mod-htaccess.workspace = true
 exyonq-runtime-plan.workspace = true
+# NG-23: offline artifact verification (`plugin verify`).
+exyonq-wasm-host.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+tokio.workspace = true

@@ -131,6 +131,16 @@ pub struct BodyInspectionState {
     pub limit_applied: bool,
     /// True when inspection stopped before seeing the full body.
     pub truncated: bool,
+    /// Tail of the inspected stream retained to catch a pattern split across
+    /// two reads. Bounded by the engine's fixed overlap window.
+    #[doc(hidden)]
+    pub carry: Vec<u8>,
+    /// Bounded copy of an inspected `multipart/form-data` body. File payload
+    /// bytes are kept only to let the strict multipart parser separate file
+    /// parts from text fields; the body inspector never scans them raw (a PNG
+    /// or other binary upload must not match command-injection signatures).
+    #[doc(hidden)]
+    pub multipart: Vec<u8>,
 }
 
 /// Transform applied before matching (recorded as evidence).
@@ -189,6 +199,39 @@ pub struct WafEvidence {
     pub ip_entry: Option<WafIpEntryEvidence>,
 }
 
+/// Terminal response override attached to a native WAF rule hit.
+///
+/// `redirect` and `status` compile to a `WafAction::Block` hit plus this
+/// override; `Close` requests a connection/stream close without any HTTP
+/// response (the host never emits `HTTP 444`). The host applies the override
+/// only when an enforced blocking decision wins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WafResponseOverride {
+    Redirect { status: u16, location: String },
+    Status(u16),
+    Close,
+}
+
+impl WafResponseOverride {
+    /// Deterministic precedence among coincident terminal actions.
+    pub fn priority(&self) -> u8 {
+        match self {
+            Self::Close => 3,
+            Self::Redirect { .. } => 2,
+            Self::Status(_) => 1,
+        }
+    }
+
+    /// Short log label naming action and phase-visible parameters.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Redirect { status, location } => format!("redirect {status} location={location}"),
+            Self::Status(status) => format!("status {status}"),
+            Self::Close => "close 444".to_string(),
+        }
+    }
+}
+
 /// A single rule hit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WafViolation {
@@ -196,6 +239,8 @@ pub struct WafViolation {
     pub phase: WafPhase,
     pub message: String,
     pub evidence: WafEvidence,
+    /// Present only for native rules with a terminal response override.
+    pub response_override: Option<WafResponseOverride>,
 }
 
 /// Engine output for one inspection call.
@@ -236,6 +281,7 @@ impl WafDecision {
         Self {
             action: WafAction::RateLimit,
             violations: vec![WafViolation {
+                response_override: None,
                 rule_id: WafRuleId::new("EXY-ABUSE-RL-1001"),
                 phase,
                 message: "abuse rate limit".into(),
@@ -256,6 +302,7 @@ impl WafDecision {
         Self {
             action: WafAction::RateLimit,
             violations: vec![WafViolation {
+                response_override: None,
                 rule_id: WafRuleId::new(RULE_ID_ABUSE_BAN),
                 phase,
                 message: "abuse ban".into(),
@@ -276,6 +323,7 @@ impl WafDecision {
         Self {
             action: WafAction::Challenge,
             violations: vec![WafViolation {
+                response_override: None,
                 rule_id: WafRuleId::new("EXY-ABUSE-CH-1001"),
                 phase,
                 message: "abuse challenge required".into(),
@@ -374,6 +422,26 @@ pub trait WafChallengeHandler: Send + Sync {
     ) -> bool;
 }
 
+/// FIX-10: borrowed view of the verified mTLS client identity of the
+/// connection that carried the request.
+///
+/// It is exposed by the host through [`HeaderView::peer_identity`] because that
+/// trait is the request's borrowed view at the WAF boundary. It is **not** an
+/// HTTP header: no client-supplied header can populate it, override it or clear
+/// it. `None` means "no verified client certificate" (client auth disabled, no
+/// certificate presented, or untrusted certificate — the latter aborts the
+/// handshake before dispatch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WafClientIdentity<'a> {
+    pub subject: &'a str,
+    pub common_name: Option<&'a str>,
+    pub san_dns: &'a [String],
+    pub san_ip: &'a [std::net::IpAddr],
+    pub san_email: &'a [String],
+    pub san_uri: &'a [String],
+    pub fingerprint_sha256: &'a str,
+}
+
 /// Borrowed header map view — implement for Hyper/`http` maps in the host.
 pub trait HeaderView: Send + Sync {
     /// Case-insensitive name lookup; value as raw bytes.
@@ -381,6 +449,13 @@ pub trait HeaderView: Send + Sync {
 
     /// Visit each header once as `(name_bytes, value_bytes)`.
     fn for_each(&self, f: &mut dyn FnMut(&[u8], &[u8]));
+
+    /// FIX-10: verified client certificate identity for the connection that
+    /// carried this request. Defaults to `None` for header-only views and test
+    /// doubles; the real request path implements it from handshake state.
+    fn peer_identity(&self) -> Option<WafClientIdentity<'_>> {
+        None
+    }
 }
 
 /// Empty header view for tests and connection-phase calls.
@@ -393,6 +468,138 @@ impl HeaderView for EmptyHeaders {
     }
 
     fn for_each(&self, _f: &mut dyn FnMut(&[u8], &[u8])) {}
+}
+
+/// GeoIP context resolved once for a request and carried across its phases.
+///
+/// The host resolves the offline-MMDB record at the request's first inspection
+/// point and stores it here. Response-phase country rules read this context
+/// instead of re-querying GeoIP, so one request always sees one country and a
+/// keepalive connection cannot leak the next request's country into the previous
+/// response.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WafGeoContext {
+    /// True once the host attempted the GeoIP lookup for this request. It is
+    /// set even when the address has no record, so "GeoIP is not configured"
+    /// and "the database has no entry" stay distinguishable from "the host
+    /// never resolved the context".
+    pub resolved: bool,
+    /// ISO 3166-1 alpha-2 country, when a record exists.
+    pub country: Option<String>,
+    /// Continent code (e.g. `EU`), when the record carries one.
+    pub continent: Option<String>,
+}
+
+impl WafGeoContext {
+    pub fn resolved(country: Option<&str>, continent: Option<&str>) -> Self {
+        Self {
+            resolved: true,
+            country: country.map(str::to_owned),
+            continent: continent.map(str::to_owned),
+        }
+    }
+}
+
+/// Per-request WAF transaction state carried across inspection phases.
+///
+/// Scope contract:
+///
+/// - One `WafTransactionState` belongs to exactly one HTTP request. It must be
+///   created for that request and dropped with it; it is never stored on the
+///   connection, so keepalive requests and multiplexed HTTP/2 streams cannot
+///   observe each other's exemptions or GeoIP context.
+/// - A matching custom `allow` records its ruleset here. Later request/response
+///   phases of that request skip that ruleset's remaining native rules. Other
+///   rulesets, ACL/auth, built-in detectors and CRS rules are never exempted.
+/// - The GeoIP context resolved at the request's first inspection is reused by
+///   response phases; it is never recomputed there.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WafTransactionState {
+    exempt_rulesets: Vec<String>,
+    geo: WafGeoContext,
+    geo_unavailable_reported: bool,
+    /// Effective route name resolved by the host for this request. Set once at
+    /// the first request gate and reused by later phases; never spans requests
+    /// or streams. `None` in connection admission (no HTTP route exists).
+    route_id: Option<String>,
+}
+
+impl WafTransactionState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pin the effective route name for this request (idempotent; the first
+    /// gate wins so later fallback/rewrites do not retarget earlier phases).
+    pub fn set_route_id(&mut self, route_id: Option<&str>) {
+        if self.route_id.is_none() {
+            self.route_id = route_id.map(str::to_owned);
+        }
+    }
+
+    /// Effective route name pinned for this request, if any.
+    pub fn route_id(&self) -> Option<&str> {
+        self.route_id.as_deref()
+    }
+
+    /// Record that `ruleset` was exempted by a matching `allow` rule.
+    pub fn exempt_ruleset(&mut self, ruleset: &str) {
+        if !self.is_ruleset_exempt(ruleset) {
+            self.exempt_rulesets.push(ruleset.to_owned());
+        }
+    }
+
+    /// Whether a previous phase of this request exempted `ruleset`.
+    pub fn is_ruleset_exempt(&self, ruleset: &str) -> bool {
+        self.exempt_rulesets.iter().any(|exempt| exempt == ruleset)
+    }
+
+    /// Rulesets exempted so far, in the order the `allow` rules matched.
+    pub fn exempted_rulesets(&self) -> &[String] {
+        &self.exempt_rulesets
+    }
+
+    /// Store the GeoIP context resolved once for this request.
+    pub fn set_geo(&mut self, geo: WafGeoContext) {
+        self.geo = geo;
+    }
+
+    pub fn geo(&self) -> &WafGeoContext {
+        &self.geo
+    }
+
+    /// Country carried from the request's GeoIP resolution.
+    pub fn country(&self) -> Option<&str> {
+        self.geo.country.as_deref()
+    }
+
+    /// Continent carried from the request's GeoIP resolution.
+    pub fn continent(&self) -> Option<&str> {
+        self.geo.continent.as_deref()
+    }
+
+    /// True when the host performed the GeoIP lookup, even if it found no record.
+    pub fn geo_resolved(&self) -> bool {
+        self.geo.resolved
+    }
+
+    /// FIX-05: record that a country-target rule could not be evaluated because
+    /// this request has no GeoIP country context (GeoIP disabled or no record).
+    /// Returns `true` only the first time, so evidence is emitted once per
+    /// request instead of once per inspected body chunk.
+    pub fn note_geo_unavailable(&mut self) -> bool {
+        if self.geo_unavailable_reported {
+            false
+        } else {
+            self.geo_unavailable_reported = true;
+            true
+        }
+    }
+
+    /// Whether the missing GeoIP context was already reported for this request.
+    pub fn geo_unavailable_reported(&self) -> bool {
+        self.geo_unavailable_reported
+    }
 }
 
 /// Borrowed request view for sync inspection.
@@ -421,6 +628,18 @@ pub struct WafResponse<'a> {
 pub trait WafEngine: Send + Sync {
     fn inspect(&self, phase: WafPhase, req: &WafRequest<'_>) -> WafDecision;
 
+    /// Stateful inspection: carries per-request `allow` exemptions and GeoIP
+    /// context across phases. Default implementation keeps stateless engines
+    /// (tests, `NopWafEngine`, third-party) source-compatible.
+    fn inspect_with_state(
+        &self,
+        phase: WafPhase,
+        req: &WafRequest<'_>,
+        _state: &mut WafTransactionState,
+    ) -> WafDecision {
+        self.inspect(phase, req)
+    }
+
     fn inspect_body_chunk(
         &self,
         req: &WafRequest<'_>,
@@ -428,6 +647,19 @@ pub trait WafEngine: Send + Sync {
         end_of_stream: bool,
         state: &mut BodyInspectionState,
     ) -> WafDecision;
+
+    /// Stateful body inspection: a header-phase `allow` exempts the same
+    /// ruleset's body-phase rules for the same request.
+    fn inspect_body_chunk_with_state(
+        &self,
+        req: &WafRequest<'_>,
+        chunk: &[u8],
+        end_of_stream: bool,
+        state: &mut BodyInspectionState,
+        _transaction: &mut WafTransactionState,
+    ) -> WafDecision {
+        self.inspect_body_chunk(req, chunk, end_of_stream, state)
+    }
 
     fn inspect_response(
         &self,
@@ -439,6 +671,19 @@ pub trait WafEngine: Send + Sync {
         WafDecision::allow()
     }
 
+    /// Stateful response inspection: response phases read the request's carried
+    /// GeoIP context and can record `allow` exemptions for later response
+    /// phases (headers → body).
+    fn inspect_response_with_state(
+        &self,
+        phase: WafPhase,
+        req: &WafRequest<'_>,
+        resp: &WafResponse<'_>,
+        _transaction: &mut WafTransactionState,
+    ) -> WafDecision {
+        self.inspect_response(phase, req, resp)
+    }
+
     /// Whether the engine has CRS rules that inspect the response body.
     fn inspects_response_body(&self) -> bool {
         false
@@ -448,6 +693,19 @@ pub trait WafEngine: Send + Sync {
     /// (headers or body). AUDIT-D2: paths that never produce an inspectable
     /// response (byte-level wire relays) must decline ownership when set.
     fn inspects_responses(&self) -> bool {
+        false
+    }
+
+    /// Whether the engine has native `connection`-phase rules. Hosts use this
+    /// to skip connection admission work (state read + engine call) when no
+    /// connection rule is configured.
+    fn inspects_connection(&self) -> bool {
+        false
+    }
+
+    /// Whether the engine has native `response_headers` rules. The buffered
+    /// response-body path must still evaluate that phase before the body.
+    fn has_native_response_header_rules(&self) -> bool {
         false
     }
 }
@@ -523,6 +781,7 @@ mod tests {
         let decision = WafDecision {
             action: WafAction::Block,
             violations: vec![WafViolation {
+                response_override: None,
                 rule_id: WafRuleId::new("EXY-TEST-1"),
                 phase: WafPhase::RequestHeaders,
                 message: "test".into(),
@@ -554,6 +813,7 @@ mod tests {
         let decision = WafDecision {
             action: WafAction::Block,
             violations: vec![WafViolation {
+                response_override: None,
                 rule_id: WafRuleId::new("EXY-TEST-1"),
                 phase: WafPhase::RequestHeaders,
                 message: "test".into(),

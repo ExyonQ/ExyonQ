@@ -10,8 +10,20 @@ async-trait.workspace = true
 bytes.workspace = true
 exyonq-config-ir.workspace = true
 exyonq-config-merge.workspace = true
+exyonq-linux-ffi = { path = "../exyonq-linux-ffi" }
+getrandom.workspace = true
+hmac.workspace = true
+sha2.workspace = true
 exyonq-module-api.workspace = true
+exyonq-metrics.workspace = true
+rustls.workspace = true
+rustls-pki-types = "1"
+rustls-native-certs = "0.8"
+base64 = "0.22"
+tokio-rustls.workspace = true
+x509-parser = "0.18.1"
 http.workspace = true
+http-body.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
@@ -19,5 +31,6 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-stream = { version = "0.1", features = ["sync"] }
 toml.workspace = true
 tracing.workspace = true

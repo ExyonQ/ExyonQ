@@ -42,7 +42,8 @@ pub enum CrsTarget {
     TxRegex(String),
     /// Raw header lines of every multipart part (`MULTIPART_PART_HEADERS`).
     MultipartPartHeaders,
-    MultipartPartHeadersCount,
+    /// Count of `MULTIPART_PART_HEADERS`: all parts, or the selected part's headers.
+    MultipartPartHeadersCount(Option<String>),
     HeaderCount(String),
     ArgCount,
     CookieCount,
@@ -615,14 +616,16 @@ fn map_target(value: &str) -> Option<CrsTarget> {
             CrsTarget::TxCount(other["&TX:".len()..].to_ascii_lowercase())
         }
         "&REQUEST_HEADERS" => CrsTarget::HeaderCount(String::new()),
-        "&MULTIPART_PART_HEADERS" => CrsTarget::MultipartPartHeadersCount,
+        "&MULTIPART_PART_HEADERS" => CrsTarget::MultipartPartHeadersCount(None),
         "&ARGS" => CrsTarget::ArgCount,
         "&REQUEST_COOKIES" => CrsTarget::CookieCount,
         other if other.starts_with("&REQUEST_HEADERS:") => {
             CrsTarget::HeaderCount(other["&REQUEST_HEADERS:".len()..].to_string())
         }
         other if other.starts_with("&MULTIPART_PART_HEADERS:") => {
-            CrsTarget::MultipartPartHeadersCount
+            CrsTarget::MultipartPartHeadersCount(Some(
+                other["&MULTIPART_PART_HEADERS:".len()..].to_string(),
+            ))
         }
         other if other.starts_with("REQUEST_COOKIES:/") => {
             CrsTarget::CookieNamed(other["REQUEST_COOKIES:/".len()..other.len() - 1].to_string())
@@ -2785,6 +2788,141 @@ mod tests {
             5,
         );
         assert_eq!(input.rules[0].transforms, vec![CrsTransform::Lowercase]);
+    }
+
+    #[test]
+    fn multipart_part_headers_named_count_is_per_part() {
+        use exyonq_waf_api::{BodyInspectionState, WafEngine, WafMode, WafRequest};
+        use std::net::{IpAddr, Ipv4Addr};
+        // CRS 922100: `&MULTIPART_PART_HEADERS:_charset_ "!@eq 0"` must count
+        // the headers of the part named `_charset_`, not every part header.
+        let ruleset = parse_rule_file(
+            "crs",
+            "SecRule &MULTIPART_PART_HEADERS:_charset_ \"!@eq 0\" \"id:922100,phase:2,block,t:none,tag:'paranoia-level/1'\"\n",
+            5,
+        );
+        let input = crate::compile::WafCompileInput {
+            mode: WafMode::Block,
+            ..Default::default()
+        };
+        let snapshot = crate::compile::compile_waf_with_crs(input, &[ruleset]).unwrap();
+        let engine = crate::FixedWafEngine::from_snapshot(std::sync::Arc::new(snapshot));
+        let headers =
+            crate::MapHeaders::from_pairs(&[("content-type", "multipart/form-data; boundary=b")]);
+        let req = WafRequest {
+            country: None,
+            method: "POST",
+            host: None,
+            path: "/upload",
+            query: None,
+            headers: &headers,
+            client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            route_id: None,
+        };
+        let ordinary = b"--b\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"photo.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n--b--\r\n";
+        let charset =
+            b"--b\r\nContent-Disposition: form-data; name=\"_charset_\"\r\n\r\nutf-8\r\n--b--\r\n";
+        let mut state = BodyInspectionState::default();
+        let decision = engine.inspect_body_chunk(&req, ordinary, true, &mut state);
+        assert_ne!(
+            decision.action,
+            exyonq_waf_api::WafAction::Block,
+            "ordinary multipart must not match 922100: {:?}",
+            decision.violations
+        );
+        assert!(!decision
+            .violations
+            .iter()
+            .any(|v| v.rule_id.as_str() == "922100"));
+        let mut state = BodyInspectionState::default();
+        let decision = engine.inspect_body_chunk(&req, charset, true, &mut state);
+        // `block` in CRS anomaly mode is scored by 949110; here we assert the
+        // 922100 match itself is present only when the `_charset_` part exists.
+        assert!(decision
+            .violations
+            .iter()
+            .any(|v| v.rule_id.as_str() == "922100"));
+    }
+
+    #[test]
+    fn negated_operator_applies_per_collection_value() {
+        use exyonq_waf_api::{BodyInspectionState, WafEngine, WafMode, WafRequest};
+        use std::net::{IpAddr, Ipv4Addr};
+        // CRS 920120: FILES contains the bad filename, FILES_NAMES is `file`.
+        // A negated regex must match because at least one value fails it.
+        let ruleset = parse_rule_file(
+            "crs",
+            concat!(
+                r#"SecRule FILES|FILES_NAMES "!@rx ^[^\"';=\x5c]*$" "id:920120,phase:2,deny,t:none,t:urlDecodeUni""#,
+                "\n"
+            ),
+            5,
+        );
+        let input = crate::compile::WafCompileInput {
+            mode: WafMode::Block,
+            ..Default::default()
+        };
+        let snapshot = crate::compile::compile_waf_with_crs(input, &[ruleset]).unwrap();
+        let engine = crate::FixedWafEngine::from_snapshot(std::sync::Arc::new(snapshot));
+        let headers =
+            crate::MapHeaders::from_pairs(&[("content-type", "multipart/form-data; boundary=b")]);
+        let req = WafRequest {
+            country: None,
+            method: "POST",
+            host: None,
+            path: "/upload",
+            query: None,
+            headers: &headers,
+            client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            route_id: None,
+        };
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"evil;cat /etc/passwd.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n--b--\r\n";
+        let mut state = BodyInspectionState::default();
+        let decision = engine.inspect_body_chunk(&req, body, true, &mut state);
+        assert_eq!(decision.action, exyonq_waf_api::WafAction::Block);
+        assert!(decision
+            .violations
+            .iter()
+            .any(|v| v.rule_id.as_str() == "920120"));
+    }
+
+    #[test]
+    fn multipart_text_fields_are_crs_args() {
+        use exyonq_waf_api::{BodyInspectionState, WafEngine, WafMode, WafRequest};
+        use std::net::{IpAddr, Ipv4Addr};
+        // ModSecurity's ARGS includes non-file multipart fields (not the file
+        // payload or FILES). CRS attack rules target ARGS/ARGS_NAMES.
+        let ruleset = parse_rule_file(
+            "crs",
+            "SecRule ARGS:title \"@contains attack\" \"id:9001,phase:2,deny,t:none\"\n",
+            5,
+        );
+        let input = crate::compile::WafCompileInput {
+            mode: WafMode::Block,
+            ..Default::default()
+        };
+        let snapshot = crate::compile::compile_waf_with_crs(input, &[ruleset]).unwrap();
+        let engine = crate::FixedWafEngine::from_snapshot(std::sync::Arc::new(snapshot));
+        let headers =
+            crate::MapHeaders::from_pairs(&[("content-type", "multipart/form-data; boundary=b")]);
+        let req = WafRequest {
+            country: None,
+            method: "POST",
+            host: None,
+            path: "/upload",
+            query: None,
+            headers: &headers,
+            client_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            route_id: None,
+        };
+        let body = b"--b\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nattack title\r\n--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"photo.png\"\r\nContent-Type: image/png\r\n\r\n\x89PNG\r\n--b--\r\n";
+        let mut state = BodyInspectionState::default();
+        let decision = engine.inspect_body_chunk(&req, body, true, &mut state);
+        assert_eq!(decision.action, exyonq_waf_api::WafAction::Block);
+        assert!(decision
+            .violations
+            .iter()
+            .any(|v| v.rule_id.as_str() == "9001"));
     }
 
     #[test]

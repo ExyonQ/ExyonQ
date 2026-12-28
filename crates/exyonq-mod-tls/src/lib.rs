@@ -16,6 +16,16 @@
  */
 //! TLS runtime — certificate load, rustls `ServerConfig`, hot-swappable acceptor (KD4.5).
 
+mod identity;
+pub use identity::{identity_from_der, peer_identity};
+
+/// Test-only accessor for the resumption bucket key, so the FIX-10 integration
+/// test can prove a CA/CRL content change rotates it. Not part of the runtime
+/// API; the runtime uses the same function internally.
+#[doc(hidden)]
+pub fn client_auth_session_key_for_test(policy: &Option<ClientAuthPolicy>) -> String {
+    identity::client_auth_session_key(policy)
+}
 use exyonq_module_api::tls_runtime::TlsListenerBinding;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::PemObject;
@@ -39,16 +49,41 @@ pub fn install_rustls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// Shared TLS session/ticket state reused across reloads (P11 hardening, NG-14).
-/// Carries the stateful session-ID store plus a rotating stateless ticket
-/// producer so resumption survives acceptor rebuilds.
-#[derive(Debug, Clone)]
-pub struct TlsSessionCache {
+/// One session/ticket bucket for a concrete TLS policy.
+#[derive(Clone)]
+struct SessionBucket {
     inner: Arc<ServerSessionMemoryCache>,
     /// rustls `TicketRotator`: Chacha20Poly1305, keys rotate every 6h and
     /// tickets stay decryptable for 12h. `None` only if OS RNG fails —
     /// session-ID resumption still works via `inner`.
     ticketer: Option<Arc<dyn ProducesTickets>>,
+}
+
+/// Shared TLS session/ticket state reused across reloads (P11 hardening, NG-14).
+///
+/// #132: state is bucketed by the *effective TLS policy* (PQ mode, group list,
+/// protocol versions, cipher suites). A reload that keeps the policy reuses the
+/// same bucket, so resumption survives acceptor rebuilds exactly as before. A
+/// reload that changes the policy gets a fresh bucket: old session IDs are not
+/// found and a fresh ticket key is generated, so a session or ticket issued
+/// under a classic/`prefer` policy can never bypass a new `require` policy
+/// (rustls has no per-ticket policy hook; binding the key material is the
+/// fail-closed equivalent). Established connections keep their already
+/// completed handshake; the policy applies to new handshakes only.
+#[derive(Clone)]
+pub struct TlsSessionCache {
+    capacity: usize,
+    buckets: Arc<std::sync::Mutex<HashMap<String, SessionBucket>>>,
+}
+
+impl std::fmt::Debug for TlsSessionCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let buckets = self.buckets.lock().map(|b| b.len()).unwrap_or(0);
+        f.debug_struct("TlsSessionCache")
+            .field("capacity", &self.capacity)
+            .field("buckets", &buckets)
+            .finish()
+    }
 }
 
 impl Default for TlsSessionCache {
@@ -60,25 +95,62 @@ impl Default for TlsSessionCache {
 impl TlsSessionCache {
     pub fn new(capacity: usize) -> Self {
         Self {
-            inner: ServerSessionMemoryCache::new(capacity),
-            ticketer: rustls::crypto::ring::Ticketer::new().ok(),
+            capacity,
+            buckets: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
+    /// Return (creating on first use) the session bucket for `policy_key`.
+    ///
+    /// The key is derived from the effective TLS policy; callers must not build
+    /// it from client-controlled input. A poisoned lock is recovered: the map
+    /// stays structurally valid and losing one bucket only forces a full
+    /// handshake, never a wrong-policy resumption.
+    fn bucket(&self, policy_key: &str) -> SessionBucket {
+        let mut buckets = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        buckets
+            .entry(policy_key.to_string())
+            .or_insert_with(|| SessionBucket {
+                inner: ServerSessionMemoryCache::new(self.capacity),
+                ticketer: rustls::crypto::ring::Ticketer::new().ok(),
+            })
+            .clone()
+    }
+
+    /// Legacy bucket accessor (policy-less callers/tests): same as `bucket("")`.
     pub fn as_arc(&self) -> Arc<ServerSessionMemoryCache> {
-        Arc::clone(&self.inner)
+        self.bucket("").inner
     }
 
     pub fn ticketer(&self) -> Option<Arc<dyn ProducesTickets>> {
-        self.ticketer.clone()
+        self.bucket("").ticketer.clone()
     }
 }
 
 /// Hot-swappable TLS acceptor for certificate reload (ACME / manual PEM rotation).
 #[derive(Clone, Default)]
 pub struct SharedTlsAcceptor {
-    inner: Arc<RwLock<Option<TlsAcceptor>>>,
+    inner: Arc<RwLock<Option<AcceptorSet>>>,
     acme_alpn: AcmeTlsAlpnStore,
+}
+
+/// #132: the acceptors prepared for one listener.
+///
+/// `primary` is the fallback/default configuration. When `hybrid` is `Some`,
+/// the TCP accept path peeks the ClientHello and uses it for clients that
+/// support TLS 1.3 and offer one of `hybrid_group_ids`; this gives the server a
+/// hybrid preference that rustls 0.23 cannot express through client-order
+/// group selection alone. `require_hybrid` makes the caller verify the
+/// negotiated group after the handshake, before serving any data.
+#[derive(Clone)]
+pub struct AcceptorSet {
+    pub primary: TlsAcceptor,
+    pub hybrid: Option<TlsAcceptor>,
+    pub hybrid_group_ids: Vec<u16>,
+    pub require_hybrid: bool,
 }
 
 /// Ephemeral TLS-ALPN-01 (RFC 8737) challenge certificates keyed by the exact
@@ -226,21 +298,30 @@ impl SharedTlsAcceptor {
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 
-    /// Atomically replace the live acceptor (`None` clears TLS).
+    /// Atomically replace the live acceptor with a single primary config
+    /// (`None` clears TLS). PQ-aware callers use [`Self::install_set`].
     pub fn install(&self, next: Option<TlsAcceptor>) {
-        *self.inner.write().expect("tls acceptor lock") = next;
+        self.install_set(next.map(AcceptorSet::primary_only));
     }
 
     pub fn clear(&self) {
         self.install(None);
     }
 
+    /// Legacy accessor: the primary acceptor only.
     pub fn snapshot(&self) -> Option<TlsAcceptor> {
-        self.inner.read().expect("tls acceptor lock").clone()
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|set| set.primary.clone())
     }
 
     pub fn is_loaded(&self) -> bool {
-        self.inner.read().expect("tls acceptor lock").is_some()
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     /// Challenge storage survives acceptor rebuilds, so a renewal can publish
@@ -277,6 +358,179 @@ impl SharedTlsAcceptor {
         )?;
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
+
+    /// #132: build the default + hybrid acceptors for one listener.
+    ///
+    /// `prefer` prepares a classic-fallback primary and a TLS 1.3-only
+    /// hybrid-first acceptor (restricted to the hybrid groups), so the process
+    /// can give the server a hybrid preference rustls 0.23 cannot express alone.
+    /// `require` prepares the hybrid-only policy and asks the accept path to
+    /// verify the negotiated group before serving data.
+    pub fn prepare_multi_set(
+        certs: &[SniCert],
+        strict_sni: bool,
+        crypto: &TlsCryptoPolicy,
+        session_cache: &TlsSessionCache,
+        alpn: &[&[u8]],
+    ) -> io::Result<AcceptorSet> {
+        build_acceptor_set(certs, strict_sni, crypto, session_cache, alpn, None)
+    }
+
+    /// #132: same as [`Self::prepare_multi_set`] with the TLS-ALPN-01 store.
+    pub fn prepare_multi_set_with_acme(
+        certs: &[SniCert],
+        strict_sni: bool,
+        crypto: &TlsCryptoPolicy,
+        session_cache: &TlsSessionCache,
+        alpn: &[&[u8]],
+        acme_alpn: AcmeTlsAlpnStore,
+    ) -> io::Result<AcceptorSet> {
+        build_acceptor_set(
+            certs,
+            strict_sni,
+            crypto,
+            session_cache,
+            alpn,
+            Some(acme_alpn),
+        )
+    }
+
+    /// Atomically replace the live acceptor set (`None` clears TLS).
+    pub fn install_set(&self, next: Option<AcceptorSet>) {
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+
+    /// Snapshot the live acceptor set for one handshake.
+    pub fn snapshot_set(&self) -> Option<AcceptorSet> {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl AcceptorSet {
+    fn primary_only(primary: TlsAcceptor) -> Self {
+        Self {
+            primary,
+            hybrid: None,
+            hybrid_group_ids: Vec::new(),
+            require_hybrid: false,
+        }
+    }
+}
+
+/// #132: IANA codepoint for a canonical hybrid group.
+fn acceptor_group_id(name: &str) -> Option<u16> {
+    use exyonq_module_api::tls_runtime::{
+        TLS_GROUP_ID_SECP256R1_MLKEM768, TLS_GROUP_ID_SECP384R1_MLKEM1024,
+        TLS_GROUP_ID_X25519_MLKEM768,
+    };
+    match name {
+        "X25519MLKEM768" => Some(TLS_GROUP_ID_X25519_MLKEM768),
+        "SecP256r1MLKEM768" => Some(TLS_GROUP_ID_SECP256R1_MLKEM768),
+        "SecP384r1MLKEM1024" => Some(TLS_GROUP_ID_SECP384R1_MLKEM1024),
+        _ => None,
+    }
+}
+
+/// #132: effective ordered group list of a policy (canonical names).
+fn effective_policy_groups(crypto: &TlsCryptoPolicy) -> io::Result<Vec<&'static str>> {
+    if !crypto.groups.is_empty() {
+        return crypto
+            .groups
+            .iter()
+            .map(|g| {
+                tls_group_name(g).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("tls.groups: unsupported group {g:?}"),
+                    )
+                })
+            })
+            .collect();
+    }
+    Ok(match crypto.pqc_mode()? {
+        PqcMode::Off => Vec::new(),
+        PqcMode::Prefer => vec!["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"],
+        PqcMode::Require => vec!["X25519MLKEM768"],
+    })
+}
+
+/// #132: split one policy into (primary, optional hybrid, hybrid ids, require).
+fn split_acceptor_policies(
+    crypto: &TlsCryptoPolicy,
+) -> io::Result<(TlsCryptoPolicy, Option<TlsCryptoPolicy>, Vec<u16>, bool)> {
+    let names = effective_policy_groups(crypto)?;
+    if names.is_empty() {
+        // Legacy: one stock acceptor, exactly the previous behaviour.
+        return Ok((crypto.clone(), None, Vec::new(), false));
+    }
+    let mode = effective_pqc_mode(crypto, &names)?;
+    let hybrid: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| is_hybrid_group(n))
+        .collect();
+    let classic: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| !is_hybrid_group(n))
+        .collect();
+    match mode {
+        PqcMode::Off => Ok((crypto.clone(), None, Vec::new(), false)),
+        PqcMode::Require => Ok((crypto.clone(), None, Vec::new(), true)),
+        PqcMode::Prefer => {
+            let mut hybrid_policy = crypto.clone();
+            hybrid_policy.pqc = "require".to_string();
+            hybrid_policy.protocols = vec!["TLSv1.3".to_string()];
+            hybrid_policy.groups = hybrid.iter().map(|s| (*s).to_string()).collect();
+            hybrid_policy.session_policy = "prefer:hybrid".to_string();
+            let mut fallback_policy = crypto.clone();
+            fallback_policy.pqc = "off".to_string();
+            fallback_policy.groups = classic.iter().map(|s| (*s).to_string()).collect();
+            fallback_policy.session_policy = "prefer:classic".to_string();
+            let hybrid_ids = hybrid.iter().filter_map(|n| acceptor_group_id(n)).collect();
+            Ok((fallback_policy, Some(hybrid_policy), hybrid_ids, false))
+        }
+    }
+}
+
+fn build_acceptor_set(
+    certs: &[SniCert],
+    strict_sni: bool,
+    crypto: &TlsCryptoPolicy,
+    session_cache: &TlsSessionCache,
+    alpn: &[&[u8]],
+    acme_alpn: Option<AcmeTlsAlpnStore>,
+) -> io::Result<AcceptorSet> {
+    let (primary_policy, hybrid_policy, hybrid_group_ids, require_hybrid) =
+        split_acceptor_policies(crypto)?;
+    let build = |policy: &TlsCryptoPolicy| -> io::Result<TlsAcceptor> {
+        let config = load_rustls_config_multi_inner(
+            certs,
+            strict_sni,
+            policy,
+            alpn,
+            Some(session_cache),
+            acme_alpn.clone(),
+        )?;
+        Ok(TlsAcceptor::from(Arc::new(config)))
+    };
+    let primary = build(&primary_policy)?;
+    let hybrid = match &hybrid_policy {
+        Some(policy) => Some(build(policy)?),
+        None => None,
+    };
+    Ok(AcceptorSet {
+        primary,
+        hybrid,
+        hybrid_group_ids,
+        require_hybrid,
+    })
 }
 
 /// NG-12: listener-level TLS crypto restriction (`[server.tls] protocols`,
@@ -290,6 +544,18 @@ pub struct TlsCryptoPolicy {
     pub ciphers: Vec<String>,
     pub curves: Vec<String>,
     pub client_auth: Option<ClientAuthPolicy>,
+    /// #132: `"off"` | `"prefer"` | `"require"`. Empty/`"off"` = classic groups
+    /// only; `"prefer"` = hybrid first with classic fallback; `"require"` =
+    /// hybrid/PQ only (the caller must also restrict `protocols` to TLS 1.3).
+    pub pqc: String,
+    /// #132: ordered effective group list (canonical IANA names). Empty =
+    /// backend defaults (legacy behaviour when `pqc` is empty).
+    pub groups: Vec<String>,
+    /// #132: opaque policy tag used only to bind TLS session/ticket state to
+    /// the policy that minted it (`prefer:hybrid`, `prefer:classic`, ...).
+    /// Empty = derive the binding from `pqc`/`groups`/`protocols`/`ciphers`.
+    /// Never exposed in configuration.
+    pub session_policy: String,
 }
 
 #[derive(Debug, Clone)]
@@ -304,7 +570,43 @@ impl TlsCryptoPolicy {
             && self.ciphers.is_empty()
             && self.curves.is_empty()
             && self.client_auth.is_none()
+            && self.pqc.trim().is_empty()
+            && self.groups.is_empty()
     }
+
+    /// #132: parsed and validated PQ mode. Fails closed on unknown values.
+    fn pqc_mode(&self) -> io::Result<PqcMode> {
+        match self.pqc.trim().to_ascii_lowercase().as_str() {
+            "" | "off" => Ok(PqcMode::Off),
+            "prefer" => Ok(PqcMode::Prefer),
+            "require" => Ok(PqcMode::Require),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("tls.pqc: unsupported policy {other:?}"),
+            )),
+        }
+    }
+
+    /// Stable policy identity for the #132 session/ticket bucket. Only the
+    /// fields that change key-exchange/admission semantics participate.
+    fn session_key(&self) -> String {
+        format!(
+            "pqc={}|groups={}|protocols={}|ciphers={}|policy={}",
+            self.pqc.trim().to_ascii_lowercase(),
+            self.groups.join(","),
+            self.protocols.join(","),
+            self.ciphers.join(","),
+            self.session_policy
+        )
+    }
+}
+
+/// #132: PQ key-exchange policy for the TCP TLS listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PqcMode {
+    Off,
+    Prefer,
+    Require,
 }
 
 #[derive(Debug, Clone)]
@@ -512,12 +814,73 @@ fn load_rustls_config_multi_inner(
     }));
     config.alpn_protocols = alpn.iter().map(|proto| proto.to_vec()).collect();
     if let Some(cache) = session_cache {
-        config.session_storage = cache.as_arc();
-        if let Some(ticketer) = cache.ticketer() {
+        // #132: resumption/tickets are bound to the effective TLS policy, so a
+        // classic/`prefer` session can never bypass a later `require` policy.
+        // FIX-10: a resumed handshake does not re-run the client-certificate
+        // verifier, so the bucket is also bound to the configured CA/CRL
+        // bytes. A reload that changes client-auth material rotates the keys
+        // and leaves old sessions unfindable instead of trusting a stale
+        // verification.
+        let session_key = format!(
+            "{}|client_auth={}",
+            crypto.session_key(),
+            identity::client_auth_session_key(&crypto.client_auth)
+        );
+        let bucket = cache.bucket(&session_key);
+        config.session_storage = bucket.inner;
+        if let Some(ticketer) = bucket.ticketer {
             config.ticketer = ticketer;
         }
     }
     Ok(config)
+}
+
+/// #132: negotiated key-exchange group reported by rustls, normalized to the
+/// canonical IANA spelling plus the PQ/hybrid state derived from that group.
+///
+/// Returns `("", None)` when rustls cannot report a group (handshake not
+/// complete, TLS 1.2 resumption without a fresh key exchange): callers must
+/// surface "unknown" instead of inferring a group or a PQ state.
+pub struct TlsHandshakeInfo {
+    /// Canonical group reported by rustls, or `""` when it cannot be known.
+    pub group: &'static str,
+    /// PQ/hybrid state derived from that group; `None` = not reported.
+    pub pq: Option<bool>,
+    /// Whether the handshake resumed a previous session (a resumed TLS 1.3
+    /// handshake still performs a fresh key exchange; TLS 1.2 resumption does
+    /// not, so `group` is empty there).
+    pub resumed: bool,
+    pub version: &'static str,
+}
+
+/// #132: handshake facts reported by rustls after `accept()` succeeded.
+pub fn handshake_info(conn: &rustls::ServerConnection) -> TlsHandshakeInfo {
+    let (group, pq) = match conn.negotiated_key_exchange_group() {
+        Some(group) => match group.name() {
+            NamedGroup::X25519MLKEM768 => ("X25519MLKEM768", Some(true)),
+            NamedGroup::secp256r1MLKEM768 => ("SecP256r1MLKEM768", Some(true)),
+            NamedGroup::X25519 => ("X25519", Some(false)),
+            NamedGroup::secp256r1 => ("secp256r1", Some(false)),
+            NamedGroup::secp384r1 => ("secp384r1", Some(false)),
+            NamedGroup::secp521r1 => ("secp521r1", Some(false)),
+            // IANA 0x11ED; rustls 0.23 has no named variant for it.
+            NamedGroup::Unknown(0x11ed) => ("SecP384r1MLKEM1024", Some(true)),
+            _ => ("other", None),
+        },
+        None => ("", None),
+    };
+    let version = match conn.protocol_version() {
+        Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
+        _ => "unknown",
+    };
+    let resumed = matches!(conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed));
+    TlsHandshakeInfo {
+        group,
+        pq,
+        resumed,
+        version,
+    }
 }
 
 /// F-08: rustls client-certificate verifier from a PEM CA bundle and optional
@@ -618,10 +981,21 @@ fn load_certified_key(idx: usize, entry: &SniCert) -> io::Result<CertifiedKey> {
     Ok(certified_key)
 }
 
-/// NG-12: resolve `TlsCryptoPolicy` into a rustls builder. An all-default
-/// policy keeps the stock builder; any restriction rebuilds a filtered
-/// ring `CryptoProvider` plus an explicit protocol-version list.
-/// Fails closed: unknown tokens and policies that leave no usable suite
+/// NG-12 + #132: resolve `TlsCryptoPolicy` into a rustls builder.
+///
+/// An all-default policy keeps the stock builder (previous behaviour). Any
+/// restriction rebuilds an explicit `CryptoProvider` plus a protocol-version
+/// list. Hybrid/PQ groups select the aws-lc-rs provider (rustls 0.23.46 with
+/// ring has no ML-KEM); classic-only policies keep ring.
+///
+/// The configured group order is applied literally (rustls keeps provider
+/// order for `kx_groups`; it drives the server key share / HelloRetryRequest).
+/// Note that rustls 0.23.46 selects the negotiated group following the
+/// *client's* offer order among the server's allowed groups, so the list is a
+/// server allow-list/preference, not a unilateral override.
+///
+/// Fails closed: unknown tokens, groups the pinned backend cannot implement
+/// (naming group, backend and reason) and policies that leave no usable suite
 /// are `InvalidInput`.
 fn crypto_builder(
     crypto: &TlsCryptoPolicy,
@@ -635,9 +1009,77 @@ fn crypto_builder(
             format!("tls: unsupported crypto token {token:?}"),
         )
     };
-    let default_provider = rustls::crypto::ring::default_provider();
+    // #132: effective PQ mode and ordered group list. When `tls.groups` is
+    // unset, the legacy NG-12 `tls.curves` list keeps working (classic
+    // groups only) and its order is now preserved too.
+    let source: Vec<&str> = if crypto.groups.is_empty() {
+        crypto
+            .curves
+            .iter()
+            .flat_map(|c| c.split(':'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        crypto.groups.iter().map(String::as_str).collect()
+    };
+    let groups: Vec<&'static str> = source
+        .iter()
+        .map(|g| tls_group_name(g).ok_or_else(|| invalid(g)))
+        .collect::<io::Result<_>>()?;
+
+    let mode = effective_pqc_mode(crypto, &groups)?;
+    // Fail-closed default lists when a caller sets `pqc` without the effective
+    // list (the composition root always fills them; this keeps the runtime
+    // boundary self-sufficient instead of silently ignoring `prefer`/`require`).
+    let groups: Vec<&'static str> = if groups.is_empty() {
+        match mode {
+            PqcMode::Off => Vec::new(),
+            PqcMode::Prefer => vec!["X25519MLKEM768", "X25519", "secp256r1", "secp384r1"],
+            PqcMode::Require => vec!["X25519MLKEM768"],
+        }
+    } else {
+        groups
+    };
+    validate_group_policy(mode, &groups)?;
+    let hybrid = groups.iter().any(|g| is_hybrid_group(g));
+    // #132: P-521 and the P-384 ML-KEM hybrid need an OpenSSL-backed provider;
+    // aws-lc-rs/ring expose neither as a rustls SupportedKxGroup. The patched
+    // rustls-openssl provider delegates the exchange to OpenSSL EVP.
+    let use_openssl = groups
+        .iter()
+        .any(|g| matches!(*g, "secp521r1" | "SecP384r1MLKEM1024"));
+    #[cfg(not(feature = "tls-openssl"))]
+    if use_openssl {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "tls.groups: this build has no OpenSSL-backed TLS provider; secp521r1 and \
+             SecP384r1MLKEM1024 need the tls-openssl feature",
+        ));
+    }
+    #[cfg(feature = "tls-openssl")]
+    let provider = if use_openssl {
+        rustls_openssl::default_provider()
+    } else if hybrid {
+        rustls::crypto::aws_lc_rs::default_provider()
+    } else {
+        rustls::crypto::ring::default_provider()
+    };
+    #[cfg(not(feature = "tls-openssl"))]
+    let provider = if hybrid {
+        rustls::crypto::aws_lc_rs::default_provider()
+    } else {
+        rustls::crypto::ring::default_provider()
+    };
+    let backend = if use_openssl {
+        "rustls 0.23.46 + rustls-openssl/OpenSSL"
+    } else if hybrid {
+        "rustls 0.23.46 + aws-lc-rs"
+    } else {
+        "rustls 0.23.46 + ring"
+    };
     let cipher_suites = if crypto.ciphers.is_empty() {
-        default_provider.cipher_suites.clone()
+        provider.cipher_suites.clone()
     } else {
         let mut wanted = Vec::new();
         for entry in &crypto.ciphers {
@@ -645,26 +1087,59 @@ fn crypto_builder(
                 wanted.push(cipher_suite_token(token).ok_or_else(|| invalid(token))?);
             }
         }
-        rustls::crypto::ring::ALL_CIPHER_SUITES
-            .iter()
+        #[cfg(feature = "tls-openssl")]
+        let all = if use_openssl {
+            rustls_openssl::ALL_CIPHER_SUITES
+        } else if hybrid {
+            rustls::crypto::aws_lc_rs::ALL_CIPHER_SUITES
+        } else {
+            rustls::crypto::ring::ALL_CIPHER_SUITES
+        };
+        #[cfg(not(feature = "tls-openssl"))]
+        let all = if hybrid {
+            rustls::crypto::aws_lc_rs::ALL_CIPHER_SUITES
+        } else {
+            rustls::crypto::ring::ALL_CIPHER_SUITES
+        };
+        all.iter()
             .copied()
             .filter(|suite| wanted.contains(&suite.suite()))
             .collect()
     };
-    let kx_groups = if crypto.curves.is_empty() {
-        default_provider.kx_groups.clone()
+    let kx_groups = if groups.is_empty() {
+        provider.kx_groups.clone()
     } else {
-        let mut wanted = Vec::new();
-        for entry in &crypto.curves {
-            for token in entry.split(':').map(str::trim).filter(|s| !s.is_empty()) {
-                wanted.push(named_group_token(token).ok_or_else(|| invalid(token))?);
+        #[cfg(feature = "tls-openssl")]
+        let all = if use_openssl {
+            rustls_openssl::kx_group::ALL_KX_GROUPS
+        } else if hybrid {
+            rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
+        } else {
+            rustls::crypto::ring::ALL_KX_GROUPS
+        };
+        #[cfg(not(feature = "tls-openssl"))]
+        let all = if hybrid {
+            rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
+        } else {
+            rustls::crypto::ring::ALL_KX_GROUPS
+        };
+        let mut resolved = Vec::with_capacity(groups.len());
+        for name in &groups {
+            let wanted = named_group_token(name).ok_or_else(|| invalid(name))?;
+            match all.iter().copied().find(|group| group.name() == wanted) {
+                Some(group) => resolved.push(group),
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "tls.groups: group {name} is not implemented by the TCP TLS backend \
+                             ({backend}); it is not silently replaced"
+                        ),
+                    ))
+                }
             }
         }
-        rustls::crypto::ring::ALL_KX_GROUPS
-            .iter()
-            .copied()
-            .filter(|group| wanted.contains(&group.name()))
-            .collect()
+        resolved
     };
     let protocols: Vec<&'static rustls::SupportedProtocolVersion> = if crypto.protocols.is_empty() {
         vec![&rustls::version::TLS12, &rustls::version::TLS13]
@@ -679,13 +1154,122 @@ fn crypto_builder(
             })
             .collect::<io::Result<_>>()?
     };
+    // Fail closed: `require` / hybrid-only cannot complete over TLS 1.2.
+    let hybrid_only = !groups.is_empty() && !groups.iter().any(|g| !is_hybrid_group(g));
+    if protocols.contains(&&rustls::version::TLS12) && (mode == PqcMode::Require || hybrid_only) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "tls.pqc = \"require\" requires TLS 1.3 only; TLS 1.2 is still enabled",
+        ));
+    }
     ServerConfig::builder_with_provider(Arc::new(CryptoProvider {
         cipher_suites,
         kx_groups,
-        ..default_provider
+        ..provider
     }))
     .with_protocol_versions(&protocols)
     .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
+}
+
+/// #132: canonical group spelling used by the runtime boundary.
+fn tls_group_name(name: &str) -> Option<&'static str> {
+    Some(match name.trim().to_ascii_lowercase().as_str() {
+        "x25519mlkem768" => "X25519MLKEM768",
+        "secp256r1mlkem768" => "SecP256r1MLKEM768",
+        "secp384r1mlkem1024" => "SecP384r1MLKEM1024",
+        "x25519" => "X25519",
+        "secp256r1" | "prime256v1" | "p-256" | "p256" => "secp256r1",
+        "secp384r1" | "p-384" | "p384" => "secp384r1",
+        "secp521r1" | "p-521" | "p521" => "secp521r1",
+        _ => return None,
+    })
+}
+
+/// #132: canonical name → rustls `NamedGroup` for the groups the pinned TCP
+/// backend can implement. Unsupported canonical names still map here so the
+/// capability error names the group instead of calling it unknown.
+fn named_group_token(name: &str) -> Option<NamedGroup> {
+    Some(match name {
+        "X25519MLKEM768" => NamedGroup::X25519MLKEM768,
+        "SecP256r1MLKEM768" => NamedGroup::secp256r1MLKEM768,
+        "X25519" => NamedGroup::X25519,
+        "secp256r1" => NamedGroup::secp256r1,
+        "secp384r1" => NamedGroup::secp384r1,
+        "secp521r1" => NamedGroup::secp521r1,
+        "SecP384r1MLKEM1024" => NamedGroup::Unknown(0x11ed),
+        _ => return None,
+    })
+}
+
+fn is_hybrid_group(name: &str) -> bool {
+    matches!(
+        name,
+        "X25519MLKEM768" | "SecP256r1MLKEM768" | "SecP384r1MLKEM1024"
+    )
+}
+
+fn effective_pqc_mode(crypto: &TlsCryptoPolicy, groups: &[&str]) -> io::Result<PqcMode> {
+    if !crypto.pqc.trim().is_empty() {
+        return crypto.pqc_mode();
+    }
+    let mut hybrid = false;
+    let mut classic = false;
+    for g in groups {
+        if is_hybrid_group(g) {
+            hybrid = true;
+        } else {
+            classic = true;
+        }
+    }
+    Ok(match (hybrid, classic) {
+        (true, false) => PqcMode::Require,
+        (true, true) => PqcMode::Prefer,
+        _ => PqcMode::Off,
+    })
+}
+
+fn validate_group_policy(mode: PqcMode, groups: &[&str]) -> io::Result<()> {
+    let invalid = |msg: String| io::Error::new(io::ErrorKind::InvalidInput, msg);
+    let first_hybrid = groups.iter().position(|g| is_hybrid_group(g));
+    let first_classic = groups.iter().position(|g| !is_hybrid_group(g));
+    match mode {
+        PqcMode::Off => {
+            if let Some(i) = first_hybrid {
+                return Err(invalid(format!(
+                    "tls.pqc = \"off\" does not admit hybrid/PQ group {:?} in tls.groups",
+                    groups[i]
+                )));
+            }
+        }
+        PqcMode::Prefer => match (first_hybrid, first_classic) {
+            (None, _) => {
+                return Err(invalid(
+                    "tls.pqc = \"prefer\" requires at least one hybrid group".into(),
+                ));
+            }
+            (_, None) => {
+                return Err(invalid(
+                    "tls.pqc = \"prefer\" requires at least one classic fallback group".into(),
+                ));
+            }
+            (Some(hybrid), Some(classic)) if hybrid > classic => {
+                return Err(invalid(
+                    "tls.pqc = \"prefer\" requires hybrid groups before classic groups".into(),
+                ));
+            }
+            _ => {}
+        },
+        PqcMode::Require => {
+            if let Some(i) = first_classic {
+                return Err(invalid(format!(
+                    "tls.pqc = \"require\" only admits hybrid/PQ groups; classic group {:?} \
+                     is not allowed",
+                    groups[i]
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// IANA or OpenSSL spelling → rustls `CipherSuite`. Must stay in sync with
@@ -719,15 +1303,6 @@ fn cipher_suite_token(name: &str) -> Option<CipherSuite> {
         "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256" | "ECDHE-RSA-CHACHA20-POLY1305" => {
             CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
         }
-        _ => return None,
-    })
-}
-
-fn named_group_token(name: &str) -> Option<NamedGroup> {
-    Some(match name.to_ascii_lowercase().as_str() {
-        "x25519" => NamedGroup::X25519,
-        "secp256r1" | "prime256v1" | "p-256" | "p256" => NamedGroup::secp256r1,
-        "secp384r1" | "p-384" | "p384" => NamedGroup::secp384r1,
         _ => return None,
     })
 }
@@ -1363,6 +1938,7 @@ mod tests {
             ciphers: vec!["TLS13_CHACHA20_POLY1305_SHA256".into()],
             curves: vec!["X25519".into()],
             client_auth: None,
+            ..Default::default()
         };
         let config = Arc::new(
             load_rustls_config_multi(&certs, false, &crypto, &[b"http/1.1"], None)
@@ -1496,7 +2072,7 @@ mod tests {
                 ..Default::default()
             },
             TlsCryptoPolicy {
-                curves: vec!["secp521r1".into()],
+                curves: vec!["x448".into()],
                 ..Default::default()
             },
             // TLS 1.3 only + a TLS 1.2-only suite: zero usable suites.
@@ -1617,5 +2193,319 @@ mod tests {
             crl_path: None,
         };
         assert!(client_verifier(&policy).is_err());
+    }
+    // -- #132: PQ policy, hybrid negotiation and session binding ----------
+
+    fn hybrid_crypto(mode: &str) -> TlsCryptoPolicy {
+        TlsCryptoPolicy {
+            protocols: if mode == "require" {
+                vec!["TLSv1.3".into()]
+            } else {
+                Vec::new()
+            },
+            pqc: mode.to_string(),
+            groups: if mode == "prefer" {
+                vec![
+                    "X25519MLKEM768".into(),
+                    "X25519".into(),
+                    "secp256r1".into(),
+                    "secp384r1".into(),
+                ]
+            } else if mode == "require" {
+                vec!["X25519MLKEM768".into()]
+            } else {
+                vec!["X25519".into(), "secp256r1".into(), "secp384r1".into()]
+            },
+            ..Default::default()
+        }
+    }
+
+    fn hybrid_server_config(crypto: &TlsCryptoPolicy) -> (Arc<ServerConfig>, tempfile::TempDir) {
+        install_rustls_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_ephemeral_pkcs8_pair(dir.path());
+        let certs = [SniCert {
+            names: vec!["a.test".into()],
+            cert_path: cert,
+            key_path: key,
+            ocsp_path: None,
+        }];
+        let config = load_rustls_config_multi(&certs, false, crypto, &[b"http/1.1"], None)
+            .expect("hybrid server config");
+        (Arc::new(config), dir)
+    }
+
+    fn hybrid_client(
+        kx: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> Arc<rustls::ClientConfig> {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = kx;
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+                .with_no_client_auth(),
+        )
+    }
+
+    /// One real TLS 1.3 handshake; returns the server-side handshake facts.
+    fn server_handshake_info(
+        server_config: Arc<ServerConfig>,
+        client_config: Arc<rustls::ClientConfig>,
+        sni: &str,
+    ) -> Option<TlsHandshakeInfo> {
+        use rustls::pki_types::ServerName;
+        use rustls::{ClientConnection, ServerConnection, Stream};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().ok()?;
+            let mut conn = ServerConnection::new(server_config).ok()?;
+            {
+                let mut tls = Stream::new(&mut conn, &mut sock);
+                std::io::Read::read(&mut tls, &mut [0u8; 8]).ok();
+            }
+            Some(handshake_info(&conn))
+        });
+        let name = ServerName::try_from(sni.to_string()).unwrap();
+        let mut conn = ClientConnection::new(client_config, name).unwrap();
+        let mut sock = std::net::TcpStream::connect(addr).ok()?;
+        let mut tls = Stream::new(&mut conn, &mut sock);
+        std::io::Write::write_all(&mut tls, b"ping").ok()?;
+        server.join().ok()?
+    }
+
+    #[test]
+    fn tls132_prefer_enables_hybrid_group_and_negotiates_it() {
+        let crypto = hybrid_crypto("prefer");
+        let (config, _dir) = hybrid_server_config(&crypto);
+        let names: Vec<_> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|g| g.name())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                NamedGroup::X25519MLKEM768,
+                NamedGroup::X25519,
+                NamedGroup::secp256r1,
+                NamedGroup::secp384r1,
+            ],
+            "configured order must be preserved in provider kx_groups"
+        );
+        let client = hybrid_client(vec![
+            rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+        ]);
+        let info = server_handshake_info(Arc::clone(&config), client, "a.test").expect("handshake");
+        assert_eq!(info.group, "X25519MLKEM768");
+        assert_eq!(info.pq, Some(true));
+        assert_eq!(info.version, "TLSv1.3");
+    }
+
+    #[test]
+    fn tls132_require_rejects_classic_only_client() {
+        let crypto = hybrid_crypto("require");
+        let (config, _dir) = hybrid_server_config(&crypto);
+        let classic = hybrid_client(vec![rustls::crypto::aws_lc_rs::kx_group::X25519]);
+        assert!(
+            server_handshake_info(Arc::clone(&config), classic, "a.test").is_none(),
+            "a classic-only client must fail under require"
+        );
+        let hybrid = hybrid_client(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]);
+        let info = server_handshake_info(config, hybrid, "a.test").expect("hybrid handshake");
+        assert_eq!(info.group, "X25519MLKEM768");
+        assert_eq!(info.pq, Some(true));
+    }
+
+    #[test]
+    fn tls132_off_rejects_hybrid_only_client() {
+        let crypto = hybrid_crypto("off");
+        let (config, _dir) = hybrid_server_config(&crypto);
+        let hybrid_only = hybrid_client(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]);
+        assert!(
+            server_handshake_info(config, hybrid_only, "a.test").is_none(),
+            "a hybrid-only client must fail under off"
+        );
+    }
+
+    #[test]
+    fn tls132_runtime_fails_closed_on_incoherent_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_ephemeral_pkcs8_pair(dir.path());
+        let certs = [SniCert {
+            names: vec!["a.test".into()],
+            cert_path: cert,
+            key_path: key,
+            ocsp_path: None,
+        }];
+        // require + TLS 1.2 must be rejected by the runtime even if a caller
+        // bypasses config validation.
+        let bad = TlsCryptoPolicy {
+            pqc: "require".into(),
+            groups: vec!["X25519MLKEM768".into()],
+            ..Default::default()
+        };
+        let err = load_rustls_config_multi(&certs, false, &bad, &[b"http/1.1"], None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        // off + hybrid group is incoherent.
+        let bad = TlsCryptoPolicy {
+            pqc: "off".into(),
+            groups: vec!["X25519MLKEM768".into()],
+            protocols: vec!["TLSv1.3".into()],
+            ..Default::default()
+        };
+        assert!(load_rustls_config_multi(&certs, false, &bad, &[b"http/1.1"], None).is_err());
+        // P-521 is implemented by the OpenSSL provider when the feature is on;
+        // a build without it fails closed with the backend named.
+        let p521 = TlsCryptoPolicy {
+            pqc: "prefer".into(),
+            groups: vec!["X25519MLKEM768".into(), "secp521r1".into()],
+            protocols: vec!["TLSv1.3".into()],
+            ..Default::default()
+        };
+        #[cfg(feature = "tls-openssl")]
+        assert!(load_rustls_config_multi(&certs, false, &p521, &[b"http/1.1"], None).is_ok());
+        #[cfg(not(feature = "tls-openssl"))]
+        {
+            let err =
+                load_rustls_config_multi(&certs, false, &p521, &[b"http/1.1"], None).unwrap_err();
+            assert!(err.to_string().contains("no OpenSSL-backed"), "{err}");
+        }
+        // A group no backend implements is named, not replaced.
+        let bad = TlsCryptoPolicy {
+            pqc: "prefer".into(),
+            groups: vec!["X25519MLKEM768".into(), "x448".into()],
+            protocols: vec!["TLSv1.3".into()],
+            ..Default::default()
+        };
+        let err = load_rustls_config_multi(&certs, false, &bad, &[b"http/1.1"], None).unwrap_err();
+        assert!(err.to_string().contains("x448"), "{err}");
+    }
+
+    #[test]
+    fn tls132_split_prefer_keeps_hybrid_and_classic_policies() {
+        let crypto = hybrid_crypto("prefer");
+        let (primary, hybrid, ids, require_hybrid) =
+            split_acceptor_policies(&crypto).expect("prefer splits");
+        assert_eq!(primary.pqc, "off");
+        assert_eq!(primary.groups, vec!["X25519", "secp256r1", "secp384r1"]);
+        let hybrid = hybrid.expect("prefer has a hybrid acceptor");
+        assert_eq!(hybrid.pqc, "require");
+        assert_eq!(hybrid.groups, vec!["X25519MLKEM768"]);
+        assert_eq!(hybrid.protocols, vec!["TLSv1.3"]);
+        assert_eq!(
+            ids,
+            vec![exyonq_module_api::tls_runtime::TLS_GROUP_ID_X25519_MLKEM768]
+        );
+        assert!(!require_hybrid);
+    }
+
+    #[test]
+    fn tls132_split_require_checks_the_negotiated_group() {
+        let crypto = hybrid_crypto("require");
+        let (primary, hybrid, ids, require_hybrid) =
+            split_acceptor_policies(&crypto).expect("require splits");
+        assert_eq!(primary.pqc, "require");
+        assert!(hybrid.is_none(), "require has no classic fallback acceptor");
+        assert!(ids.is_empty());
+        assert!(
+            require_hybrid,
+            "the accept path must verify the negotiated group"
+        );
+    }
+
+    #[test]
+    fn tls132_split_legacy_is_a_single_acceptor() {
+        let crypto = TlsCryptoPolicy::default();
+        let (primary, hybrid, ids, require_hybrid) =
+            split_acceptor_policies(&crypto).expect("legacy splits");
+        assert_eq!(primary.pqc, crypto.pqc);
+        assert!(primary.groups.is_empty());
+        assert!(hybrid.is_none());
+        assert!(ids.is_empty());
+        assert!(!require_hybrid);
+    }
+
+    #[test]
+    fn tls132_split_explicit_groups_preserve_order() {
+        let crypto = TlsCryptoPolicy {
+            groups: vec![
+                "SecP256r1MLKEM768".into(),
+                "X25519MLKEM768".into(),
+                "X25519".into(),
+            ],
+            ..Default::default()
+        };
+        let (primary, hybrid, ids, require_hybrid) =
+            split_acceptor_policies(&crypto).expect("custom prefer splits");
+        assert_eq!(primary.groups, vec!["X25519"]);
+        let hybrid = hybrid.expect("hybrid acceptor");
+        assert_eq!(
+            hybrid.groups,
+            vec!["SecP256r1MLKEM768", "X25519MLKEM768"],
+            "configured hybrid order is kept"
+        );
+        assert_eq!(
+            ids,
+            vec![
+                exyonq_module_api::tls_runtime::TLS_GROUP_ID_SECP256R1_MLKEM768,
+                exyonq_module_api::tls_runtime::TLS_GROUP_ID_X25519_MLKEM768
+            ]
+        );
+        assert!(!require_hybrid);
+    }
+
+    #[test]
+    fn tls132_session_buckets_are_bound_to_the_derived_policy() {
+        let (fallback, hybrid, _, _) =
+            split_acceptor_policies(&hybrid_crypto("prefer")).expect("prefer splits");
+        let hybrid = hybrid.expect("hybrid policy");
+        let require = hybrid_crypto("require");
+        assert_ne!(
+            hybrid.session_key(),
+            require.session_key(),
+            "a prefer-hybrid ticket must not be reused under require"
+        );
+        assert_ne!(
+            fallback.session_key(),
+            hybrid.session_key(),
+            "classic fallback and hybrid sessions need different ticket keys"
+        );
+        assert_ne!(
+            fallback.session_key(),
+            TlsCryptoPolicy {
+                pqc: "off".into(),
+                groups: fallback.groups.clone(),
+                ..Default::default()
+            }
+            .session_key(),
+            "a prefer-fallback ticket must not be reused under an explicit off policy"
+        );
+    }
+
+    #[test]
+    fn tls132_session_state_is_bound_to_policy() {
+        install_rustls_provider();
+        let cache = TlsSessionCache::new(8);
+        let prefer = cache.bucket("pqc=prefer");
+        let require = cache.bucket("pqc=require");
+        assert!(
+            !Arc::ptr_eq(&prefer.inner, &require.inner),
+            "a policy change must not share the session store"
+        );
+        let same = cache.bucket("pqc=prefer");
+        assert!(Arc::ptr_eq(&prefer.inner, &same.inner));
+        let prefer_ticketer = prefer.ticketer.as_ref().map(Arc::as_ptr);
+        let require_ticketer = require.ticketer.as_ref().map(Arc::as_ptr);
+        assert_ne!(
+            prefer_ticketer, require_ticketer,
+            "a policy change must rotate the ticket key"
+        );
+        assert_eq!(cache.buckets.lock().unwrap().len(), 2);
     }
 }

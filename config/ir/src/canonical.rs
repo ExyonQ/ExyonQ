@@ -16,8 +16,8 @@
 //! Canonical IR representation for deterministic fingerprinting.
 
 use crate::{
-    AppConfig, FcgiPoolConfig, RewriteConfig, RewriteFlagConfig, RouteConfig, ServerConfig,
-    StreamConfig, UpstreamConfig,
+    canonical_tls_group, AppConfig, FcgiPoolConfig, RewriteConfig, RewriteFlagConfig, RouteConfig,
+    ServerConfig, StreamConfig, UpstreamConfig,
 };
 use std::collections::BTreeMap;
 
@@ -139,6 +139,16 @@ fn canonical_value(config: &AppConfig) -> serde_json::Value {
         "logging".into(),
         serde_json::to_value(&config.logging).expect("logging serialize"),
     );
+    // ADM-01: every effective control-API setting participates in the reload
+    // fingerprint, so enabling a listener or changing its limits is never a
+    // silent NO_OP. The default (all unset/false) is omitted to preserve
+    // historical fingerprints.
+    if config.control_api != crate::ControlApiConfig::default() {
+        root.insert(
+            "control_api".into(),
+            serde_json::to_value(&config.control_api).expect("control_api serialize"),
+        );
+    }
     // Cap048: cache_policy is runtime-effective (route.cache → policy). Must participate
     // in generation fingerprint or reload silently NO_OPs policy/ttl changes.
     if !config.cache_policies.is_empty() {
@@ -241,6 +251,36 @@ fn canonical_server(server: &ServerConfig) -> serde_json::Value {
                         .map(serde_json::Value::String)
                         .collect(),
                 ),
+            );
+        }
+        if let Some(pqc) = tls.pqc.as_deref() {
+            tls_map.insert(
+                "pqc".into(),
+                serde_json::Value::String(pqc.trim().to_ascii_lowercase()),
+            );
+        }
+        if let Some(groups) = tls.groups.as_deref() {
+            tls_map.insert(
+                "groups".into(),
+                serde_json::Value::Array(
+                    groups
+                        .iter()
+                        .map(|name| {
+                            canonical_tls_group(name)
+                                .map(str::to_string)
+                                .unwrap_or_else(|| name.trim().to_string())
+                        })
+                        .map(serde_json::Value::String)
+                        .collect(),
+                ),
+            );
+        }
+        // #132: the TLS floor changes which handshakes a `require` policy
+        // admits, so it belongs in the reload fingerprint.
+        if let Some(min) = tls.min_version.as_deref() {
+            tls_map.insert(
+                "min_version".into(),
+                serde_json::Value::String(min.trim().to_string()),
             );
         }
         if let Some(ocsp) = &tls.ocsp_stapling {
@@ -661,6 +701,13 @@ fn canonical_upstream(upstream: &UpstreamConfig) -> serde_json::Value {
         map.insert(
             "max_connect_retries".into(),
             serde_json::Value::Number(upstream.max_connect_retries.into()),
+        );
+    }
+    // FIX-11: only a non-default `[upstream.retry]` changes the generation.
+    if !upstream.retry.is_default() {
+        map.insert(
+            "retry".into(),
+            serde_json::to_value(&upstream.retry).expect("upstream retry serialize"),
         );
     }
     // Cap024: omit default-disabled health_check so legacy fingerprints stay stable.

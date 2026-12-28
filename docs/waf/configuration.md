@@ -196,10 +196,102 @@ Custom rule fields:
 | --- | --- | --- |
 | `id` | string | Non-empty; unique across all rulesets |
 | `enabled` | bool | default `true` |
-| `pattern` | string | Non-empty regex |
-| `target` | string | `path` \| `query` \| `body` \| `country` \| `header:<name>` |
-| `action` | string | `allow` \| `log` \| `block` (not challenge/rate_limit) |
-| `phases` | string[] | At least one of connection / request_headers / request_body_* / response_* |
+| `pattern` | string | Non-empty, ≤8192 bytes (regex ≤1024); interpreted by `operator`; default `contains` is a case-sensitive literal substring |
+| `target` | string | `path` \| `query` \| `body` \| `country` \| `client_ip` \| `header:<name>` \| `status` \| `response_header:<name>` \| `response_body` (response-phase targets: see phase scope) |
+| `operator` | string | `contains` (default) \| `regex` \| `equals` \| `begins_with` \| `ends_with` \| `ipmatch` |
+| `action` | string | `allow` \| `log` \| `block` \| `redirect` \| `status` \| `444` (alias `close`; challenge/rate_limit remain abuse-only) |
+| `phases` | string[] | At least one of `connection`, `request_headers`, `request_body_chunk`, `request_body_complete`, `response_headers`, `response_body_chunk`. Phase/target compatibility is validated: `connection` accepts only `client_ip`/`country`; request phases accept request values; `response_headers` accepts status/response headers plus request context; `response_body_chunk` also accepts `response_body`. Unenforceable combinations are rejected at config load (FIX-04). CRS rules keep their own phase support. |
+| `hosts` | string[] | Optional vhost scope for this native rule: bare host names matched ASCII case-insensitively (no scheme/path/port). Empty = all hosts. ANDed with `routes`. |
+| `routes` | string[] | Optional route scope: exact `[[route]].name` values; unknown names fail config validation. Empty = all routes. Route/host scope is rejected in `connection` (no HTTP route exists). |
+| `status` | integer? | Required for `redirect` (301/302/303/307/308) and `status` (200..=599, never 444); forbidden for allow/log/block/444. |
+| `location` | string? | Required for `redirect`: static absolute `http(s)://…` or origin-form `/…` (no `//`, CTL, spaces, CRLF; ≤2048 bytes). Never interpolated from a request. Forbidden for other actions. |
+
+**Native scope and terminal actions (2026-12-27, ADR-109).** Rules with
+`hosts`/`routes` apply only when the effective route/host matches; rules with
+neither stay global. A route without explicit rules inherits all global and
+matching vhost rules. All applicable rulesets are evaluated in declaration
+order; `allow` exempts only the rest of its own ruleset (FIX-02), never other
+rulesets or built-ins. `redirect`/`status` replace the response in any request
+phase or `response_headers` (in request phases the upstream is not called);
+`444` closes the connection/stream with **no HTTP response** and is accepted
+only in request phases. `redirect`/`status` are rejected in `connection` and
+`response_body_chunk`; `444` is rejected in response phases. Multiple terminal
+overrides use `444` > `redirect` > `status` > ordinary 403. `monitor` mode never
+emits an override. Invalid combinations fail `config validate` with the rule id
+and field in the diagnostic; a rejected reload keeps the previous generation.
+
+### Pattern operators (FIX-03)
+
+Custom rules support `operator`:
+
+| Operator | Semantics |
+| --- | --- |
+| `contains` (default) | case-sensitive literal substring; `a.c` matches `a.c`, not `abc` |
+| `regex` | Rust `regex` automaton (linear time, no backtracking) over the target text; pattern capped at 1024 bytes and a 256 KiB compiled size limit |
+| `equals` | exact match |
+| `begins_with` / `ends_with` | prefix / suffix |
+| `ipmatch` | comma/space-separated IP or CIDR list compared with an IP-valued target (`client_ip`, or a header/path/query containing an IP); not valid for `body` |
+
+`client_ip` is the effective client address ExyonQ already resolved: the
+connection peer by default, or the trusted `[modules.real_ip]` chain when the
+immediate peer is trusted. It accepts only `ipmatch`; a client cannot spoof it
+with `X-Forwarded-For` unless its peer is a configured trusted proxy. IPv4-mapped
+IPv6 is normalized before matching.
+
+`country` supports only `contains` and `equals`; `path`, `query`, `body` and
+headers support the string operators. Regexes on `body`/headers use
+`regex::bytes` semantics and never replace invalid UTF-8; regexes on
+`path`/`query` keep Unicode text semantics. Invalid regexes, oversized regexes
+and incompatible operator/target pairs are rejected at config load with the
+rule id.
+
+Body rules keep the last 64 KiB of the inspected stream in a carry window, so a
+pattern split across two reads is still found. Built-in detectors and CRS keep
+their per-read semantics. When `max_inspection_body_bytes` is exhausted the
+configured `on_inspection_limit` policy applies (`block` by default) and the
+decision is marked truncated; partial data is never treated as a complete
+inspection. Invalid regexes, oversized regexes and incompatible
+operator/target pairs are rejected at config load with the rule id.
+
+### Pattern and phase scope (FIX-03/FIX-04/FIX-05)
+
+A custom `pattern` is always interpreted by its explicit `operator`; the
+default `contains` preserves legacy literal-substring configs.
+
+Native custom rules really run in every supported phase (FIX-04): `connection`
+at TCP admission (peer + GeoIP context), the request phases, and
+`response_headers` with the real status/response headers plus
+`response_body_chunk` with the real response body window. Phase/target
+combinations that cannot exist are rejected at config load with a clear error
+(for example `response_body` in `response_headers`, `path` in `connection`).
+`target = "country"` works in response phases: the host resolves GeoIP once per
+request and carries `country`/`continent` into the response gate; it never
+re-computes it there. A response-phase `country` rule requires
+`[geoip] enabled = true`; when the database has no record for the address the
+decision records `EXY-GEOIP-CONTEXT-001` (Log) instead of silently allowing.
+Full decision: [`../architecture/097-waf-native-phase-scope.md`](../architecture/097-waf-native-phase-scope.md).
+
+FIX-10 adds verified-mTLS targets `tls.cn`, `tls.san`, `tls.subject` and
+`tls.fingerprint` (aliases `request.auth.tls.*`). They are request-context
+values: available in every phase except `connection` (which has no request),
+including the response phases through the carried request view. `ipmatch` is
+rejected on all of them and `tls.fingerprint` accepts only `equals`. The value
+comes from the rustls handshake, never from a header; a request without a
+verified client certificate never matches. Mapping and limits:
+[`../security/tls-hardening.md`](../security/tls-hardening.md).
+
+### `allow` precedence (FIX-02)
+
+Custom rules are evaluated **in source order, per phase, per ruleset**. A
+matching `allow` rule exempts **the rest of that native ruleset** — in the
+current phase and in every later phase of the same request — through a
+per-request `WafTransactionState`. It never exempts another ruleset, the
+ruleset's CRS rules, ACL/auth, or the built-in detectors, and it is dropped with
+the request so keepalive/HTTP/2 requests never share state. Rules that already
+matched before the `allow` keep their effect; a block from a previous phase is
+already enforced and is not forgiven. Put exemption rules before the rules they
+are meant to exempt. Full contract and security notes:
+[`../architecture/096-waf-allow-precedence.md`](../architecture/096-waf-allow-precedence.md).
 
 ## `[[waf.exclusion]]`
 
@@ -210,9 +302,40 @@ Repeatable. Scoped signature suppression only.
 | `host` | string? | none | Exact host match when set |
 | `path_prefix` | string? | none | Exact path or `prefix + "/" + …` (not `/api` vs `/api2`) |
 | `method` | string? | none | Method match when set |
+| `phases` | string[] | empty = all | Optional phase allowlist |
+| `fields` | string[] | empty = all | Optional evidence-field allowlist (`body`, `query`, `path`, `header:<name>`) |
+| `client_ips` | string[] | empty = all | Optional IP/CIDR allowlist (max 256, IP or CIDR); non-empty requires the trust-aware effective client IP to match. IPv4-mapped IPv6 normalizes to IPv4. |
 | `rule_ids` | string[] | required non-empty | Allowlist of rule IDs; empty rejected at config |
 
-Malformed exclusions fail config parse. Empty `rule_ids` never means “all rules”.
+Malformed exclusions (including invalid `client_ips`, empty entries or more
+than 256 entries) fail config parse. Empty `rule_ids` never means “all rules”.
+Use `phases`/`fields` instead of route-wide exclusions for authored HTML; see
+`rules.md` §Exclusions. For a verified-crawler exception to a geo/block rule,
+set `client_ips` plus the targeted `rule_ids`; `[waf.ip].whitelist` is a
+fail-closed allowlist detector, not a rule exception. See ADR-108.
+
+## Per-route quotas (`[modules.ratelimit]`)
+
+`[waf.abuse]` is deliberately one process-global IP-keyed bucket. It is not the
+per-location quota primitive. Use the existing nginx `limit_req_zone`
+equivalent, which is evaluated per route before dispatch:
+
+```toml
+[modules.ratelimit]
+enabled = true
+zones = { wp_login = { key = "ip", requests_per_second = 3, burst = 10 } }
+routes = { wp-login = "wp_login" }
+
+[[route]]
+name = "wp-login"
+match = { path = "/wp-login.php", exact = true }
+respond = { status = 200, body = "login" }
+```
+
+Key sources are `ip`, `host`, `route`, `user`, `header:<name>`,
+`cookie:<name>` and `expr:<nginx expression>`. Static `/wp-content` and
+`/wp-includes` routes are separate, so their asset burst is never charged to the
+login bucket. `[waf.abuse]` remains the global abuse/challenge gate.
 
 ## Example
 

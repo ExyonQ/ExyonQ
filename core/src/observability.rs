@@ -246,12 +246,74 @@ pub struct AccessTerminal<'a> {
     pub error_class: Option<&'a str>,
     /// e.g. ok | waf_block | waf_challenge | rate_limited | cache_hit | fpc_hit | draining | probe
     pub outcome: Option<&'a str>,
+    /// FIX-10: verified mTLS client identity of the connection, when present.
+    /// `None` is the explicit "no verified client certificate" state and is
+    /// logged as `tls_identity=none`.
+    pub tls: Option<&'a exyonq_module_api::tls_identity::TlsPeerIdentity>,
+}
+
+/// FIX-10: render certificate-derived strings for the access log.
+///
+/// Certificate fields are attacker-chosen; control characters are escaped so a
+/// CN/SAN can never forge a new log line, and the result is capped so a
+/// pathological certificate cannot bloat the log.
+fn log_safe_identity_value(value: &str, max: usize) -> String {
+    let mut out = String::with_capacity(value.len().min(max));
+    for ch in value.chars() {
+        if out.len() >= max {
+            break;
+        }
+        if ch.is_control() {
+            for escaped in ch.escape_default() {
+                out.push(escaped);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 pub fn emit_access_terminal(ev: AccessTerminal<'_>) {
     if !access_event_required() {
         return;
     }
+    // FIX-10: mTLS attribution. `tls_identity` is always present so an operator
+    // can tell "no verified certificate" from "logging gap". Certificate
+    // fields are escaped and capped because they are attacker controlled.
+    let (tls_subject, tls_cn, tls_fingerprint, tls_san) = match ev.tls {
+        Some(identity) => {
+            let mut sans = String::new();
+            for san in identity
+                .san_dns
+                .iter()
+                .chain(identity.san_email.iter())
+                .chain(identity.san_uri.iter())
+            {
+                if !sans.is_empty() {
+                    sans.push(',');
+                }
+                sans.push_str(san);
+            }
+            for ip in &identity.san_ip {
+                if !sans.is_empty() {
+                    sans.push(',');
+                }
+                sans.push_str(&ip.to_string());
+            }
+            (
+                log_safe_identity_value(&identity.subject, 512),
+                identity
+                    .common_name
+                    .as_deref()
+                    .map(|cn| log_safe_identity_value(cn, 255))
+                    .unwrap_or_default(),
+                identity.fingerprint_sha256.as_str(),
+                log_safe_identity_value(&sans, 512),
+            )
+        }
+        None => (String::new(), String::new(), "", String::new()),
+    };
     info!(
         event = "access",
         method = %ev.method,
@@ -269,6 +331,11 @@ pub fn emit_access_terminal(ev: AccessTerminal<'_>) {
         upstream = ev.upstream,
         error_class = ev.error_class,
         outcome = ev.outcome,
+        tls_identity = if ev.tls.is_some() { "verified" } else { "none" },
+        tls_subject = tls_subject,
+        tls_cn = tls_cn,
+        tls_fingerprint_sha256 = tls_fingerprint,
+        tls_san = tls_san,
         "access"
     );
 }
@@ -472,8 +539,92 @@ mod tests {
             upstream: None,
             error_class: None,
             outcome: Some("ok"),
+            tls: None,
         });
         set_access_logging_enabled(prev);
+    }
+
+    #[test]
+    fn f10_access_event_carries_verified_identity_and_explicit_absence() {
+        use exyonq_module_api::tls_identity::TlsPeerIdentity;
+        let _gate = crate::kernel::test_hooks::wire_hooks_gate_blocking();
+        if env_access_override() == 3 {
+            return;
+        }
+        let prev = access_logging_enabled();
+        set_access_logging_enabled(true);
+        let identity = TlsPeerIdentity {
+            subject: "CN=ok\nINJECTED".into(),
+            common_name: Some("ok-client".into()),
+            san_dns: vec!["ok.svc.example".into()],
+            fingerprint_sha256: "ab".repeat(32),
+            ..TlsPeerIdentity::default()
+        };
+        let out = log_capture::capture(|| {
+            emit_access_terminal(AccessTerminal {
+                method: "GET",
+                path: "/",
+                host: Some("localhost"),
+                status: 200,
+                protocol: "https",
+                duration_ms: 1,
+                bytes_sent: None,
+                client_ip: Some("203.0.113.5"),
+                country: None,
+                continent: None,
+                external_request_id: None,
+                internal_request_id: "0123456789abcdef0123456789abcdef",
+                upstream: None,
+                error_class: None,
+                outcome: Some("ok"),
+                tls: Some(&identity),
+            });
+            emit_access_terminal(AccessTerminal {
+                method: "GET",
+                path: "/",
+                host: Some("localhost"),
+                status: 200,
+                protocol: "http",
+                duration_ms: 1,
+                bytes_sent: None,
+                client_ip: Some("203.0.113.5"),
+                country: None,
+                continent: None,
+                external_request_id: None,
+                internal_request_id: "0123456789abcdef0123456789abcdef",
+                upstream: None,
+                error_class: None,
+                outcome: Some("ok"),
+                tls: None,
+            });
+        });
+        set_access_logging_enabled(prev);
+        let out = out.replace('"', "");
+        assert!(
+            out.contains("tls_identity=verified"),
+            "verified identity missing: {out}"
+        );
+        assert!(
+            out.contains("tls_cn=ok-client"),
+            "common name missing: {out}"
+        );
+        assert!(
+            out.contains(&format!("tls_fingerprint_sha256={}", "ab".repeat(32))),
+            "fingerprint missing: {out}"
+        );
+        assert!(out.contains("tls_san=ok.svc.example"), "SAN missing: {out}");
+        assert!(
+            out.contains("tls_identity=none"),
+            "explicit absence missing: {out}"
+        );
+        assert!(
+            !out.contains("CN=ok\nINJECTED"),
+            "a control character from the certificate must not reach the log raw: {out}"
+        );
+        assert!(
+            out.contains("CN=ok\\\\nINJECTED"),
+            "the subject must still be present with the control character escaped: {out}"
+        );
     }
 
     #[test]
@@ -501,6 +652,7 @@ mod tests {
                 upstream: None,
                 error_class: None,
                 outcome: Some("forbidden"),
+                tls: None,
             });
         });
         set_access_logging_enabled(prev);
