@@ -205,16 +205,26 @@ jobs:
       - name: Build exyonq
         run: cargo build -p exyonq --bin exyonq --locked
       - name: Fetch pinned CRS v4.25.0
-        run: bash scripts/gates/crs-fetch.sh "$GITHUB_WORKSPACE/target/crs-v4.25.0"
+        id: fetch_crs
+        run: |
+          set -euo pipefail
+          # Keep CRS outside target/ so rust-cache cannot restore it populated.
+          umask 022
+          crs_dir="$(mktemp -d "${RUNNER_TEMP:?}/exyonq-crs-v4.25.0.XXXXXX")"
+          # The ModSecurity reference container runs as nginx and must read it.
+          chmod 0755 "$crs_dir"
+          echo "crs_dir=$crs_dir" >> "$GITHUB_OUTPUT"
+          bash scripts/gates/crs-fetch.sh "$crs_dir"
       - name: CRS multipart parity against pinned ModSecurity container
         env:
           EXYONQ_BIN: ${{ github.workspace }}/target/debug/exyonq
+          CRS_DIR: ${{ steps.fetch_crs.outputs.crs_dir }}
         run: |
           set -euo pipefail
           mkdir -p target/waf-ci-evidence/crs-multipart
           python3 scripts/e2e/waf-crs-multipart-parity.py \
             --exyonq-bin "$EXYONQ_BIN" \
-            --crs-dir "$GITHUB_WORKSPACE/target/crs-v4.25.0" \
+            --crs-dir "$CRS_DIR" \
             --out-dir "$GITHUB_WORKSPACE/target/waf-ci-evidence/crs-multipart" \
             | tee target/waf-ci-evidence/crs-multipart/run.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -240,15 +250,25 @@ jobs:
       - name: Build exyonq
         run: cargo build -p exyonq --bin exyonq --locked
       - name: Fetch pinned CRS v4.25.0
-        run: bash scripts/gates/crs-fetch.sh "$GITHUB_WORKSPACE/target/crs-v4.25.0"
+        id: fetch_crs
+        run: |
+          set -euo pipefail
+          # Keep CRS outside target/ so rust-cache cannot restore it populated.
+          umask 022
+          crs_dir="$(mktemp -d "${RUNNER_TEMP:?}/exyonq-crs-v4.25.0.XXXXXX")"
+          # Keep the temp checkout readable by the CRS consumer processes.
+          chmod 0755 "$crs_dir"
+          echo "crs_dir=$crs_dir" >> "$GITHUB_OUTPUT"
+          bash scripts/gates/crs-fetch.sh "$crs_dir"
       - name: Real WordPress native and CRS Docker E2Es
         env:
           EXYONQ_BIN: ${{ github.workspace }}/target/debug/exyonq
+          CRS_DIR: ${{ steps.fetch_crs.outputs.crs_dir }}
         run: |
           set -euo pipefail
           mkdir -p target/waf-ci-evidence/wordpress-native target/waf-ci-evidence/wordpress-crs
-          printf 'Include %s/target/crs-v4.25.0/crs-setup.conf.example\nInclude %s/target/crs-v4.25.0/rules/*.conf\n' \
-            "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE" > target/waf-ci-evidence/wordpress-crs.conf
+          printf 'Include %s/crs-setup.conf.example\nInclude %s/rules/*.conf\n' \
+            "$CRS_DIR" "$CRS_DIR" > target/waf-ci-evidence/wordpress-crs.conf
           python3 scripts/e2e/waf-wordpress-real-e2e.py \
             --exyonq-bin "$EXYONQ_BIN" \
             --out-dir "$GITHUB_WORKSPACE/target/waf-ci-evidence/wordpress-native" \
