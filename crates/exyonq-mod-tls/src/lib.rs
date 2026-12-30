@@ -28,6 +28,7 @@ pub fn client_auth_session_key_for_test(policy: &Option<ClientAuthPolicy>) -> St
 }
 use exyonq_module_api::tls_runtime::TlsListenerBinding;
 use rustls::crypto::CryptoProvider;
+use rustls::crypto::SupportedKxGroup;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{
     CertificateDer, CertificateRevocationListDer, PrivateKeyDer, PrivatePkcs8KeyDer,
@@ -38,13 +39,106 @@ use rustls::server::{
 };
 use rustls::sign::CertifiedKey;
 use rustls::{CipherSuite, ConfigBuilder, NamedGroup, RootCertStore, ServerConfig, WantsVerifier};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 pub use tokio_rustls::TlsAcceptor;
 
+thread_local! {
+    /// #132: groups selected for the TLS 1.3 and TLS 1.2 paths of the handshake
+    /// currently being processed. The cert resolver runs immediately before
+    /// key-exchange selection in the same synchronous rustls call.
+    static SELECTED_GROUPS: Cell<(Option<NamedGroup>, Option<NamedGroup>)> =
+        const { Cell::new((None, None)) };
+}
+
+fn is_hybrid_named_group(group: NamedGroup) -> bool {
+    matches!(
+        group,
+        NamedGroup::X25519MLKEM768
+            | NamedGroup::secp256r1MLKEM768
+            | NamedGroup::secp384r1MLKEM1024
+            | NamedGroup::Unknown(0x11eb | 0x11ed)
+    )
+}
+
+/// Wrapper that makes rustls 0.23.49 select the group chosen by our resolver.
+/// Since 0.23.49 rustls ranks groups independently of the configured list and
+/// the client's offer order; this keeps the pre-0.23.49 selection semantics
+/// (first client-offered allowed group) without patching rustls.
+struct SelectionAware {
+    base: &'static dyn SupportedKxGroup,
+}
+
+impl std::fmt::Debug for SelectionAware {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelectionAware")
+            .field("group", &self.base.name())
+            .finish()
+    }
+}
+
+impl SupportedKxGroup for SelectionAware {
+    fn start(&self) -> Result<Box<dyn rustls::crypto::ActiveKeyExchange>, rustls::Error> {
+        self.base.start()
+    }
+
+    fn start_and_complete(
+        &self,
+        peer_pub_key: &[u8],
+    ) -> Result<rustls::crypto::CompletedKeyExchange, rustls::Error> {
+        self.base.start_and_complete(peer_pub_key)
+    }
+
+    fn name(&self) -> NamedGroup {
+        self.base.name()
+    }
+
+    fn usable_for_version(&self, version: rustls::ProtocolVersion) -> bool {
+        if !self.base.usable_for_version(version) {
+            return false;
+        }
+        let (selected13, selected12) = SELECTED_GROUPS.with(Cell::get);
+        let selected = if version == rustls::ProtocolVersion::TLSv1_3 {
+            Some(selected13)
+        } else if version == rustls::ProtocolVersion::TLSv1_2 {
+            Some(selected12)
+        } else {
+            None
+        };
+        match selected {
+            Some(Some(group)) => self.base.name() == group,
+            Some(None) => false,
+            None => true,
+        }
+    }
+
+    fn fips(&self) -> bool {
+        self.base.fips()
+    }
+}
+
+fn selection_wrapper(base: &'static dyn SupportedKxGroup) -> &'static dyn SupportedKxGroup {
+    // One wrapper per group name is enough: the resolver chooses per handshake
+    // through the thread-local above. Both maps are bounded by the group set.
+    static WRAPPERS: LazyLock<Mutex<HashMap<String, &'static SelectionAware>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut map = WRAPPERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = format!("{:?}", base.name());
+    if let Some(existing) = map.get(&key) {
+        return *existing;
+    }
+    let wrapper: &'static SelectionAware = Box::leak(Box::new(SelectionAware { base }));
+    map.insert(key, wrapper);
+    wrapper
+}
+
 /// Install rustls ring crypto provider (call once at process startup).
+#[allow(deprecated)] // Keep the pre-0.23.49 process-default ring provider.
 pub fn install_rustls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
@@ -629,6 +723,7 @@ pub fn load_acceptor(settings: &TlsSettings) -> io::Result<TlsAcceptor> {
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
+#[allow(deprecated)] // Keep the process-default ring builder used before rustls 0.23.49.
 pub fn load_rustls_config(
     settings: &TlsSettings,
     alpn: &[&[u8]],
@@ -669,6 +764,9 @@ pub struct SniCert {
 struct SniResolver {
     by_name: HashMap<String, Arc<CertifiedKey>>,
     default: Option<Arc<CertifiedKey>>,
+    /// #132: configured groups in policy order. Selection still follows the
+    /// client's offer order among them (the pre-rustls-0.23.49 behaviour).
+    allowed_groups: Vec<NamedGroup>,
     /// AP-02: when true, unknown SNI aborts the handshake instead of
     /// falling back to `default`.
     strict: bool,
@@ -690,6 +788,17 @@ impl std::fmt::Debug for SniResolver {
 
 impl ResolvesServerCert for SniResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let offered = client_hello.named_groups().unwrap_or(&[]);
+        let selected13 = offered
+            .iter()
+            .copied()
+            .find(|group| self.allowed_groups.contains(group));
+        let selected12 = offered
+            .iter()
+            .copied()
+            .find(|group| self.allowed_groups.contains(group) && !is_hybrid_named_group(*group));
+        SELECTED_GROUPS.with(|cell| cell.set((selected13, selected12)));
+
         let lower = client_hello
             .server_name()
             .map(|name| name.trim_end_matches('.').to_ascii_lowercase());
@@ -775,6 +884,11 @@ fn load_rustls_config_multi_inner(
             session_cache,
         );
     }
+    let allowed_groups: Vec<NamedGroup> = crypto_effective_groups(crypto)?
+        .1
+        .into_iter()
+        .filter_map(named_group_token)
+        .collect();
     let mut by_name = HashMap::new();
     let mut default = None;
     for (idx, entry) in certs.iter().enumerate() {
@@ -809,6 +923,7 @@ fn load_rustls_config_multi_inner(
     let mut config = builder.with_cert_resolver(Arc::new(SniResolver {
         by_name,
         default,
+        allowed_groups,
         strict: strict_sni,
         acme_alpn,
     }));
@@ -863,8 +978,9 @@ pub fn handshake_info(conn: &rustls::ServerConnection) -> TlsHandshakeInfo {
             NamedGroup::secp256r1 => ("secp256r1", Some(false)),
             NamedGroup::secp384r1 => ("secp384r1", Some(false)),
             NamedGroup::secp521r1 => ("secp521r1", Some(false)),
-            // IANA 0x11ED; rustls 0.23 has no named variant for it.
-            NamedGroup::Unknown(0x11ed) => ("SecP384r1MLKEM1024", Some(true)),
+            NamedGroup::secp384r1MLKEM1024 | NamedGroup::Unknown(0x11ed) => {
+                ("SecP384r1MLKEM1024", Some(true))
+            }
             _ => ("other", None),
         },
         None => ("", None),
@@ -885,6 +1001,7 @@ pub fn handshake_info(conn: &rustls::ServerConnection) -> TlsHandshakeInfo {
 
 /// F-08: rustls client-certificate verifier from a PEM CA bundle and optional
 /// PEM CRL bundle. Empty/illegible input fails closed.
+#[allow(deprecated)] // Keep the process-default ring verifier used before rustls 0.23.49.
 fn client_verifier(
     policy: &ClientAuthPolicy,
 ) -> io::Result<Arc<dyn rustls::server::danger::ClientCertVerifier>> {
@@ -981,37 +1098,18 @@ fn load_certified_key(idx: usize, entry: &SniCert) -> io::Result<CertifiedKey> {
     Ok(certified_key)
 }
 
-/// NG-12 + #132: resolve `TlsCryptoPolicy` into a rustls builder.
+/// #132: effective PQ mode and ordered group list for the TCP runtime.
 ///
-/// An all-default policy keeps the stock builder (previous behaviour). Any
-/// restriction rebuilds an explicit `CryptoProvider` plus a protocol-version
-/// list. Hybrid/PQ groups select the aws-lc-rs provider (rustls 0.23.46 with
-/// ring has no ML-KEM); classic-only policies keep ring.
-///
-/// The configured group order is applied literally (rustls keeps provider
-/// order for `kx_groups`; it drives the server key share / HelloRetryRequest).
-/// Note that rustls 0.23.46 selects the negotiated group following the
-/// *client's* offer order among the server's allowed groups, so the list is a
-/// server allow-list/preference, not a unilateral override.
-///
-/// Fails closed: unknown tokens, groups the pinned backend cannot implement
-/// (naming group, backend and reason) and policies that leave no usable suite
-/// are `InvalidInput`.
-fn crypto_builder(
-    crypto: &TlsCryptoPolicy,
-) -> io::Result<ConfigBuilder<ServerConfig, WantsVerifier>> {
-    if crypto.is_default() {
-        return Ok(ServerConfig::builder());
-    }
+/// When `tls.groups` is unset, the legacy NG-12 `tls.curves` list keeps
+/// working. A `pqc` mode without an explicit list gets the fail-closed
+/// defaults here; `off`/legacy with no list stays empty (backend defaults).
+fn crypto_effective_groups(crypto: &TlsCryptoPolicy) -> io::Result<(PqcMode, Vec<&'static str>)> {
     let invalid = |token: &str| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("tls: unsupported crypto token {token:?}"),
         )
     };
-    // #132: effective PQ mode and ordered group list. When `tls.groups` is
-    // unset, the legacy NG-12 `tls.curves` list keeps working (classic
-    // groups only) and its order is now preserved too.
     let source: Vec<&str> = if crypto.groups.is_empty() {
         crypto
             .curves
@@ -1027,11 +1125,7 @@ fn crypto_builder(
         .iter()
         .map(|g| tls_group_name(g).ok_or_else(|| invalid(g)))
         .collect::<io::Result<_>>()?;
-
     let mode = effective_pqc_mode(crypto, &groups)?;
-    // Fail-closed default lists when a caller sets `pqc` without the effective
-    // list (the composition root always fills them; this keeps the runtime
-    // boundary self-sufficient instead of silently ignoring `prefer`/`require`).
     let groups: Vec<&'static str> = if groups.is_empty() {
         match mode {
             PqcMode::Off => Vec::new(),
@@ -1042,23 +1136,54 @@ fn crypto_builder(
         groups
     };
     validate_group_policy(mode, &groups)?;
+    Ok((mode, groups))
+}
+
+/// NG-12 + #132: resolve `TlsCryptoPolicy` into a rustls builder.
+///
+/// An all-default policy keeps the stock builder (previous behaviour). Any
+/// restriction rebuilds an explicit `CryptoProvider` plus a protocol-version
+/// list. Hybrid/PQ groups select the aws-lc-rs provider (rustls 0.23.49);
+/// P-521 uses the upstream rustls-openssl dependency; classic-only policies
+/// keep ring.
+///
+/// rustls 0.23.49 ranks groups internally instead of following the client's
+/// offer order. The resolver and `SelectionAware` wrappers keep the previous
+/// selection semantics: the first client-offered group in the configured
+/// allow-list. The split acceptors in `split_acceptor_policies` provide the
+/// classic fallback and hybrid-only behaviour for `pqc = "prefer"`/`"require"`.
+///
+/// Fails closed: unknown tokens, groups the pinned backend cannot implement
+/// (naming group, backend and reason) and policies that leave no usable suite
+/// are `InvalidInput`.
+#[allow(deprecated)] // Keep ring for classic-only policies and the legacy default builder.
+fn crypto_builder(
+    crypto: &TlsCryptoPolicy,
+) -> io::Result<ConfigBuilder<ServerConfig, WantsVerifier>> {
+    if crypto.is_default() {
+        return Ok(ServerConfig::builder());
+    }
+    let invalid = |token: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("tls: unsupported crypto token {token:?}"),
+        )
+    };
+    let (mode, groups) = crypto_effective_groups(crypto)?;
     let hybrid = groups.iter().any(|g| is_hybrid_group(g));
-    // #132: P-521 and the P-384 ML-KEM hybrid need an OpenSSL-backed provider;
-    // aws-lc-rs/ring expose neither as a rustls SupportedKxGroup. The patched
-    // rustls-openssl provider delegates the exchange to OpenSSL EVP.
-    let use_openssl = groups
-        .iter()
-        .any(|g| matches!(*g, "secp521r1" | "SecP384r1MLKEM1024"));
+    // #132: rustls 0.23.49 + aws-lc-rs provide the P-256/P-384 ML-KEM hybrids.
+    // Only P-521 still needs the upstream rustls-openssl provider.
+    let needs_p521 = groups.contains(&"secp521r1");
     #[cfg(not(feature = "tls-openssl"))]
-    if use_openssl {
+    if needs_p521 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "tls.groups: this build has no OpenSSL-backed TLS provider; secp521r1 and \
-             SecP384r1MLKEM1024 need the tls-openssl feature",
+            "tls.groups: this build has no OpenSSL-backed TLS provider; secp521r1 \
+             needs the tls-openssl feature",
         ));
     }
     #[cfg(feature = "tls-openssl")]
-    let provider = if use_openssl {
+    let provider = if needs_p521 && !hybrid {
         rustls_openssl::default_provider()
     } else if hybrid {
         rustls::crypto::aws_lc_rs::default_provider()
@@ -1071,12 +1196,12 @@ fn crypto_builder(
     } else {
         rustls::crypto::ring::default_provider()
     };
-    let backend = if use_openssl {
-        "rustls 0.23.46 + rustls-openssl/OpenSSL"
+    let backend = if needs_p521 && !hybrid {
+        "rustls 0.23.49 + rustls-openssl/OpenSSL"
     } else if hybrid {
-        "rustls 0.23.46 + aws-lc-rs"
+        "rustls 0.23.49 + aws-lc-rs"
     } else {
-        "rustls 0.23.46 + ring"
+        "rustls 0.23.49 + ring"
     };
     let cipher_suites = if crypto.ciphers.is_empty() {
         provider.cipher_suites.clone()
@@ -1088,7 +1213,7 @@ fn crypto_builder(
             }
         }
         #[cfg(feature = "tls-openssl")]
-        let all = if use_openssl {
+        let all = if needs_p521 && !hybrid {
             rustls_openssl::ALL_CIPHER_SUITES
         } else if hybrid {
             rustls::crypto::aws_lc_rs::ALL_CIPHER_SUITES
@@ -1109,37 +1234,66 @@ fn crypto_builder(
     let kx_groups = if groups.is_empty() {
         provider.kx_groups.clone()
     } else {
-        #[cfg(feature = "tls-openssl")]
-        let all = if use_openssl {
-            rustls_openssl::kx_group::ALL_KX_GROUPS
-        } else if hybrid {
-            rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
-        } else {
-            rustls::crypto::ring::ALL_KX_GROUPS
-        };
-        #[cfg(not(feature = "tls-openssl"))]
-        let all = if hybrid {
-            rustls::crypto::aws_lc_rs::ALL_KX_GROUPS
-        } else {
-            rustls::crypto::ring::ALL_KX_GROUPS
-        };
         let mut resolved = Vec::with_capacity(groups.len());
-        for name in &groups {
-            let wanted = named_group_token(name).ok_or_else(|| invalid(name))?;
-            match all.iter().copied().find(|group| group.name() == wanted) {
-                Some(group) => resolved.push(group),
-                None => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "tls.groups: group {name} is not implemented by the TCP TLS backend \
-                             ({backend}); it is not silently replaced"
-                        ),
-                    ))
+        let mut push = |name: &str,
+                        group: Option<&'static dyn rustls::crypto::SupportedKxGroup>|
+         -> io::Result<()> {
+            match group {
+                Some(group) => {
+                    resolved.push(group);
+                    Ok(())
                 }
+                None => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "tls.groups: group {name} is not implemented by the TCP TLS backend \
+                         ({backend}); it is not silently replaced"
+                    ),
+                )),
+            }
+        };
+        if needs_p521 && !hybrid {
+            #[cfg(feature = "tls-openssl")]
+            for name in &groups {
+                let wanted = named_group_token(name).ok_or_else(|| invalid(name))?;
+                let group = rustls_openssl::kx_group::ALL_KX_GROUPS
+                    .iter()
+                    .copied()
+                    .find(|group| group.name() == wanted);
+                push(name, group)?;
+            }
+        } else if hybrid {
+            for name in &groups {
+                let group = match *name {
+                    "X25519MLKEM768" => Some(rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768),
+                    "SecP256r1MLKEM768" => {
+                        Some(rustls::crypto::aws_lc_rs::kx_group::SECP256R1MLKEM768)
+                    }
+                    "SecP384r1MLKEM1024" => {
+                        Some(rustls::crypto::aws_lc_rs::kx_group::SECP384R1MLKEM1024)
+                    }
+                    "X25519" => Some(rustls::crypto::aws_lc_rs::kx_group::X25519),
+                    "secp256r1" => Some(rustls::crypto::aws_lc_rs::kx_group::SECP256R1),
+                    "secp384r1" => Some(rustls::crypto::aws_lc_rs::kx_group::SECP384R1),
+                    #[cfg(feature = "tls-openssl")]
+                    "secp521r1" => Some(rustls_openssl::kx_group::SECP521R1),
+                    _ => None,
+                };
+                push(name, group)?;
+            }
+        } else {
+            for name in &groups {
+                let wanted = named_group_token(name).ok_or_else(|| invalid(name))?;
+                let group = rustls::crypto::ring::ALL_KX_GROUPS
+                    .iter()
+                    .copied()
+                    .find(|group| group.name() == wanted);
+                push(name, group)?;
             }
         }
-        resolved
+        // rustls 0.23.49 ranks groups by its own table; wrap them so the
+        // resolver's per-handshake selection determines the exchange.
+        resolved.into_iter().map(selection_wrapper).collect()
     };
     let protocols: Vec<&'static rustls::SupportedProtocolVersion> = if crypto.protocols.is_empty() {
         vec![&rustls::version::TLS12, &rustls::version::TLS13]
@@ -1196,7 +1350,7 @@ fn named_group_token(name: &str) -> Option<NamedGroup> {
         "secp256r1" => NamedGroup::secp256r1,
         "secp384r1" => NamedGroup::secp384r1,
         "secp521r1" => NamedGroup::secp521r1,
-        "SecP384r1MLKEM1024" => NamedGroup::Unknown(0x11ed),
+        "SecP384r1MLKEM1024" => NamedGroup::secp384r1MLKEM1024,
         _ => return None,
     })
 }
@@ -1344,6 +1498,7 @@ fn pem_io_error(err: rustls::pki_types::pem::Error) -> io::Error {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // Tests pin the pre-existing process-default ring builders.
 mod tests {
     use super::*;
     use std::process::Command;
@@ -2305,6 +2460,31 @@ mod tests {
         assert_eq!(info.group, "X25519MLKEM768");
         assert_eq!(info.pq, Some(true));
         assert_eq!(info.version, "TLSv1.3");
+    }
+
+    #[test]
+    fn tls132_explicit_groups_keep_client_offer_order() {
+        let crypto = TlsCryptoPolicy {
+            protocols: vec!["TLSv1.3".into()],
+            pqc: "off".into(),
+            groups: vec!["X25519".into(), "secp384r1".into()],
+            ..Default::default()
+        };
+        let (config, _dir) = hybrid_server_config(&crypto);
+
+        let client = hybrid_client(vec![
+            rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+        ]);
+        let info = server_handshake_info(Arc::clone(&config), client, "a.test").expect("handshake");
+        assert_eq!(info.group, "secp384r1");
+
+        let client = hybrid_client(vec![
+            rustls::crypto::aws_lc_rs::kx_group::X25519,
+            rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+        ]);
+        let info = server_handshake_info(Arc::clone(&config), client, "a.test").expect("handshake");
+        assert_eq!(info.group, "X25519");
     }
 
     #[test]

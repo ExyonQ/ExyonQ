@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#![allow(deprecated)] // rustls 0.23.49 deprecates the pre-existing process-default builders.
 //! FIX-10 integration tests: real rustls handshakes over in-memory sockets.
 //!
 //! Certificates are generated at test time with `rcgen`; nothing private is

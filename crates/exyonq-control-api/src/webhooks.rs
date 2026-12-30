@@ -359,6 +359,7 @@ async fn response_result(response: hyper::Response<hyper::body::Incoming>) -> Re
     Err(format!("http status {status}"))
 }
 
+#[allow(deprecated)] // Keep the process-default rustls client builder used before 0.23.49.
 async fn deliver(record: &WebhookRecord, delivery_id: &str, body: &[u8]) -> Result<u16, String> {
     let url = parse_url(&record.url).map_err(|e| e.to_string())?;
     if url.scheme == "http" && !record.allow_http {

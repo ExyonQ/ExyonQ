@@ -8,13 +8,13 @@ This file lists permissive licenses of Rust crates linked into ExyonQ release bi
 
 ## License overview
 
-- **Apache License 2.0** (332 crates)
-- **MIT License** (65 crates)
+- **Apache License 2.0** (318 crates)
+- **MIT License** (62 crates)
 - **Unicode License v3** (19 crates)
-- **BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License** (12 crates)
-- **ISC License** (10 crates)
-- **BSD 2-Clause &quot;Simplified&quot; License** (3 crates)
+- **BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License** (11 crates)
+- **ISC License** (9 crates)
 - **BSD Zero Clause License** (1 crates)
+- **BSD 2-Clause &quot;Simplified&quot; License** (1 crates)
 - **Boost Software License 1.0** (1 crates)
 - **Creative Commons Zero v1.0 Universal** (1 crates)
 - **zlib License** (1 crates)
@@ -682,7 +682,6 @@ Used by:
 
 Used by:
 
-- clang-sys 1.9.1 — https://github.com/KyleMayes/clang-sys
 - cmov 0.5.4 — https://github.com/RustCrypto/utils
 - ctutils 0.4.5 — https://github.com/RustCrypto/utils
 - siphasher 1.0.4 — https://github.com/jedisct1/rust-siphash
@@ -900,20 +899,20 @@ Used by:
 
 Used by:
 
-- cranelift-bforest 0.138.0 — https://github.com/bytecodealliance/wasmtime
-- cranelift-codegen-meta 0.138.0 — https://github.com/bytecodealliance/wasmtime
-- cranelift-codegen-shared 0.138.0 — https://github.com/bytecodealliance/wasmtime
-- cranelift-codegen 0.138.0 — https://github.com/bytecodealliance/wasmtime
-- cranelift-control 0.138.0 — https://github.com/bytecodealliance/wasmtime
-- cranelift-entity 0.138.0 — https://github.com/bytecodealliance/wasmtime
-- cranelift-frontend 0.138.0 — https://github.com/bytecodealliance/wasmtime
-- cranelift-native 0.138.0 — https://github.com/bytecodealliance/wasmtime
+- cranelift-bforest 0.138.2 — https://github.com/bytecodealliance/wasmtime
+- cranelift-codegen-meta 0.138.2 — https://github.com/bytecodealliance/wasmtime
+- cranelift-codegen-shared 0.138.2 — https://github.com/bytecodealliance/wasmtime
+- cranelift-codegen 0.138.2 — https://github.com/bytecodealliance/wasmtime
+- cranelift-control 0.138.2 — https://github.com/bytecodealliance/wasmtime
+- cranelift-entity 0.138.2 — https://github.com/bytecodealliance/wasmtime
+- cranelift-frontend 0.138.2 — https://github.com/bytecodealliance/wasmtime
+- cranelift-native 0.138.2 — https://github.com/bytecodealliance/wasmtime
 - regalloc2 0.15.2 — https://github.com/bytecodealliance/regalloc2
 - target-lexicon 0.13.5 — https://github.com/bytecodealliance/target-lexicon
-- wasmtime-environ 51.0.0 — https://github.com/bytecodealliance/wasmtime
-- wasmtime-internal-cranelift 51.0.0 — https://github.com/bytecodealliance/wasmtime
-- wasmtime-internal-unwinder 51.0.0 — https://github.com/bytecodealliance/wasmtime
-- wasmtime 51.0.0 — https://github.com/bytecodealliance/wasmtime
+- wasmtime-environ 51.0.2 — https://github.com/bytecodealliance/wasmtime
+- wasmtime-internal-cranelift 51.0.2 — https://github.com/bytecodealliance/wasmtime
+- wasmtime-internal-unwinder 51.0.2 — https://github.com/bytecodealliance/wasmtime
+- wasmtime 51.0.2 — https://github.com/bytecodealliance/wasmtime
 
 ```
 
@@ -1144,15 +1143,7 @@ Software.
 Used by:
 
 - windows-link 0.2.1 — https://github.com/microsoft/windows-rs
-- windows-sys 0.48.0 — https://github.com/microsoft/windows-rs
-- windows-sys 0.59.0 — https://github.com/microsoft/windows-rs
 - windows-sys 0.61.2 — https://github.com/microsoft/windows-rs
-- windows-targets 0.48.5 — https://github.com/microsoft/windows-rs
-- windows-targets 0.52.6 — https://github.com/microsoft/windows-rs
-- windows_x86_64_gnu 0.48.5 — https://github.com/microsoft/windows-rs
-- windows_x86_64_gnu 0.52.6 — https://github.com/microsoft/windows-rs
-- windows_x86_64_msvc 0.48.5 — https://github.com/microsoft/windows-rs
-- windows_x86_64_msvc 0.52.6 — https://github.com/microsoft/windows-rs
 
 ```
                                  Apache License
@@ -2222,7 +2213,6 @@ Used by:
 Used by:
 
 - ipnetwork 0.21.1 — https://github.com/achanda/ipnetwork
-- winapi 0.3.9 — https://github.com/retep998/winapi-rs
 
 ```
                                  Apache License
@@ -2441,13 +2431,13 @@ Used by:
 - cobs 0.3.0 — https://github.com/jamesmunns/cobs.rs
 - colorchoice 1.0.5 — https://github.com/rust-cli/anstyle.git
 - crc32fast 1.5.3 — https://github.com/srijs/rust-crc32fast
-- foreign-types-macros 0.2.4 — https://github.com/sfackler/foreign-types
-- foreign-types-shared 0.3.1 — https://github.com/sfackler/foreign-types
-- foreign-types 0.5.0 — https://github.com/sfackler/foreign-types
+- foreign-types-shared 0.1.1 — https://github.com/sfackler/foreign-types
+- foreign-types 0.3.2 — https://github.com/sfackler/foreign-types
 - hex 0.4.3 — https://github.com/KokaKiwi/rust-hex
 - is_terminal_polyfill 1.70.2 — https://github.com/polyfill-rs/is_terminal_polyfill
 - once_cell_polyfill 1.70.2 — https://github.com/polyfill-rs/once_cell_polyfill
 - openssl-macros 0.1.1
+- openssl 0.10.82 — https://github.com/rust-openssl/rust-openssl
 
 ```
                                  Apache License
@@ -4788,7 +4778,6 @@ Used by:
 - bitflags 2.13.2 — https://github.com/bitflags/bitflags
 - bumpalo 3.20.3 — https://github.com/fitzgen/bumpalo
 - cc 1.10.0 — https://github.com/rust-lang/cc-rs
-- cexpr 0.6.0 — https://github.com/jethrogb/rust-cexpr
 - cfg-if 1.0.5 — https://github.com/rust-lang/cfg-if
 - cmake 0.1.58 — https://github.com/rust-lang/cmake-rs
 - core-foundation-sys 0.8.7 — https://github.com/servo/core-foundation-rs
@@ -4806,7 +4795,6 @@ Used by:
 - fnv 1.0.7 — https://github.com/servo/rust-fnv
 - form_urlencoded 1.2.3 — https://github.com/servo/rust-url
 - gimli 0.33.0 — https://github.com/gimli-rs/gimli
-- glob 0.3.4 — https://github.com/rust-lang/glob
 - hashbrown 0.14.5 — https://github.com/rust-lang/hashbrown
 - hashbrown 0.16.1 — https://github.com/rust-lang/hashbrown
 - hashbrown 0.17.1 — https://github.com/rust-lang/hashbrown
@@ -4817,8 +4805,6 @@ Used by:
 - idna_adapter 1.2.2 — https://github.com/hsivonen/idna_adapter
 - indexmap 2.14.2 — https://github.com/indexmap-rs/indexmap
 - intrusive-collections 0.10.3 — https://github.com/Amanieu/intrusive-rs
-- intrusive-collections 0.9.7 — https://github.com/Amanieu/intrusive-rs
-- itertools 0.13.0 — https://github.com/rust-itertools/itertools
 - itertools 0.14.0 — https://github.com/rust-itertools/itertools
 - jobserver 0.1.35 — https://github.com/rust-lang/jobserver-rs
 - lazy_static 1.5.1 — https://github.com/rust-lang-nursery/lazy-static.rs
@@ -4850,7 +4836,7 @@ Used by:
 - rusticata-macros 4.1.0 — https://github.com/rusticata/rusticata-macros.git
 - rustix 1.1.6 — https://github.com/bytecodealliance/rustix
 - rustls-native-certs 0.8.5 — https://github.com/rustls/rustls-native-certs
-- rustls 0.23.46 — https://github.com/rustls/rustls
+- rustls 0.23.49 — https://github.com/rustls/rustls
 - scopeguard 1.2.0 — https://github.com/bluss/scopeguard
 - security-framework-sys 2.17.0 — https://github.com/kornelski/rust-security-framework
 - security-framework 3.7.0 — https://github.com/kornelski/rust-security-framework
@@ -6144,6 +6130,218 @@ limitations under the License.
 
 Used by:
 
+- vcpkg 0.2.15 — https://github.com/mcgoo/vcpkg-rs
+
+```
+                              Apache License
+                        Version 2.0, January 2004
+                     http://www.apache.org/licenses/
+
+TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+1. Definitions.
+
+   &quot;License&quot; shall mean the terms and conditions for use, reproduction,
+   and distribution as defined by Sections 1 through 9 of this document.
+
+   &quot;Licensor&quot; shall mean the copyright owner or entity authorized by
+   the copyright owner that is granting the License.
+
+   &quot;Legal Entity&quot; shall mean the union of the acting entity and all
+   other entities that control, are controlled by, or are under common
+   control with that entity. For the purposes of this definition,
+   &quot;control&quot; means (i) the power, direct or indirect, to cause the
+   direction or management of such entity, whether by contract or
+   otherwise, or (ii) ownership of fifty percent (50%) or more of the
+   outstanding shares, or (iii) beneficial ownership of such entity.
+
+   &quot;You&quot; (or &quot;Your&quot;) shall mean an individual or Legal Entity
+   exercising permissions granted by this License.
+
+   &quot;Source&quot; form shall mean the preferred form for making modifications,
+   including but not limited to software source code, documentation
+   source, and configuration files.
+
+   &quot;Object&quot; form shall mean any form resulting from mechanical
+   transformation or translation of a Source form, including but
+   not limited to compiled object code, generated documentation,
+   and conversions to other media types.
+
+   &quot;Work&quot; shall mean the work of authorship, whether in Source or
+   Object form, made available under the License, as indicated by a
+   copyright notice that is included in or attached to the work
+   (an example is provided in the Appendix below).
+
+   &quot;Derivative Works&quot; shall mean any work, whether in Source or Object
+   form, that is based on (or derived from) the Work and for which the
+   editorial revisions, annotations, elaborations, or other modifications
+   represent, as a whole, an original work of authorship. For the purposes
+   of this License, Derivative Works shall not include works that remain
+   separable from, or merely link (or bind by name) to the interfaces of,
+   the Work and Derivative Works thereof.
+
+   &quot;Contribution&quot; shall mean any work of authorship, including
+   the original version of the Work and any modifications or additions
+   to that Work or Derivative Works thereof, that is intentionally
+   submitted to Licensor for inclusion in the Work by the copyright owner
+   or by an individual or Legal Entity authorized to submit on behalf of
+   the copyright owner. For the purposes of this definition, &quot;submitted&quot;
+   means any form of electronic, verbal, or written communication sent
+   to the Licensor or its representatives, including but not limited to
+   communication on electronic mailing lists, source code control systems,
+   and issue tracking systems that are managed by, or on behalf of, the
+   Licensor for the purpose of discussing and improving the Work, but
+   excluding communication that is conspicuously marked or otherwise
+   designated in writing by the copyright owner as &quot;Not a Contribution.&quot;
+
+   &quot;Contributor&quot; shall mean Licensor and any individual or Legal Entity
+   on behalf of whom a Contribution has been received by Licensor and
+   subsequently incorporated within the Work.
+
+2. Grant of Copyright License. Subject to the terms and conditions of
+   this License, each Contributor hereby grants to You a perpetual,
+   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+   copyright license to reproduce, prepare Derivative Works of,
+   publicly display, publicly perform, sublicense, and distribute the
+   Work and such Derivative Works in Source or Object form.
+
+3. Grant of Patent License. Subject to the terms and conditions of
+   this License, each Contributor hereby grants to You a perpetual,
+   worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+   (except as stated in this section) patent license to make, have made,
+   use, offer to sell, sell, import, and otherwise transfer the Work,
+   where such license applies only to those patent claims licensable
+   by such Contributor that are necessarily infringed by their
+   Contribution(s) alone or by combination of their Contribution(s)
+   with the Work to which such Contribution(s) was submitted. If You
+   institute patent litigation against any entity (including a
+   cross-claim or counterclaim in a lawsuit) alleging that the Work
+   or a Contribution incorporated within the Work constitutes direct
+   or contributory patent infringement, then any patent licenses
+   granted to You under this License for that Work shall terminate
+   as of the date such litigation is filed.
+
+4. Redistribution. You may reproduce and distribute copies of the
+   Work or Derivative Works thereof in any medium, with or without
+   modifications, and in Source or Object form, provided that You
+   meet the following conditions:
+
+   (a) You must give any other recipients of the Work or
+       Derivative Works a copy of this License; and
+
+   (b) You must cause any modified files to carry prominent notices
+       stating that You changed the files; and
+
+   (c) You must retain, in the Source form of any Derivative Works
+       that You distribute, all copyright, patent, trademark, and
+       attribution notices from the Source form of the Work,
+       excluding those notices that do not pertain to any part of
+       the Derivative Works; and
+
+   (d) If the Work includes a &quot;NOTICE&quot; text file as part of its
+       distribution, then any Derivative Works that You distribute must
+       include a readable copy of the attribution notices contained
+       within such NOTICE file, excluding those notices that do not
+       pertain to any part of the Derivative Works, in at least one
+       of the following places: within a NOTICE text file distributed
+       as part of the Derivative Works; within the Source form or
+       documentation, if provided along with the Derivative Works; or,
+       within a display generated by the Derivative Works, if and
+       wherever such third-party notices normally appear. The contents
+       of the NOTICE file are for informational purposes only and
+       do not modify the License. You may add Your own attribution
+       notices within Derivative Works that You distribute, alongside
+       or as an addendum to the NOTICE text from the Work, provided
+       that such additional attribution notices cannot be construed
+       as modifying the License.
+
+   You may add Your own copyright statement to Your modifications and
+   may provide additional or different license terms and conditions
+   for use, reproduction, or distribution of Your modifications, or
+   for any such Derivative Works as a whole, provided Your use,
+   reproduction, and distribution of the Work otherwise complies with
+   the conditions stated in this License.
+
+5. Submission of Contributions. Unless You explicitly state otherwise,
+   any Contribution intentionally submitted for inclusion in the Work
+   by You to the Licensor shall be under the terms and conditions of
+   this License, without any additional terms or conditions.
+   Notwithstanding the above, nothing herein shall supersede or modify
+   the terms of any separate license agreement you may have executed
+   with Licensor regarding such Contributions.
+
+6. Trademarks. This License does not grant permission to use the trade
+   names, trademarks, service marks, or product names of the Licensor,
+   except as required for reasonable and customary use in describing the
+   origin of the Work and reproducing the content of the NOTICE file.
+
+7. Disclaimer of Warranty. Unless required by applicable law or
+   agreed to in writing, Licensor provides the Work (and each
+   Contributor provides its Contributions) on an &quot;AS IS&quot; BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+   implied, including, without limitation, any warranties or conditions
+   of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+   PARTICULAR PURPOSE. You are solely responsible for determining the
+   appropriateness of using or redistributing the Work and assume any
+   risks associated with Your exercise of permissions under this License.
+
+8. Limitation of Liability. In no event and under no legal theory,
+   whether in tort (including negligence), contract, or otherwise,
+   unless required by applicable law (such as deliberate and grossly
+   negligent acts) or agreed to in writing, shall any Contributor be
+   liable to You for damages, including any direct, indirect, special,
+   incidental, or consequential damages of any character arising as a
+   result of this License or out of the use or inability to use the
+   Work (including but not limited to damages for loss of goodwill,
+   work stoppage, computer failure or malfunction, or any and all
+   other commercial damages or losses), even if such Contributor
+   has been advised of the possibility of such damages.
+
+9. Accepting Warranty or Additional Liability. While redistributing
+   the Work or Derivative Works thereof, You may choose to offer,
+   and charge a fee for, acceptance of support, warranty, indemnity,
+   or other liability obligations and/or rights consistent with this
+   License. However, in accepting such obligations, You may act only
+   on Your own behalf and on Your sole responsibility, not on behalf
+   of any other Contributor, and only if You agree to indemnify,
+   defend, and hold each Contributor harmless for any liability
+   incurred by, or claims asserted against, such Contributor by reason
+   of your accepting any such warranty or additional liability.
+
+END OF TERMS AND CONDITIONS
+
+APPENDIX: How to apply the Apache License to your work.
+
+   To apply the Apache License to your work, attach the following
+   boilerplate notice, with the fields enclosed by brackets &quot;[]&quot;
+   replaced with your own identifying information. (Don&#x27;t include
+   the brackets!)  The text should be enclosed in the appropriate
+   comment syntax for the file format. We also recommend that a
+   file or class name and description of purpose be included on the
+   same &quot;printed page&quot; as the copyright notice for easier
+   identification within third-party archives.
+
+Copyright [yyyy] [name of copyright owner]
+
+Licensed under the Apache License, Version 2.0 (the &quot;License&quot;);
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an &quot;AS IS&quot; BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+
+```
+
+### Apache License 2.0
+
+Used by:
+
 - httpdate 1.0.3 — https://github.com/pyfisch/httpdate
 
 ```
@@ -6356,74 +6554,74 @@ limitations under the License.
 Used by:
 
 - exyonq-addon-api 1.0.0
-- exyonq-addon-sdk 0.9.3
-- exyonq 0.9.3
-- exyonq-compat-cli 0.9.3
-- exyonqctl 0.9.3
-- exyonq-compat-apache 0.9.3
-- exyonq-compat-common 0.9.3
-- exyonq-compat-nginx 0.9.3
-- exyonq-compat-openlitespeed 0.9.3
-- exyonq-config-cli 0.9.3
-- exyonq-config-ir 0.9.3
-- exyonq-config-merge 0.9.3
-- exyonq-config-schema 0.9.3
-- exyonq-config-surface 0.9.3
-- exyonq-core 0.9.3
-- exyonq-cache 0.9.3
-- exyonq-cache-redis 0.9.3
-- exyonq-cfd-control 0.9.3
-- exyonq-cfd-dataplane 0.9.3
-- exyonq-cfd-gen 0.9.3
-- exyonq-control-api 0.9.3
-- exyonq-control-api-client 0.9.3
-- exyonq-discovery-runtime 0.9.3
-- exyonq-fastcgi-wire 0.9.3
-- exyonq-geoip 0.9.3 — https://github.com/ExyonQ/ExyonQ
-- exyonq-http3-provider-api 0.9.3
-- exyonq-http3-provider-quiche 0.9.3
-- exyonq-http3-provider-s2n 0.9.3
+- exyonq-addon-sdk 0.9.4
+- eq-agent 0.9.4
+- eq-agent-ca 0.9.4
+- exyonq 0.9.4
+- exyonq-compat-cli 0.9.4
+- exyonqctl 0.9.4
+- exyonq-compat-apache 0.9.4
+- exyonq-compat-common 0.9.4
+- exyonq-compat-nginx 0.9.4
+- exyonq-compat-openlitespeed 0.9.4
+- exyonq-config-cli 0.9.4
+- exyonq-config-ir 0.9.4
+- exyonq-config-merge 0.9.4
+- exyonq-config-schema 0.9.4
+- exyonq-config-surface 0.9.4
+- exyonq-core 0.9.4
+- exyonq-cache 0.9.4
+- exyonq-cache-redis 0.9.4
+- exyonq-cfd-control 0.9.4
+- exyonq-cfd-dataplane 0.9.4
+- exyonq-cfd-gen 0.9.4
+- exyonq-control-api 0.9.4
+- exyonq-control-api-client 0.9.4
+- exyonq-discovery-runtime 0.9.4
+- exyonq-fastcgi-wire 0.9.4
+- exyonq-geoip 0.9.4 — https://github.com/ExyonQ/ExyonQ
+- exyonq-http3-provider-api 0.9.4
+- exyonq-http3-provider-s2n 0.9.4
 - exyonq-kernel-contract-consumer 0.0.0
-- exyonq-linux-ffi 0.9.3
-- exyonq-mime 0.9.3
-- exyonq-mod-fastcgi 0.9.3
-- exyonq-mod-htaccess 0.9.3
-- exyonq-mod-http3 0.9.3
-- exyonq-mod-proxy 0.9.3
-- exyonq-mod-static 0.9.3
-- exyonq-mod-tls 0.9.3
-- exyonq-module-pipeline 0.9.3
-- exyonq-observability 0.9.3
-- exyonq-ops-runtime 0.9.3
+- exyonq-linux-ffi 0.9.4
+- exyonq-mime 0.9.4
+- exyonq-mod-fastcgi 0.9.4
+- exyonq-mod-htaccess 0.9.4
+- exyonq-mod-http3 0.9.4
+- exyonq-mod-proxy 0.9.4
+- exyonq-mod-static 0.9.4
+- exyonq-mod-tls 0.9.4
+- exyonq-module-pipeline 0.9.4
+- exyonq-observability 0.9.4
+- exyonq-ops-runtime 0.9.4
 - exyonq-platform-boundary-spike-harness 0.0.0
 - exyonq-platform-boundary-spike-kernel 0.0.0
 - exyonq-platform-linux 0.0.0
-- exyonq-proxy-sdp 0.9.3
-- exyonq-reload-runtime 0.9.3
-- exyonq-runtime-plan 0.9.3
-- exyonq-waf 0.9.3
-- exyonq-waf-api 0.9.3
-- exyonq-module-api 0.9.3
-- exyonq-acme 0.9.3
-- exyonq-compression 0.9.3
-- exyonq-metrics 0.9.3
-- exyonq-ratelimit 0.9.3
+- exyonq-proxy-sdp 0.9.4
+- exyonq-reload-runtime 0.9.4
+- exyonq-runtime-plan 0.9.4
+- exyonq-waf 0.9.4
+- exyonq-waf-api 0.9.4
+- exyonq-module-api 0.9.4
+- exyonq-acme 0.9.4
+- exyonq-compression 0.9.4
+- exyonq-metrics 0.9.4
+- exyonq-ratelimit 0.9.4
 - exyonq-integration-tests 0.0.0
-- exyonq-wasm-host 0.9.3
-- xtask 0.9.3
+- s2n-quic-rustls 0.93.0 — https://github.com/aws/s2n-quic
+- exyonq-wasm-host 0.9.4
+- xtask 0.9.4
 - allocator-api2 0.2.21 — https://github.com/zakarumych/allocator-api2
 - anyhow 1.0.104 — https://github.com/dtolnay/anyhow
 - asn1-rs-impl 0.2.0 — https://github.com/rusticata/asn1-rs.git
 - async-trait 0.1.92 — https://github.com/dtolnay/async-trait
 - aws-lc-sys 0.46.0 — https://github.com/aws/aws-lc-rs
-- boring 4.22.0 — https://github.com/cloudflare/boring
-- cranelift-assembler-x64-meta 0.138.0
-- cranelift-assembler-x64 0.138.0
-- cranelift-bitset 0.138.0 — https://github.com/bytecodealliance/wasmtime
-- cranelift-isle 0.138.0 — https://github.com/bytecodealliance/wasmtime/tree/main/cranelift/isle
-- cranelift-srcgen 0.138.0 — https://github.com/bytecodealliance/wasmtime
+- cranelift-assembler-x64-meta 0.138.2
+- cranelift-assembler-x64 0.138.2
+- cranelift-bitset 0.138.2 — https://github.com/bytecodealliance/wasmtime
+- cranelift-isle 0.138.2 — https://github.com/bytecodealliance/wasmtime/tree/main/cranelift/isle
+- cranelift-srcgen 0.138.2 — https://github.com/bytecodealliance/wasmtime
 - dunce 1.0.5 — https://gitlab.com/kornelski/dunce
-- enum_dispatch 0.3.13 — https://gitlab.com/antonok/enum_dispatch
 - itoa 1.0.18 — https://github.com/dtolnay/itoa
 - libc 0.2.191 — https://github.com/rust-lang/libc
 - mach2 0.6.0 — https://github.com/JohnTitor/mach2
@@ -6437,8 +6635,8 @@ Used by:
 - opentelemetry_sdk 0.33.1 — https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-sdk
 - pin-project-lite 0.2.17 — https://github.com/taiki-e/pin-project-lite
 - proc-macro2 1.0.107 — https://github.com/dtolnay/proc-macro2
-- pulley-interpreter 51.0.0 — https://github.com/bytecodealliance/wasmtime/tree/main/pulley
-- pulley-macros 51.0.0 — https://github.com/bytecodealliance/wasmtime/tree/main/pulley/macros
+- pulley-interpreter 51.0.2 — https://github.com/bytecodealliance/wasmtime/tree/main/pulley
+- pulley-macros 51.0.2 — https://github.com/bytecodealliance/wasmtime/tree/main/pulley/macros
 - quote 1.0.47 — https://github.com/dtolnay/quote
 - rand 0.10.3 — https://github.com/rust-random/rand
 - rand 0.9.5 — https://github.com/rust-random/rand
@@ -6448,23 +6646,22 @@ Used by:
 - rustc-hash 2.1.3 — https://github.com/rust-lang/rustc-hash
 - rustversion 1.0.23 — https://github.com/dtolnay/rustversion
 - ryu 1.0.23 — https://github.com/dtolnay/ryu
-- s2n-codec 0.92.0 — https://github.com/aws/s2n-quic
-- s2n-quic-core 0.92.0 — https://github.com/aws/s2n-quic
-- s2n-quic-crypto 0.92.0 — https://github.com/aws/s2n-quic
-- s2n-quic-platform 0.92.0 — https://github.com/aws/s2n-quic
-- s2n-quic-rustls 0.92.0 — https://github.com/aws/s2n-quic
-- s2n-quic-tls-default 0.92.0 — https://github.com/aws/s2n-quic
-- s2n-quic-tls 0.92.0 — https://github.com/aws/s2n-quic
-- s2n-quic-transport 0.92.0 — https://github.com/aws/s2n-quic
-- s2n-quic 1.92.0 — https://github.com/aws/s2n-quic
+- s2n-codec 0.93.0 — https://github.com/aws/s2n-quic
+- s2n-quic-core 0.93.0 — https://github.com/aws/s2n-quic
+- s2n-quic-crypto 0.93.0 — https://github.com/aws/s2n-quic
+- s2n-quic-platform 0.93.0 — https://github.com/aws/s2n-quic
+- s2n-quic-tls-default 0.93.0 — https://github.com/aws/s2n-quic
+- s2n-quic-tls 0.93.0 — https://github.com/aws/s2n-quic
+- s2n-quic-transport 0.93.0 — https://github.com/aws/s2n-quic
+- s2n-quic 1.93.0 — https://github.com/aws/s2n-quic
 - s2n-tls-sys 0.3.45 — https://github.com/aws/s2n-tls
 - s2n-tls 0.3.45 — https://github.com/aws/s2n-tls
 - semver 1.0.28 — https://github.com/dtolnay/semver
 - serde 1.0.229 — https://github.com/serde-rs/serde
 - serde_core 1.0.229 — https://github.com/serde-rs/serde
 - serde_derive 1.0.229 — https://github.com/serde-rs/serde
-- serde_json 1.0.154 — https://github.com/serde-rs/json
-- shlex 1.3.0 — https://github.com/comex/rust-shlex
+- serde_json 1.0.157 — https://github.com/serde-rs/json
+- serde_urlencoded 0.7.1 — https://github.com/nox/serde_urlencoded
 - shlex 2.0.1 — https://github.com/comex/rust-shlex
 - syn 2.0.119 — https://github.com/dtolnay/syn
 - syn 3.0.10 — https://github.com/dtolnay/syn
@@ -6476,10 +6673,10 @@ Used by:
 - time 0.3.55 — https://github.com/time-rs/time
 - unicode-ident 1.0.27 — https://github.com/dtolnay/unicode-ident
 - utf8parse 0.2.2 — https://github.com/alacritty/vte
-- wasmtime-internal-component-util 51.0.0 — https://github.com/bytecodealliance/wasmtime
-- wasmtime-internal-core 51.0.0
-- wasmtime-internal-jit-icache-coherence 51.0.0 — https://github.com/bytecodealliance/wasmtime
-- wasmtime-internal-versioned-export-macros 51.0.0 — https://github.com/bytecodealliance/wasmtime
+- wasmtime-internal-component-util 51.0.2 — https://github.com/bytecodealliance/wasmtime
+- wasmtime-internal-core 51.0.2
+- wasmtime-internal-jit-icache-coherence 51.0.2 — https://github.com/bytecodealliance/wasmtime
+- wasmtime-internal-versioned-export-macros 51.0.2 — https://github.com/bytecodealliance/wasmtime
 
 ```
 Apache License
@@ -6562,40 +6759,6 @@ limitations under the License.
 
 Used by:
 
-- octets 0.3.7 — https://github.com/cloudflare/quiche
-- quiche 0.29.3 — https://github.com/cloudflare/quiche
-
-```
-Copyright (C) 2018-2019, Cloudflare, Inc.
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-    * Redistributions of source code must retain the above copyright
-      notice, this list of conditions and the following disclaimer.
-
-    * Redistributions in binary form must reproduce the above copyright
-      notice, this list of conditions and the following disclaimer in the
-      documentation and/or other materials provided with the distribution.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS &quot;AS IS&quot; AND
-ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
-WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL &lt;COPYRIGHT HOLDER&gt; BE LIABLE FOR ANY
-DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
-(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
-LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
-ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
-SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-```
-
-### BSD 2-Clause &quot;Simplified&quot; License
-
-Used by:
-
 - zstd-sys 2.2.0+zstd.1.6.0 — https://github.com/gyscos/zstd-rs
 
 ```
@@ -6656,45 +6819,6 @@ modification, are permitted provided that the following conditions are met:
 3. Neither the name of the copyright holder nor the names of its
    contributors may be used to endorse or promote products derived from
    this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS &quot;AS IS&quot;
-AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
-IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-```
-
-### BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License
-
-Used by:
-
-- bindgen 0.72.1 — https://github.com/rust-lang/rust-bindgen
-
-```
-BSD 3-Clause License
-
-Copyright (c) 2013, Jyun-Yan You
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-* Redistributions of source code must retain the above copyright notice, this
-  list of conditions and the following disclaimer.
-
-* Redistributions in binary form must reproduce the above copyright notice,
-  this list of conditions and the following disclaimer in the documentation
-  and/or other materials provided with the distribution.
-
-* Neither the name of the copyright holder nor the names of its
-  contributors may be used to endorse or promote products derived from
-  this software without specific prior written permission.
 
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS &quot;AS IS&quot;
 AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
@@ -7056,28 +7180,6 @@ CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
 Used by:
 
-- libloading 0.8.9 — https://github.com/nagisa/rust_libloading/
-
-```
-Copyright © 2015, Simonas Kazlauskas
-
-Permission to use, copy, modify, and/or distribute this software for any purpose with or without
-fee is hereby granted, provided that the above copyright notice and this permission notice appear
-in all copies.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot; AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
-SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
-AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT,
-NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
-THIS SOFTWARE.
-
-```
-
-### ISC License
-
-Used by:
-
 - rustls-webpki 0.103.16 — https://github.com/rustls/webpki
 
 ```
@@ -7180,11 +7282,10 @@ THE SOFTWARE.
 
 Used by:
 
-- boring-sys 4.22.0 — https://github.com/cloudflare/boring
+- openssl-sys 0.9.118 — https://github.com/rust-openssl/rust-openssl
 
 ```
 Copyright (c) 2014 Alex Crichton
-Copyright (c) 2020 Ivan Nikulin &lt;ifaaan@gmail.com&gt;
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -7216,7 +7317,6 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 
-- mio 0.8.11 — https://github.com/tokio-rs/mio
 - mio 1.2.4 — https://github.com/tokio-rs/mio
 
 ```
@@ -7346,34 +7446,6 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-```
-
-### MIT License
-
-Used by:
-
-- memoffset 0.9.1 — https://github.com/Gilnaa/memoffset
-
-```
-Copyright (c) 2017 Gilad Naaman
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 ```
 
 ### MIT License
@@ -7818,6 +7890,41 @@ THE SOFTWARE.
 
 Used by:
 
+- rustls-openssl 0.4.2 — https://github.com/tofay/rustls-openssl
+
+```
+Copyright (c) 2024 Tom Fay &lt;tom@teamfay.co.uk&gt;
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the &quot;Software&quot;), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+```
+
+### MIT License
+
+Used by:
+
 - synstructure 0.13.2 — https://github.com/mystor/synstructure
 - synstructure 0.14.0 — https://github.com/mystor/synstructure
 
@@ -7937,68 +8044,6 @@ MIT License
 
 Copyright (c) 2019 Yoshua Wuyts
 Copyright (c) Tokio Contributors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-```
-
-### MIT License
-
-Used by:
-
-- fslock 0.2.1 — https://github.com/brunoczim/fslock
-
-```
-MIT License
-
-Copyright (c) 2019 brunoczim
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the &quot;Software&quot;), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED &quot;AS IS&quot;, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-```
-
-### MIT License
-
-Used by:
-
-- debug_panic 0.2.1 — https://github.com/kellytk/debug_panic
-
-```
-MIT License
-
-Copyright (c) 2020 Kelly Thomas Kline &amp; Contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the &quot;Software&quot;), to deal

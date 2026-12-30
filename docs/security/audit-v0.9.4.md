@@ -21,12 +21,25 @@ RELEASE_SEAL = NOT_SEALED
 - Distribution variant **s2n-only**: optional quiche provider and its
   worktree-local vendor are outside the 0.9.4 workspace, Cargo.lock, Docker
   context and shipped artifacts; the static vendor patch set is limited to
-  `rustls-openssl 0.4.2` and `s2n-quic-rustls 0.93.0` (hash-pinned crates.io
-  sources plus reviewed patches). `third_party/quiche` and the provider source
-  remain untouched in the original dirty worktree for owner review.
+  `s2n-quic-rustls 0.93.0` (hash-pinned crates.io source plus reviewed patch).
+  `rustls-openssl 0.4.2` is an unmodified crates.io dependency for `secp521r1`;
+  the P-384 hybrid comes from rustls 0.23.49 + aws-lc-rs. `third_party/quiche`
+  and the provider source remain untouched in the original dirty worktree for
+  owner review.
+- **Prototype caveat:** this dependency change was validated in an isolated
+  worktree; ADR-045 and the vendor-unsafe policy proposal were not applied.
+  `THIRD_PARTY_NOTICES.md` and `sbom.cdx.json` were regenerated from the final
+  lockfile (rustls 0.23.49, rustls-openssl 0.4.2, s2n-quic 1.93.0; no
+  quiche/boring), and the Docker context now copies only the s2n vendor and
+  supplies OpenSSL 4 headers/runtime libraries. Local release binaries and
+  local `0.9.4-option-c` server/WordPress images were validated on native Linux
+  amd64/arm64 (TLS/HTTP3, regressions, P-521 handshake; not published). The
+  Veyra/snapshot and release-identity paragraphs below describe the earlier
+  candidate, not this prototype; this draft remains unsealed and is not a
+  release approval.
 - Dependency remediation already validated on the candidate tree:
   `s2n-quic 1.93.0` (family 0.93.0), `serde_json 1.0.157`,
-  `wasmtime 51.0.2` (cranelift 0.138.2), `rustls 0.23.47`.
+  `wasmtime 51.0.2` (cranelift 0.138.2), `rustls 0.23.49`.
 - Release identity, legal notices, SBOM, packaging and image artifacts aligned
   to `0.9.4` pre-release (`NOT_PUBLISHED`).
 - Veyra-tested source snapshot `83e983c50d6885145011782599d5da00465f70a4bb3417179a605e6ae32383e9`

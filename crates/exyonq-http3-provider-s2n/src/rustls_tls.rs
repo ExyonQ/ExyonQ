@@ -29,14 +29,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
 thread_local! {
-    /// Set by the certificate resolver (which runs before key-exchange
-    /// selection) when a `prefer` client offered a hybrid group.
-    static PREFER_HYBRID: Cell<bool> = const { Cell::new(false) };
+    /// Group selected for the TLS 1.3 handshake currently being processed.
+    /// Set by the certificate resolver immediately before key-exchange
+    /// selection in the same synchronous rustls call.
+    static SELECTED_GROUP: Cell<Option<NamedGroup>> = const { Cell::new(None) };
 }
 
-/// Wrapper that hides classic groups from server selection while a `prefer`
-/// client has offered a hybrid group, giving the server a hybrid preference
-/// that rustls 0.23 cannot express through its client-order selection.
+/// Wrapper that makes rustls 0.23.49 select the group chosen by our resolver.
+/// Since 0.23.49 rustls ranks groups independently of the client's offer order
+/// and of the configured list; this restores the previous selection semantics
+/// (first client-offered allowed group, with hybrid priority under `prefer`).
 struct PreferAware {
     base: &'static dyn SupportedKxGroup,
     hybrid: bool,
@@ -74,11 +76,8 @@ impl SupportedKxGroup for PreferAware {
         if self.hybrid && version != ProtocolVersion::TLSv1_3 {
             return false;
         }
-        // Classic groups stay selectable for TLS 1.2 and for classic-only
-        // clients; they are hidden only from a TLS 1.3 client that offered a
-        // hybrid group under `prefer`.
-        if !self.hybrid && version == ProtocolVersion::TLSv1_3 && PREFER_HYBRID.with(Cell::get) {
-            return false;
+        if version == ProtocolVersion::TLSv1_3 {
+            return SELECTED_GROUP.with(Cell::get) == Some(self.base.name());
         }
         true
     }
@@ -107,30 +106,40 @@ fn wrapper(base: &'static dyn SupportedKxGroup, hybrid: bool) -> &'static dyn Su
 
 /// Canonical group name → rustls group (aws-lc-rs provider).
 #[cfg(feature = "tls-openssl")]
-fn base_group(name: &str, use_openssl: bool) -> Option<(&'static dyn SupportedKxGroup, bool)> {
+fn base_group(name: &str, openssl_provider: bool) -> Option<(&'static dyn SupportedKxGroup, bool)> {
     use rustls_openssl::kx_group as ossl;
-    Some(match (name, use_openssl) {
-        ("X25519MLKEM768", true) => (ossl::X25519MLKEM768, true),
-        ("X25519MLKEM768", false) => (aws_lc_rs::kx_group::X25519MLKEM768, true),
-        ("SecP256r1MLKEM768", true) => (ossl::SECP256R1MLKEM768, true),
-        ("SecP256r1MLKEM768", false) => (aws_lc_rs::kx_group::SECP256R1MLKEM768, true),
-        ("SecP384r1MLKEM1024", _) => (ossl::SECP384R1MLKEM1024, true),
-        ("X25519", true) => (ossl::X25519, false),
-        ("X25519", false) => (aws_lc_rs::kx_group::X25519, false),
-        ("secp256r1", true) => (ossl::SECP256R1, false),
-        ("secp256r1", false) => (aws_lc_rs::kx_group::SECP256R1, false),
-        ("secp384r1", true) => (ossl::SECP384R1, false),
-        ("secp384r1", false) => (aws_lc_rs::kx_group::SECP384R1, false),
-        ("secp521r1", _) => (ossl::SECP521R1, false),
-        _ => return None,
-    })
+    if openssl_provider {
+        Some(match name {
+            "X25519MLKEM768" => (ossl::X25519MLKEM768, true),
+            "X25519" => (ossl::X25519, false),
+            "secp256r1" => (ossl::SECP256R1, false),
+            "secp384r1" => (ossl::SECP384R1, false),
+            "secp521r1" => (ossl::SECP521R1, false),
+            _ => return None,
+        })
+    } else {
+        Some(match name {
+            "X25519MLKEM768" => (aws_lc_rs::kx_group::X25519MLKEM768, true),
+            "SecP256r1MLKEM768" => (aws_lc_rs::kx_group::SECP256R1MLKEM768, true),
+            "SecP384r1MLKEM1024" => (aws_lc_rs::kx_group::SECP384R1MLKEM1024, true),
+            "secp521r1" => (ossl::SECP521R1, false),
+            "X25519" => (aws_lc_rs::kx_group::X25519, false),
+            "secp256r1" => (aws_lc_rs::kx_group::SECP256R1, false),
+            "secp384r1" => (aws_lc_rs::kx_group::SECP384R1, false),
+            _ => return None,
+        })
+    }
 }
 
 #[cfg(not(feature = "tls-openssl"))]
-fn base_group(name: &str, _use_openssl: bool) -> Option<(&'static dyn SupportedKxGroup, bool)> {
+fn base_group(
+    name: &str,
+    _openssl_provider: bool,
+) -> Option<(&'static dyn SupportedKxGroup, bool)> {
     Some(match name {
         "X25519MLKEM768" => (aws_lc_rs::kx_group::X25519MLKEM768, true),
         "SecP256r1MLKEM768" => (aws_lc_rs::kx_group::SECP256R1MLKEM768, true),
+        "SecP384r1MLKEM1024" => (aws_lc_rs::kx_group::SECP384R1MLKEM1024, true),
         "X25519" => (aws_lc_rs::kx_group::X25519, false),
         "secp256r1" => (aws_lc_rs::kx_group::SECP256R1, false),
         "secp384r1" => (aws_lc_rs::kx_group::SECP384R1, false),
@@ -204,6 +213,8 @@ struct SniResolver {
     default: Arc<CertifiedKey>,
     by_name: HashMap<String, Arc<CertifiedKey>>,
     prefer_policy: bool,
+    /// Configured groups in policy order.
+    allowed_groups: Vec<NamedGroup>,
 }
 
 impl std::fmt::Debug for SniResolver {
@@ -216,13 +227,22 @@ impl std::fmt::Debug for SniResolver {
 
 impl ResolvesServerCert for SniResolver {
     fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        // #132: remember whether this `prefer` client offered a hybrid group.
-        // The setting is consumed synchronously by key-exchange selection in
-        // the same handshake (no await between resolver and selection).
-        let offered_hybrid = client_hello
-            .named_groups()
-            .is_some_and(|groups| groups.iter().any(|g| is_hybrid_name(*g)));
-        PREFER_HYBRID.with(|flag| flag.set(self.prefer_policy && offered_hybrid));
+        // #132: preserve the pre-0.23.49 rustls selection order. Under
+        // `prefer`, any offered hybrid still wins over classics; otherwise the
+        // first client-offered configured group is selected.
+        let offered = client_hello.named_groups().unwrap_or(&[]);
+        let selected = if self.prefer_policy && offered.iter().any(|g| is_hybrid_name(*g)) {
+            offered
+                .iter()
+                .copied()
+                .find(|g| is_hybrid_name(*g) && self.allowed_groups.contains(g))
+        } else {
+            offered
+                .iter()
+                .copied()
+                .find(|g| self.allowed_groups.contains(g))
+        };
+        SELECTED_GROUP.with(|cell| cell.set(selected));
         client_hello
             .server_name()
             .and_then(|name| self.by_name.get(name).cloned())
@@ -232,9 +252,10 @@ impl ResolvesServerCert for SniResolver {
 
 fn is_hybrid_name(group: NamedGroup) -> bool {
     match group {
-        NamedGroup::X25519MLKEM768 => true,
-        // rustls 0.23 does not name every standardized hybrid codepoint; the
-        // wire value is still available through `Unknown`.
+        NamedGroup::X25519MLKEM768
+        | NamedGroup::secp256r1MLKEM768
+        | NamedGroup::secp384r1MLKEM1024 => true,
+        // Keep recognizing wire values if a future provider reports Unknown.
         NamedGroup::Unknown(0x11eb | 0x11ed) => true,
         _ => false,
     }
@@ -245,19 +266,23 @@ fn build_config(config: &Http3ProviderConfig) -> Result<Arc<ServerConfig>, Strin
     if names.is_empty() {
         return Err("http3 rustls: empty group list".into());
     }
-    let use_openssl = names
-        .iter()
-        .any(|name| matches!(name.as_str(), "secp521r1" | "SecP384r1MLKEM1024"));
+    let hybrid = names.iter().any(|name| {
+        matches!(
+            name.as_str(),
+            "X25519MLKEM768" | "SecP256r1MLKEM768" | "SecP384r1MLKEM1024"
+        )
+    });
+    let needs_p521 = names.iter().any(|name| name == "secp521r1");
+    let openssl_provider = needs_p521 && !hybrid;
     #[cfg(not(feature = "tls-openssl"))]
-    if use_openssl {
+    if needs_p521 {
         return Err(
-            "this build has no OpenSSL-backed TLS provider; secp521r1 and \
-                    SecP384r1MLKEM1024 need the tls-openssl feature"
+            "this build has no OpenSSL-backed TLS provider; secp521r1 needs the tls-openssl feature"
                 .to_string(),
         );
     }
     #[cfg(feature = "tls-openssl")]
-    let mut provider = if use_openssl {
+    let mut provider = if openssl_provider {
         rustls_openssl::default_provider()
     } else {
         aws_lc_rs::default_provider()
@@ -266,16 +291,18 @@ fn build_config(config: &Http3ProviderConfig) -> Result<Arc<ServerConfig>, Strin
     let mut provider = aws_lc_rs::default_provider();
     let mut kx = Vec::with_capacity(names.len());
     for name in &names {
-        let (base, hybrid) = base_group(name, use_openssl).ok_or_else(|| {
+        let (base, hybrid_group) = base_group(name, openssl_provider).ok_or_else(|| {
             format!("http3 rustls: group {name} is not implemented by the rustls/aws-lc-rs backend")
         })?;
-        kx.push(wrapper(base, hybrid));
+        kx.push(wrapper(base, hybrid_group));
     }
+    let allowed_groups: Vec<NamedGroup> = kx.iter().map(|group| group.name()).collect();
     provider.kx_groups = kx;
     let builder = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|err| format!("http3 rustls protocols: {err}"))?
         .with_no_client_auth();
+    let _ = openssl_provider;
 
     let mut default = None;
     let mut by_name = HashMap::new();
@@ -295,6 +322,7 @@ fn build_config(config: &Http3ProviderConfig) -> Result<Arc<ServerConfig>, Strin
         default,
         by_name,
         prefer_policy: config.tls_policy == Http3TlsPolicy::Prefer,
+        allowed_groups,
     });
     let mut config = builder.with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"h3".to_vec()];

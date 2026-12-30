@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Materialize the two patched crates required by the 0.9.4 s2n-only build from
-# their pinned crates.io distributions plus auditable local patches.
+# Materialize the patched crate required by the 0.9.4 s2n-only build from its
+# pinned crates.io distribution plus an auditable local patch.
 # No untracked vendor directory from a developer station is required.
 # Usage: vendor-third-party.sh [output-dir]   (default: <repo>/third_party)
 set -euo pipefail
@@ -43,7 +43,6 @@ materialize() {
 }
 
 mkdir -p "$OUT"
-materialize rustls-openssl 0.4.2 ddabe409dbf2e374bae07c4b8cc90dbb890de5a47890312c46951661eb78760c
 materialize s2n-quic-rustls 0.93.0 a158c4876e8c9501a5b184fe9c3f9da443c8e1656395f6835161f5d1ef0eb950
 
 # The result must be byte-identical to the reviewed vendor manifest.

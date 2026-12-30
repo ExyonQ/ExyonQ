@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#![allow(deprecated)] // rustls 0.23.49 deprecates the pre-existing process-default builders.
 //! NG-21 — HTTP/3 applies the same `[tuning]` header budget and header
 //! deadline as HTTP/1.1 and HTTP/2.
 //!

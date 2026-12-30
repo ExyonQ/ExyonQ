@@ -79,11 +79,12 @@ spelling):
 different, older draft codepoint. The diagnostic says so explicitly.
 
 Backend capability is part of validation. The TCP backend accepts all seven
-groups: `secp521r1` and `SecP384r1MLKEM1024` use the **rustls-openssl** provider
-(OpenSSL >= 4.0 EVP), the rest use ring/aws-lc-rs. The OpenSSL provider is
-behind the `tls-openssl` feature (enabled by the product default; a
-`--no-default-features` build rejects those two groups with backend/reason,
-never silently replacing them).
+groups: `X25519MLKEM768`, `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` use
+**rustls 0.23.49 + aws-lc-rs**; `secp521r1` uses **upstream rustls-openssl
+0.4.2** (OpenSSL >= 4.0 EVP); classic-only policies keep ring. The OpenSSL
+provider is behind the `tls-openssl` feature (enabled by the product default;
+a `--no-default-features` build rejects only `secp521r1` with backend/reason,
+never silently replacing it).
 
 ## 3. Effective lists per backend
 
@@ -97,17 +98,28 @@ never silently replacing them).
 | `require` | `X25519MLKEM768` | TLS 1.3 only |
 | custom hybrid-only | exactly the list | TLS 1.3 only |
 
-`X25519MLKEM768` and `SecP256r1MLKEM768` come from **aws-lc-rs**;
-`secp521r1` and `SecP384r1MLKEM1024` come from **rustls-openssl/OpenSSL**;
-classic-only policies without those two groups keep `ring`. The providers are
-compiled together and the
-process default remains `ring` for every unchanged code path.
+`X25519MLKEM768`, `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` come from
+**aws-lc-rs via rustls 0.23.49**; `secp521r1` comes from the unmodified
+crates.io **rustls-openssl 0.4.2 / OpenSSL** dependency. Classic-only policies
+keep `ring`. The providers are compiled together and the process default remains
+`ring` for every unchanged code path.
 
-rustls 0.23 selects the key-exchange group following the **client's** offer
-order among the server's allowed groups, and it has no server-preference API
-(`KxSelector` only exists in the 0.24 development line). Setting the list alone
-therefore cannot make `prefer` choose the hybrid group when a client lists a
-classic group first, even though it also offers the hybrid one.
+Before 0.23.49, rustls selected the key-exchange group following the
+**client's** offer order among the server's allowed groups. Rustls 0.23.49
+introduces an internal group ranking (`secp384r1` and `secp521r1` rank above
+`X25519`, hybrids rank first) that ignores both the configured list order and
+the client's offer order; it still has no server-preference API (`KxSelector`
+only exists in the 0.24 development line). To keep the 0.9.4 observable
+behaviour without forking rustls, the listener's certificate resolver records
+the first client-offered configured group for TLS 1.3 (and the first classic
+one for TLS 1.2), and small `SupportedKxGroup` wrappers make only that group
+usable for the handshake. Legacy mode with no `tls.pqc`, `tls.groups` or
+`tls.curves` uses the stock rustls provider and therefore its rank-aware
+selection.
+
+The list alone still cannot make `prefer` choose the hybrid group when a
+client lists a classic group first, even though it also offers the hybrid one;
+the split acceptors below preserve that server-side hybrid preference.
 
 To implement the contract without forking the TLS library, the listener
 prepares **two acceptors** for `prefer`:
@@ -148,12 +160,13 @@ configuration:
 | --- | --- | --- |
 | no `tls.pqc`/`tls.groups` (legacy) | s2n-tls | previous `default_tls13` behaviour, unchanged |
 | `tls.pqc` without `tls.groups` | s2n-tls | named policies `20240503` (`off`) / `20250721` (`prefer`, `require`); `require` also verifies the negotiated `KeyExchangeGroup` before dispatch |
-| `tls.groups` set | **s2n-quic + rustls** | the exact ordered list is imposed as rustls `kx_groups`; server preference is implemented by hiding classic groups from selection when the client offered a hybrid group under `prefer` (the resolver runs before key exchange and the decision is consumed synchronously) |
+| `tls.groups` set | **s2n-quic + rustls** | the exact ordered list is imposed as rustls `kx_groups`; the resolver selects the first client-offered configured group and wrappers restrict rustls 0.23.49's rank-based choice to it. Under `prefer`, an offered configured hybrid still wins over classics (the resolver runs before key exchange and the decision is consumed synchronously) |
 
 The rustls path reports `tls_provider="rustls"` in the startup log; the QUIC
 transport remains s2n-quic. `X25519MLKEM768`, `SecP256r1MLKEM768`, `X25519`,
-`secp384r1`, `secp521r1` and `SecP384r1MLKEM1024` are supported there (the
-latter two through rustls-openssl). `require` on this path is
+`secp384r1`, `secp521r1` and `SecP384r1MLKEM1024` are supported there
+(`secp521r1` through upstream rustls-openssl; the hybrids through aws-lc-rs).
+`require` on this path is
 hybrid-only, and a classic-only client fails the handshake. Tickets are
 disabled on the rustls path (`send_tls13_tickets = 0`), so every handshake is a
 full key exchange under the current policy and no ticket can cross a reload.
@@ -317,10 +330,11 @@ exyonq_tls_handshake_failures_total{transport="tcp"} N
 
 ## 8. Compatibility notes and limitations
 
-- **TCP**: all seven groups negotiate, including `secp521r1`,
-  `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`, through the default
-  `tls-openssl` provider. A build with `--no-default-features` rejects the two
-  OpenSSL-backed groups with backend/reason.
+- **TCP**: all seven groups negotiate; `X25519MLKEM768`, `SecP256r1MLKEM768` and
+  `SecP384r1MLKEM1024` use rustls 0.23.49 + aws-lc-rs, while `secp521r1` uses
+  the unmodified crates.io `rustls-openssl 0.4.2` dependency behind
+  `tls-openssl`. A build with `--no-default-features` rejects only
+  `secp521r1` with backend/reason.
 - **QUIC/s2n with an explicit list** switches from s2n-tls to the s2n-quic
   rustls provider and supports all seven groups; it is no longer rejected.
 - **QUIC/quiche**: BoringSSL 5.6.1 does not implement `SecP256r1MLKEM768` or
@@ -354,9 +368,10 @@ exyonq_tls_handshake_failures_total{transport="tcp"} N
 
 ## 9. Verified clients and environment
 
-Real E2E evidence from the same tree (`df5c152` plus this increment) on three
-native hosts, each with isolated loopback ports, a laboratory CA/leaf with
-SKI/AKI, the real `exyonq` debug binary and independent clients:
+Historical E2E evidence from the earlier candidate/team tree (`df5c152` plus
+the #132 increment) on three native hosts, each with isolated loopback ports,
+a laboratory CA/leaf with SKI/AKI, the real `exyonq` debug binary and
+independent clients:
 
 | Host | CPU/arch | OS | Result |
 | --- | --- | --- | --- |
@@ -378,15 +393,68 @@ the quiche P-521 cell performs a real HTTP/3 GET with ngtcp2/OpenSSL and
 checks the negotiated group, ALPN, certificate and body. The 124-case
 regression suite is also run with that single binary (no feature split).
 
+### ADR-045 option C — prototype and release validation (2026-12-30, isolated worktree)
+
+The `rustls-openssl` vendor and local patch were removed in an isolated
+worktree and `rustls` moved to 0.23.49. Initial s2n-only debug binaries were
+built with OpenSSL 4.1.0 on native Linux hosts and exercised with the real lab:
+
+- Regression (`scripts/e2e/tls-pq-132-e2e.py`): **95 PASS / 0 FAIL /
+  1 UNEXECUTED** on Netcup x86_64 and Oracle aarch64. The UNEXECUTED cell is
+  the optional quiche case (no quiche binary in this s2n-only prototype).
+- Directed matrix (`scripts/e2e/tls-pq-132-iana-groups.py`): **8 PASS / 0 FAIL
+  / 1 UNEXECUTED** on both hosts. TCP and s2n HTTP/3 negotiate `secp521r1`,
+  `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` with an HTTP 200 body; the
+  UNEXECUTED cell is the quiche P-521 HTTP/3 case.
+- Mixed explicit list (`SecP384r1MLKEM1024`, `secp521r1`): TCP and s2n HTTP/3
+  both negotiate either group with a real HTTP 200 body on both hosts.
+- TCP regression check for explicit `["X25519", "secp384r1"]`: the first
+  client-offered allowed group is selected in both offer orders, matching the
+  pre-0.23.49 behaviour.
+
+Prototype binary SHA-256 (`exyonq`, debug, `tls-openssl` + s2n):
+
+| Host | SHA-256 |
+| --- | --- |
+| Netcup x86_64 | `d59dfa8db6d2dae0c1b5962c89129b4983f277aca5dd46157d615f79cab8ff9d` |
+| Oracle aarch64 | `5a434bf5f145e26d81c27ce2416ab791983589692c79eb07f6d1c20b26274125` |
+
+Final release validation used clean source copies on the same native hosts
+(pinned Rust 1.99.1, OpenSSL 4.1.0):
+
+- Release binaries `exyonq` SHA-256: Netcup x86_64
+  `edbc4681d17c126455d161476212401347f2a88cb95577ad859daa30dba6f027`,
+  Oracle aarch64
+  `9fbe718a5de185945cd90c848c7f75d0236bb4a6729d8721d8f8d53d84854554`
+  (`profile=release`, `source_revision=unknown` because no commit is made).
+- `tls-pq-132-e2e.py`: **95 PASS / 0 FAIL / 1 UNEXECUTED** on both hosts;
+  `tls-pq-132-iana-groups.py`: **8 PASS / 0 FAIL / 1 UNEXECUTED** on both.
+  The UNEXECUTED cells are the optional quiche cases in this s2n-only build.
+- Mixed `SecP384r1MLKEM1024` + `secp521r1` over TCP and s2n HTTP/3: **4/4 PASS**
+  on both hosts. Default config (no `pqc`/`groups`): TCP and s2n HTTP/3 return
+  HTTP 200, and an unsupported `x448` offer is rejected. TCP explicit-group
+  selection follows the client's offer order among configured groups.
+- Release regressions on both hosts: Static 8/8, Proxy 12/12, real PHP-FPM
+  FastCGI 4/4, operations 5/5; WAF allow 35/35, config 20/20, H3 admission 9/9
+  and route-actions (including H3) 61/61.
+- Docker images `0.9.4` (local tags `:0.9.4-option-c`, OCI version `0.9.4`,
+  revision `unknown`): server image starts and returns HTTP 200, serves real
+  TLS P-521 HTTP 200 and contains no `third_party`; the WordPress image passes
+  the full install/login/cache/nonce container E2E on both architectures.
+
 ### Build and runtime linkage
 
-- `rustls-openssl 0.4.2` is vendored under `third_party/rustls-openssl` with a
-  minimal patch that only adds the two hybrid `SupportedKxGroup` constants
-  (`SecP256r1MLKEM768`, `SecP384r1MLKEM1024`); OpenSSL EVP performs the
-  exchange, no crypto code is added.
-- `s2n-quic-rustls 0.92.0` is vendored with a minimal patch so the QUIC
-  handshake event reports the IANA 0x11ED/0x11EB names instead of dropping the
-  event for rustls `NamedGroup::Unknown`.
+- `rustls 0.23.49` provides the P-384 ML-KEM-1024 hybrid natively in its
+  built-in aws-lc-rs provider; no OpenSSL provider or vendored patch is needed
+  for that group. Upstream unmodified `rustls-openssl 0.4.2` (crates.io) is
+  used only for `secp521r1`. Its upstream `unsafe` code remains a normal
+  dependency in compiled/distributed binaries; ADR-045 does not claim zero
+  unsafe in third-party dependencies.
+- `s2n-quic-rustls 0.93.0` remains hash-pinned under `third_party/` with its
+  small group-name compatibility patch; it contains no `unsafe`. With rustls
+  0.23.49 the `NamedGroup` variants for `0x11EB`/`0x11ED` exist, so the
+  fallback branches of that patch are no longer required for those names, but
+  the reviewed vendor/patch is retained and verified.
 - Default/product build: `tls-openssl` feature on, `OPENSSL_DIR` pointing at
   OpenSSL 4.1.0 (macOS Homebrew `openssl@4`; Linux `/opt/exyonq-lab/openssl41`
   on Netcup, whose libraries are in `lib64/`, and `/tmp/openssl41` on Oracle).
@@ -418,8 +486,9 @@ status and body. A classic-only control still fails under `require`.
 | PHP-FPM | 8.5.10 (macOS), 8.5.12 (Linux) | real FastCGI backend |
 | generic shell HTTP tools | not used | blocked by the local tool policy; no claim depends on them |
 
-Binary identity for this increment (one mixed binary per host: default
-features plus `http3-provider-quiche`, i.e. `tls-openssl` + quiche):
+Historical binary identity for the earlier mixed-binary candidate (default
+features plus `http3-provider-quiche`, i.e. `tls-openssl` + quiche; not the
+s2n-only alternative above):
 
 | Host | SHA-256 |
 | --- | --- |

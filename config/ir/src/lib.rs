@@ -4340,15 +4340,16 @@ pub fn tls_group_is_hybrid(canonical: &str) -> bool {
 
 /// Whether the pinned TCP backend supports a canonical group.
 ///
-/// Facts pinned to rustls 0.23.46 + aws-lc-rs 1.18.2 (the TCP backend):
-/// `X25519MLKEM768` and `SecP256r1MLKEM768` exist; `SecP384r1MLKEM1024` and
-/// `secp521r1` do not. A valid IANA name that the backend cannot implement is
-/// rejected with the group, backend and reason, never silently replaced.
+/// Facts pinned to rustls 0.23.49 + aws-lc-rs 1.18.2 (the TCP backend):
+/// `X25519MLKEM768`, `SecP256r1MLKEM768` and `SecP384r1MLKEM1024` exist;
+/// `secp521r1` is provided by the optional unmodified upstream rustls-openssl
+/// dependency. A valid IANA name that the backend cannot implement is rejected
+/// with the group, backend and reason, never silently replaced.
 pub fn tcp_backend_group_support(canonical: &str) -> Result<(), String> {
-    // #132: all standardized groups are accepted by the TCP backend; P-521 and
-    // the P-384 ML-KEM hybrid are served by the rustls-openssl provider
-    // (OpenSSL EVP), the rest by ring/aws-lc-rs. Unknown names were rejected
-    // earlier by `canonical_tls_group`.
+    // #132: all standardized groups are accepted by the TCP backend; the three
+    // hybrids are served by aws-lc-rs via rustls 0.23.49, P-521 by upstream
+    // rustls-openssl and classic-only lists by ring. Unknown names were
+    // rejected earlier by `canonical_tls_group`.
     match canonical {
         TLS_GROUP_X25519_MLKEM768
         | TLS_GROUP_SECP256R1_MLKEM768

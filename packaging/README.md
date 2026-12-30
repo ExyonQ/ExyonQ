@@ -109,6 +109,11 @@ bash scripts/legal/verify-release-legal-bundle.sh
 
 Before Docker build locally, generate the compliance artifacts first (Dockerfile copies them from context; it does not run `cargo-about`).
 
+The s2n-only 0.9.4 build requires `third_party/s2n-quic-rustls` in the context
+(`[patch.crates-io]`); the Dockerfile copies only that named directory and
+installs OpenSSL 4 headers in the builder plus the shared libraries in runtime
+for `rustls-openssl` P-521.
+
 See [ADR-024](../docs/adr/024-license-compliance-third-party-notices.md).
 
 ## CI gates
@@ -127,7 +132,7 @@ bash scripts/legal/generate-release-compliance-artifacts.sh
 REV="$(git rev-parse HEAD)"
 docker buildx build -f packaging/docker/Dockerfile \
   --platform linux/amd64,linux/arm64 \
-  --build-arg EXYONQ_VERSION=0.9.3 \
+  --build-arg EXYONQ_VERSION=0.9.4 \
   --build-arg "EXYONQ_GIT_REVISION=${REV}" \
   --build-arg EXYONQ_OFFICIAL_RELEASE=0 \
   -t exyonq/exyonq:local .
@@ -135,10 +140,10 @@ docker buildx build -f packaging/docker/Dockerfile \
 # Official release image — FAIL_CLOSED without a 40-hex revision; never rely on .git in context.
 docker buildx build -f packaging/docker/Dockerfile \
   --platform linux/amd64,linux/arm64 \
-  --build-arg EXYONQ_VERSION=0.9.3 \
+  --build-arg EXYONQ_VERSION=0.9.4 \
   --build-arg "EXYONQ_GIT_REVISION=${REV}" \
   --build-arg EXYONQ_OFFICIAL_RELEASE=1 \
-  -t ghcr.io/exyonq/exyonq:0.9.3 .
+  -t ghcr.io/exyonq/exyonq:0.9.4 .
 ```
 
 ## Docker image bases
@@ -149,8 +154,8 @@ and are not rebuilt by ExyonQ.
 
 | Image | Dockerfile | Base | Status (2026-11-06) |
 | --- | --- | --- | --- |
-| `exyonq` | `packaging/docker/Dockerfile` | `chainguard/rust:latest-dev` (build), `chainguard/glibc-dynamic` (runtime) | built and smoke-tested |
-| `exyonq-wordpress` | `packaging/docker/wordpress/Dockerfile` | `chainguard/wolfi-base` + Wolfi PHP 8.5.12 | built; installer HTTP 200 on arm64 (0.9.1 local); 0.9.3 build/E2E pending |
+| `exyonq` | `packaging/docker/Dockerfile` | `chainguard/rust:latest-dev` (build), `chainguard/glibc-dynamic` (runtime) | 0.9.4 option-C local build/run validated on native amd64+arm64 (HTTP 200, P-521 TLS); not published |
+| `exyonq-wordpress` | `packaging/docker/wordpress/Dockerfile` | `chainguard/wolfi-base` + Wolfi PHP 8.5.12+ | 0.9.4 option-C local build/run validated on native amd64+arm64 (install/login/cache E2E PASS); not published |
 | `exyonq-bench/server` | `benchmarks/docker/Dockerfile.exyonq` | `chainguard/rust` (build), `chainguard/wolfi-base` (runtime) | built; serves benchmark target |
 | `exyonq-bench/tls` | `benchmarks/docker/Dockerfile.bench-tls` | `chainguard/wolfi-base` | built |
 | `exyonq-bench/runner` | `benchmarks/docker/Dockerfile.bench-runner` | `chainguard/rust` (build), `chainguard/wolfi-base` (runtime) | built; `rewrk` real run PASS |

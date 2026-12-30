@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#![allow(deprecated)] // rustls 0.23.49 deprecates the pre-existing process-default builders.
 
 //! SUB-LET-H3-ERROR-RESPONSE-WRITE — targeted regressions (auxiliary).
 //!

@@ -70,9 +70,12 @@ validated fail-closed:
 fallback; `require` admits only hybrid/PQ groups and is enforced on the group
 the backend actually negotiated before request data. `groups` is an ordered
 list of IANA names (aliases normalized); `curves` is the older classic-only
-spelling and cannot be combined with it. With HTTP/3 the explicit list needs
-`[http3].provider = "quiche"`; the default s2n provider only exposes named
-policies and rejects `groups` instead of ignoring it. See
+spelling and cannot be combined with it. HTTP/3 supports the explicit list on
+both modern providers: with the default `s2n` provider, setting `tls.groups`
+switches that listener to s2n-quic with its rustls TLS provider (reported as
+`tls_provider="rustls"`), while `s2n-tls` remains the provider for named
+policies without an explicit list; `quiche` uses BoringSSL and rejects the
+P-256/P-384 ML-KEM groups it does not implement. See
 `docs/architecture/102-tls-pq-groups.md` for effective lists per backend,
 HelloRetryRequest, resumption/ticket binding and limitations.
 
@@ -508,10 +511,11 @@ exyonqctl status --format json | grep -o '"tls_cert_not_after_epoch":[0-9]*'
 - **No renegotiation.** rustls does not implement TLS renegotiation; there is
   no `SSLRenegBufferSize` equivalent. `SSLStrictSNIVHostCheck` semantics are
   covered by `strict_sni`.
-- **HTTP/3 ignores these fields.** QUIC providers consume only the
-  `cert`/`key` pairs; `exyonq validate` rejects `http3_listen` combined with
-  `strict_sni`, `protocols`, `ciphers`, `curves`, `ocsp_stapling` or
-  `must_staple` rather than silently ignoring them.
+- **HTTP/3 TLS knobs differ by field.** QUIC providers consume the `cert`/`key`
+  pairs and, when configured, `pqc`/`groups`; `exyonq validate` rejects
+  `http3_listen` combined with `strict_sni`, `ciphers`, `curves`,
+  `ocsp_stapling`, `must_staple`, `client_auth`, `client_ca` or `crl`.
+  `protocols`/`min_version` only restrict TCP (QUIC is TLS 1.3 by construction).
 - **No `ssl_ciphers` expression language.** Only the explicit suite names
   above; no `HIGH:!aNULL` style macros.
 - **Stapling is file-based.** No automatic responder fetch, no

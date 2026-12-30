@@ -62,6 +62,7 @@ struct ClientIdentity {
 /// Start the enrollment TLS listener and the mTLS control listener. Both
 /// listeners must bind loopback addresses in this increment; no public
 /// listener or EQpanel protocol endpoint is started.
+#[allow(deprecated)] // Keep the pre-0.23.49 process-default ring provider.
 pub async fn serve(
     state_dir: PathBuf,
     enroll_listen: SocketAddr,
@@ -169,6 +170,7 @@ fn load_private_key(path: &Path, label: &str) -> Result<PrivateKeyDer<'static>, 
         .map_err(|_| CaError::internal(format!("{label} is not a valid PEM private key")))
 }
 
+#[allow(deprecated)] // Keep the pre-0.23.49 process-default ring builders.
 fn build_control_config(
     server_certs: &[CertificateDer<'static>],
     server_key: &PrivateKeyDer<'static>,

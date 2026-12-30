@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#![allow(deprecated)] // rustls 0.23.49 deprecates the pre-existing process-default builders.
 //! NG-20 real QUIC over the UDP stream relay.
 //!
 //! A local `quinn` server and a local `quinn` client complete a QUIC/TLS

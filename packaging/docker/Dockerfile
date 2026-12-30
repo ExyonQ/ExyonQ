@@ -17,7 +17,7 @@
 # EXYONQ_OFFICIAL_RELEASE=1 for official images. The tag is injected because the
 # build context excludes .git (git describe cannot run inside the builder).
 
-ARG EXYONQ_VERSION=0.9.3
+ARG EXYONQ_VERSION=0.9.4
 ARG EXYONQ_GIT_REVISION=unknown
 ARG EXYONQ_OFFICIAL_RELEASE=0
 ARG EXYONQ_SOURCE_TAG=""
@@ -28,7 +28,7 @@ FROM cgr.dev/chainguard/rust:latest-dev@sha256:f7e4d2660ff90a84a9cc510a96c3a90c5
 # Chainguard images default to nonroot; the build stage needs root for apk and
 # for installing cargo-auditable under /usr/local. The runtime stays nonroot.
 USER root
-ARG EXYONQ_VERSION=0.9.3
+ARG EXYONQ_VERSION=0.9.4
 ARG EXYONQ_GIT_REVISION=unknown
 ARG EXYONQ_OFFICIAL_RELEASE=0
 ARG EXYONQ_SOURCE_TAG=""
@@ -36,7 +36,9 @@ ARG EXYONQ_SOURCE_TAG=""
 ENV EXYONQ_SOURCE_REVISION=${EXYONQ_GIT_REVISION}
 ENV EXYONQ_OFFICIAL_RELEASE=${EXYONQ_OFFICIAL_RELEASE}
 ENV EXYONQ_SOURCE_TAG=${EXYONQ_SOURCE_TAG}
-RUN apk update && apk add --no-cache perl git && rm -rf /var/cache/apk/*
+# openssl-dev provides the OpenSSL 4 headers/libs that rustls-openssl 0.4.2
+# compiles against (P-521); runtime copies the matching shared libraries below.
+RUN apk update && apk add --no-cache perl git openssl-dev && rm -rf /var/cache/apk/*
 WORKDIR /app
 # Fail closed before compile when building an official release image without a real SHA/tag.
 RUN set -eu; \
@@ -61,6 +63,9 @@ RUN set -eu; \
         ;; \
     esac
 COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+# [patch.crates-io] only points at this hash-pinned vendor in the s2n-only
+# 0.9.4 distribution; copy that exact directory so no other vendor enters.
+COPY third_party/s2n-quic-rustls ./third_party/s2n-quic-rustls
 COPY core ./core
 COPY config ./config
 COPY addon-api ./addon-api
@@ -86,11 +91,15 @@ ARG EXYONQ_GIT_REVISION
 COPY --from=builder /app/target/release/exyonq /usr/local/bin/exyonq
 COPY --from=builder /app/target/release/exyonqctl /usr/local/bin/exyonqctl
 COPY --from=builder /app/target/release/exyonq-compat /usr/local/bin/exyonq-compat
+# rustls-openssl 0.4.2 for P-521 links the builder's OpenSSL 4 shared libraries;
+# brotli is also loaded dynamically by the product binary.
+COPY --from=builder /usr/lib/libssl.so.4 /usr/lib/libcrypto.so.4 /usr/lib/libbrotlienc.so.1 /usr/lib/libbrotlidec.so.1 /usr/lib/libbrotlicommon.so.1 /usr/lib/
 COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md sbom.cdx.json /usr/share/doc/exyonq/
 COPY packaging/docker/default.toml /etc/exyonq/config.toml
 COPY --from=builder --chown=65532:65532 /var/www/exyonq /var/www/exyonq
 ENV EXYONQ_CONFIG=/etc/exyonq/config.toml
 ENV EXYONQ_CONTROL_SOCKET=/tmp/exyonq.sock
+ENV LD_LIBRARY_PATH=/usr/lib
 LABEL org.opencontainers.image.title="ExyonQ" \
       org.opencontainers.image.version="${EXYONQ_VERSION}" \
       org.opencontainers.image.revision="${EXYONQ_GIT_REVISION}" \

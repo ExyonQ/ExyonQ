@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#![allow(deprecated)] // rustls 0.23.49 deprecates the pre-existing process-default builders.
 
 //! PS1A-H3: HTTP/3 QUIC connection lifecycle integration tests.
 

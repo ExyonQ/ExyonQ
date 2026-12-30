@@ -158,13 +158,11 @@ exyonq-waf-api = { path = "crates/exyonq-waf-api" }
 exyonq-waf = { path = "crates/exyonq-waf" }
 exyonq-observability = { path = "crates/exyonq-observability" }
 tracing-appender = "0.2.5"
-# #132: CryptoProvider with P-521 and the P-256/P-384 ML-KEM hybrids. The
-# upstream 0.4.2 release lacks the two hybrid constants; the local patch only
-# adds those constants (OpenSSL EVP does the key exchange; no crypto code here).
+# #132: upstream rustls-openssl 0.4.2 provides P-521; rustls 0.23.49's built-in
+# aws-lc-rs provider provides the P-256/P-384 ML-KEM hybrids.
 rustls-openssl = "0.4.2"
 
 [patch.crates-io]
-rustls-openssl = { path = "third_party/rustls-openssl" }
 s2n-quic-rustls = { path = "third_party/s2n-quic-rustls" }
 
 [profile.release]
